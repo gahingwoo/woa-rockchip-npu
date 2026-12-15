@@ -17,6 +17,11 @@
 #include_next <stdio.h>
 
 FILE *charsiu_compat_fopen(const char *path, const char *mode);
+
+/* charsiu 0.3 (chatcmd.c): POSIX getline, in compat_win.c */
+#include <sys/types.h>
+long long charsiu_compat_getline(char **line, size_t *cap, FILE *f);
+#define getline(l, c, f) charsiu_compat_getline(l, c, f)
 #ifndef CHARSIU_COMPAT_NO_FOPEN
 #define fopen(p, m) charsiu_compat_fopen(p, m)
 #endif

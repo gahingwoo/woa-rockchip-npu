@@ -14,4 +14,15 @@
 
 #define mkdir(path, mode) _mkdir(path)
 
+/* charsiu 0.3 (npupool.c): mark a weight cache file used, utimensat(AT_FDCWD,
+ * path, NULL, 0) = now; through the CRT's _utime */
+#include <sys/utime.h>
+#define AT_FDCWD (-100)
+struct timespec;
+static inline int utimensat(int dirfd, const char *path, const struct timespec *t, int flags)
+{
+	(void)dirfd; (void)t; (void)flags;
+	return _utime(path, NULL);
+}
+
 #endif

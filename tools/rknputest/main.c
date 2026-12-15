@@ -37,9 +37,20 @@
 #include "rknpu_ioctl.h"
 #include "m3_gemm.h"
 
-#define EXPECT_DSU0_HZ  594000000u
+#define EXPECT_DSU0_HZ  594000000u     /* RK3576: GPLL / 2 */
+/* RK3588: the firmware's CRU setting (CPLL / 2 = 750 MHz on the TaishanPi 4M);
+ * checked as a range, since the PLL it divides is the firmware's choice */
+#define EXPECT88_DSU0_MIN 200000000u
+#define EXPECT88_DSU0_MAX 1000000000u
 
-static const unsigned int expect_gsiv[RKNPU_NUM_CORES] = { 279, 280 };
+static const unsigned int expect_gsiv[RKNPU_NUM_CORES] = { 279, 280, 0 };
+static const unsigned int expect88_gsiv[RKNPU_NUM_CORES] = { 142, 143, 144 };
+
+/* cores of the device in hand (rknpu_info.core_count), for the M3 and M6 tests */
+static unsigned int g_cores = 2;
+
+/* m3 and m6 run the RK3576's streams on its two cores */
+#define M3_CORES 2u
 
 /* ------------------------------------------------------------ device */
 
@@ -154,7 +165,7 @@ static void print_submit_stats(int reset)
         printf("m8: SUBMIT_STATS failed\n");
         return;
     }
-    for (c = 0; c < RKNPU_NUM_CORES; c++) {
+    for (c = 0; c < g_cores; c++) {
         const rknpu_submit_core_stats *k = &st.core[c];
 
         printf("core %u submit phases over %llu SUBMITs, us a SUBMIT:", c, k->submits);
@@ -176,6 +187,7 @@ static int cmd_submit_stats(int argc, char **argv)
         return 1;
     if (dev_info(&in))
         return 1;
+    g_cores = in.core_count <= RKNPU_NUM_CORES ? in.core_count : RKNPU_NUM_CORES;
     if (!in.m8_version) {
         printf("m8: not in this driver (an M7 or older build)\n");
         return 1;
@@ -187,20 +199,26 @@ static int cmd_submit_stats(int argc, char **argv)
 static int cmd_info(void)
 {
     rknpu_info in;
-    unsigned int n, i;
+    unsigned int n, i, nc;
+    const unsigned int *gsiv;
+    int r88;
     char line[160];
 
     if (dev_open() || dev_info(&in))
         return 1;
+    r88 = in.soc == RKNPU_SOC_RK3588;
+    gsiv = r88 ? expect88_gsiv : expect_gsiv;
+    nc = in.core_count <= RKNPU_NUM_CORES ? in.core_count : RKNPU_NUM_CORES;
+    g_cores = nc;
 
     printf("interface %u (this tool %u), struct %u bytes, flags 0x%08x%s%s%s\n",
            in.interface_version, RKNPU_INTERFACE_VERSION, in.struct_size, in.flags,
            (in.flags & RKNPU_INFO_INTERRUPTS_CONNECTED) ? " interrupts" : "",
            (in.flags & RKNPU_INFO_CLOCKS_VALID) ? " clocks" : "",
            (in.flags & RKNPU_INFO_DOMAINS_ON) ? " domains-on" : "");
-    printf("registers 0x%llx + 0x%x, %u cores\n", in.regs_pa, in.regs_len, in.core_count);
+    printf("soc RK%x, registers 0x%llx + 0x%x, %u cores\n", in.soc, in.regs_pa, in.regs_len, in.core_count);
 
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
+    for (n = 0; n < nc; n++) {
         const rknpu_core_info *c = &in.core[n];
 
         printf("core %u: version=0x%08x version_num=0x%08x\n", n, c->pc_version, c->pc_version_num);
@@ -208,7 +226,7 @@ static int cmd_info(void)
                "task_con 0x%08x task_status 0x%08x\n",
                c->pc_operation_enable, c->pc_interrupt_mask, c->pc_interrupt_status,
                c->pc_interrupt_raw, c->pc_task_con, c->pc_task_status);
-        for (i = 0; i < RKNPU_MMUS_PER_CORE; i++)
+        for (i = 0; i < c->mmu_count && i < RKNPU_MMUS_PER_CORE; i++)
             printf("  mmu %u: status 0x%08x (paging %s) dte 0x%08x int_rawstat 0x%08x int_mask 0x%08x\n",
                    i, c->mmu_status[i], (c->mmu_status[i] & 1) ? "ON" : "off", c->mmu_dte_addr[i],
                    c->mmu_int_rawstat[i], c->mmu_int_mask[i]);
@@ -246,10 +264,14 @@ static int cmd_info(void)
 
     if (in.flags & RKNPU_INFO_CLOCKS_VALID) {
         const rknpu_clock_info *k = &in.clocks;
-        printf("pmu: STATUS0 0x%08x REPAIR0 0x%08x\n", k->pmu_status0, k->pmu_repair0);
-        printf("cru: CLKSEL86 0x%08x GATE28 0x%08x GATE29 0x%08x GATE31 0x%08x GATE32 0x%08x\n",
-               k->cru_clksel86, k->cru_gate28, k->cru_gate29, k->cru_gate31, k->cru_gate32);
-        printf("clk: gpll %u Hz, clk_rknn_dsu0 %u Hz\n", k->gpll_hz, k->dsu0_hz);
+        printf("pmu: status 0x%08x repair 0x%08x\n", k->pmu_status, k->pmu_repair);
+        printf("cru: CLKSEL%u 0x%08x GATE%u..%u 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x\n",
+               r88 ? 73u : 86u, k->cru_clksel, k->cru_gate_first, k->cru_gate_first + 4,
+               k->cru_gate[0], k->cru_gate[1], k->cru_gate[2], k->cru_gate[3], k->cru_gate[4]);
+        printf("clk: dsu0 mux %u (%s), pll %u Hz, %s %u Hz\n", k->dsu0_mux,
+               r88 ? (k->dsu0_mux == 0 ? "gpll" : k->dsu0_mux == 1 ? "cpll" : k->dsu0_mux == 2 ? "aupll" :
+                      k->dsu0_mux == 3 ? "npll" : "spll") : (k->dsu0_mux == 0 ? "gpll" : "other"),
+               k->pll_hz, r88 ? "clk_npu_dsu0" : "clk_rknn_dsu0", k->dsu0_hz);
     } else {
         printf("clocks: not read (the driver could not map the PMU and CRU pages)\n");
     }
@@ -257,24 +279,29 @@ static int cmd_info(void)
     printf("checks:\n");
     check(in.interface_version == RKNPU_INTERFACE_VERSION && in.struct_size == sizeof(in),
           "driver and tool agree on the interface");
-    check(in.regs_len >= RKNPU_REGS_WINDOW, "register window is 64 KiB");
+    check(in.soc == RKNPU_SOC_RK3576 || in.soc == RKNPU_SOC_RK3588, "SoC is RK3576 or RK3588");
+    check(in.core_count == (r88 ? 3u : 2u), r88 ? "3 cores (RK3588)" : "2 cores (RK3576)");
+    check(in.regs_len >= (r88 ? RKNPU_REGS_WINDOW_RK3588 : RKNPU_REGS_WINDOW),
+          r88 ? "register window is 192 KiB" : "register window is 64 KiB");
     check((in.flags & RKNPU_INFO_INTERRUPTS_CONNECTED) != 0, "interrupts connected");
     check((in.flags & RKNPU_INFO_DOMAINS_ON) != 0, "NPU domains on and clocks ungated");
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
+    for (n = 0; n < nc; n++) {
         const rknpu_core_info *c = &in.core[n];
+        int two = c->mmu_count > 1;
+
         snprintf(line, sizeof(line), "core %u version register reads a value (not 0, not all ones)", n);
         check(c->pc_version != 0 && c->pc_version != 0xFFFFFFFFu, line);
         if (in.m6_version && in.mem_mode == RKNPU_MEM_IOMMU) {
             /* paging is on once a job has run, off before the first and after a reset */
             snprintf(line, sizeof(line), "core %u IOMMUs agree (paging %s), no fault", n,
                      (c->mmu_status[0] & 1) ? "on" : "off");
-            check((c->mmu_status[0] & 1) == (c->mmu_status[1] & 1) && c->mmu_faults == 0, line);
+            check((!two || (c->mmu_status[0] & 1) == (c->mmu_status[1] & 1)) && c->mmu_faults == 0, line);
         } else {
             snprintf(line, sizeof(line), "core %u IOMMUs have paging off", n);
-            check(!(c->mmu_status[0] & 1) && !(c->mmu_status[1] & 1), line);
+            check(!(c->mmu_status[0] & 1) && !(two && (c->mmu_status[1] & 1)), line);
         }
-        snprintf(line, sizeof(line), "core %u interrupt is GSIV %u", n, expect_gsiv[n]);
-        check(c->gsiv == expect_gsiv[n], line);
+        snprintf(line, sizeof(line), "core %u interrupt is GSIV %u", n, gsiv[n]);
+        check(c->gsiv == gsiv[n], line);
         if (c->jobs_submitted == 0) {
             snprintf(line, sizeof(line), "core %u no interrupt seen (no job was started)", n);
             check(c->isr_count == 0 && c->isr_unclaimed == 0, line);
@@ -284,13 +311,21 @@ static int cmd_info(void)
             check(c->isr_unclaimed == 0, line);
         }
     }
-    if (in.flags & RKNPU_INFO_CLOCKS_VALID)
+    if ((in.flags & RKNPU_INFO_CLOCKS_VALID) && !r88)
         check(in.clocks.dsu0_hz == EXPECT_DSU0_HZ, "clk_rknn_dsu0 is 594 MHz (GPLL / 2)");
-    check(in.core[0].pc_version == in.core[1].pc_version, "both cores report the same version");
+    if ((in.flags & RKNPU_INFO_CLOCKS_VALID) && r88) {
+        snprintf(line, sizeof(line), "clk_npu_dsu0 %u MHz is within 200..1000 MHz (firmware CRU setting)",
+                 in.clocks.dsu0_hz / 1000000u);
+        check(in.clocks.dsu0_hz >= EXPECT88_DSU0_MIN && in.clocks.dsu0_hz <= EXPECT88_DSU0_MAX, line);
+    }
+    for (n = 1; n < nc; n++) {
+        snprintf(line, sizeof(line), "core %u reports core 0's version", n);
+        check(in.core[0].pc_version == in.core[n].pc_version, line);
+    }
     printf("compare by hand with the firmware serial log:\n");
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
-        printf("  RK3576Dxe: NPU: core %u version=0x%08x version_num=0x%08x mmu status=0x%08x/0x%08x\n",
-               n, in.core[n].pc_version, in.core[n].pc_version_num,
+    for (n = 0; n < nc; n++)
+        printf("  %s: NPU: core %u version=0x%08x version_num=0x%08x mmu status=0x%08x/0x%08x\n",
+               r88 ? "RK3588Dxe" : "RK3576Dxe", n, in.core[n].pc_version, in.core[n].pc_version_num,
                in.core[n].mmu_status[0], in.core[n].mmu_status[1]);
     printf("%s\n", g_fail ? "RKNPU INFO: CHECKS FAILED" : "RKNPU INFO: OK");
     return g_fail ? 2 : 0;
@@ -317,10 +352,11 @@ static int cmd_regs(const char *off_s, const char *n_s)
         fprintf(stderr, "regs: offset and count are numbers (0x.. for hex)\n");
         return 1;
     }
-    if (!rknpu_read_range_ok(off, n)) {
+    if (!rknpu_read_range_ok_soc(RKNPU_SOC_RK3576, off, n) && !rknpu_read_range_ok_soc(RKNPU_SOC_RK3588, off, n)) {
         fprintf(stderr, "regs: 0x%x + %u words is not inside one described block of a core\n"
                 "  (per core, core 1 at +0x8000: pc 0x0000-0x0fff, cna 0x1000-0x1fff,\n"
-                "   mmu 0x2000-0x20ff and 0x2100-0x21ff, core 0x3000-0x3fff; at most %u words)\n",
+                "   mmu 0x2000-0x20ff and 0x2100-0x21ff, core 0x3000-0x3fff; RK3588: core n at\n"
+                "   +0x10000 * n, mmu 0x9000-0x90ff (core 0) and 0xa000-0xa0ff; at most %u words)\n",
                 off, n, RKNPU_MAX_READ_WORDS);
         return 1;
     }
@@ -829,7 +865,7 @@ static int cmd_m3(int argc, char **argv)
             a++;
             if (!strcmp(argv[a], "both")) {
                 ncores = 2;
-            } else if (!parse_u32(argv[a], &cores[0]) && cores[0] < RKNPU_NUM_CORES) {
+            } else if (!parse_u32(argv[a], &cores[0]) && cores[0] < M3_CORES) {
                 ncores = 1;
             } else {
                 fprintf(stderr, "m3: --core 0, 1 or both\n");
@@ -859,6 +895,10 @@ static int cmd_m3(int argc, char **argv)
     if (dev_open() || dev_info(&info))
         return 1;
     printf("rknputest m3: driver m3 version %u, flags 0x%08x\n", info.m3_version, info.flags);
+    if (info.soc == RKNPU_SOC_RK3588) {
+        fprintf(stderr, "m3: its streams are the RK3576's; on an RK3588 run charsiu's rk3588_gemm_test\n");
+        return 1;
+    }
     if (info.m3_version != RKNPU_M3_VERSION) {
         fprintf(stderr, "m3: the driver is not an M3 build (m3_version %u); install the M3 package\n",
                 info.m3_version);
@@ -903,7 +943,7 @@ static int cmd_m3(int argc, char **argv)
     }
 done:
     if (dev_info(&info) == 0)
-        for (c = 0; c < RKNPU_NUM_CORES; c++)
+        for (c = 0; c < M3_CORES; c++)
             printf("core %u totals: %u submitted, %u completed, %u timed out, %u resets, isr %u unclaimed %u\n", c,
                    info.core[c].jobs_submitted, info.core[c].jobs_completed, info.core[c].jobs_timed_out,
                    info.core[c].resets, info.core[c].isr_count, info.core[c].isr_unclaimed);
@@ -1056,6 +1096,10 @@ static int cmd_m6(int argc, char **argv)
     }
     if (dev_open() || dev_info(&info))
         return 1;
+    if (info.soc == RKNPU_SOC_RK3588) {
+        fprintf(stderr, "m6: its streams are the RK3576's; on an RK3588 run charsiu's rk3588_gemm_test\n");
+        return 1;
+    }
     printf("rknputest m6: driver m6 version %u, memory %s, buffers %s\n", info.m6_version,
            info.mem_mode == RKNPU_MEM_IOMMU ? "IOMMU" : "bypass", info.bo_cached ? "cached" : "write-combined");
     if (!info.m6_version || info.mem_mode != RKNPU_MEM_IOMMU) {
@@ -1066,11 +1110,11 @@ static int cmd_m6(int argc, char **argv)
     if (mb && (r = m6_scatter(mb)) != 0)
         rc = r;
 
-    for (c = 0; c < RKNPU_NUM_CORES && !rc; c++)
+    for (c = 0; c < M3_CORES && !rc; c++)
         for (i = 0; i < sizeof(m3_ladder) / sizeof(m3_ladder[0]) && !rc; i++)
             rc = m3_run(c, m3_ladder[i].m, m3_ladder[i].k, m3_ladder[i].n, 3, i == 0);
 
-    for (c = 0; c < RKNPU_NUM_CORES && !rc; c++) {
+    for (c = 0; c < M3_CORES && !rc; c++) {
         printf("latency, core %u:\n", c);
         rc = m3_run_ex(c, 1, 64, 64, iters, 0, 0, &lat[c], c);
     }
@@ -1088,13 +1132,13 @@ static int cmd_m6(int argc, char **argv)
 
         printf("one core after the other, 16x1024x1024 x %u each:\n", piters);
         t0 = now_us();
-        for (c = 0; c < RKNPU_NUM_CORES && !rc; c++)
+        for (c = 0; c < M3_CORES && !rc; c++)
             rc = m3_run_ex(c, 16, 1024, 1024, piters, 0, 0, NULL, c);
         seq = now_us() - t0;
         printf("both cores at once, two handles, CBUF windows %s:\n", collide ? "0 and 0 (--collide)" : "0 and 1");
         fflush(stdout);
         t0 = now_us();
-        for (c = 0; c < RKNPU_NUM_CORES && !rc; c++) {
+        for (c = 0; c < M3_CORES && !rc; c++) {
             p[c].core = c;
             p[c].iters = piters;
             /* --collide: both on window 0, the arrangement that corrupts on
@@ -1146,7 +1190,7 @@ static int cmd_m6(int argc, char **argv)
     }
 
     if (dev_info(&info) == 0) {
-        for (c = 0; c < RKNPU_NUM_CORES; c++)
+        for (c = 0; c < M3_CORES; c++)
             printf("core %u totals: %u submitted, %u completed, %u timed out, %u resets, %u IOMMU enables, "
                    "%u faults, %u CBUF waits, isr %u unclaimed %u\n", c, info.core[c].jobs_submitted,
                    info.core[c].jobs_completed, info.core[c].jobs_timed_out, info.core[c].resets,
@@ -1262,6 +1306,24 @@ static int cmd_selftest(void)
         if (got != cases[i].ok) {
             printf("  range 0x%x + %u: got %d, want %d\n", cases[i].off, cases[i].n, got, cases[i].ok);
             bad = 1;
+        }
+    }
+    {
+        /* RK3588: core n at +0x10000 * n, IOMMUs at +0x9000 (core 0) and +0xA000 */
+        static const struct { unsigned int off, n; int ok; } c88[] = {
+            { 0x0000, 1024, 1 },  { 0x1000, 1024, 1 }, { 0x2000, 1, 0 },     { 0x3000, 1024, 1 },
+            { 0x4000, 1, 0 },     { 0x9000, 64, 1 },   { 0x9000, 65, 0 },    { 0xa000, 64, 1 },
+            { 0xa100, 1, 0 },     { 0x10000, 1, 1 },   { 0x19000, 1, 0 },    { 0x1a000, 64, 1 },
+            { 0x23000, 1024, 1 }, { 0x29000, 1, 0 },   { 0x2a0fc, 1, 1 },    { 0x2a0fc, 2, 0 },
+            { 0x30000, 1, 0 },    { 0xf008, 1, 0 },
+        };
+
+        for (i = 0; i < sizeof(c88) / sizeof(c88[0]); i++) {
+            int got = rknpu_read_range_ok_soc(RKNPU_SOC_RK3588, c88[i].off, c88[i].n);
+            if (got != c88[i].ok) {
+                printf("  RK3588 range 0x%x + %u: got %d, want %d\n", c88[i].off, c88[i].n, got, c88[i].ok);
+                bad = 1;
+            }
         }
     }
     bad |= m3_selftest();

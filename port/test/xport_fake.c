@@ -25,6 +25,8 @@
  *                        hardware write it" checks pass and what follows runs
  *   RKNPU_FAKE_REGS      a file: every (block, register) any stream wrote
  *   RKNPU_FAKE_REPORT    1: the totals at exit, on stderr
+ *   RKNPU_FAKE_SOC       3588: answer as the RK3588 (three cores, its stream
+ *                        rules, a CBUF a core); default the RK3576
  *   RKNPU_FAKE_M4        1: answer as the M4 driver (bypass, write-combined,
  *                        no PREP_BO / FINI_BO); default the M7 driver in
  *                        IOMMU mode with cached buffers
@@ -98,6 +100,9 @@ static unsigned long long n_prep, n_fini, n_unfini, n_overlap, n_cbuf_wait;
 static unsigned long long n_clean, n_wprep;     /* M7: FINIs a SUBMIT did, PREPs a WAIT did */
 static unsigned long long n_ufini, n_uprep;     /* M7: the same done by the caller (UCACHE) */
 static int m4, m6, m7;          /* m7: answer as the M7 driver (no M8) */
+static unsigned soc = 0x3576u, ncores = 2;      /* RKNPU_FAKE_SOC */
+static const rknpu_rc_rules *rules = &rknpu_rc_rules_rk3576;
+static unsigned dst_reg = RKNPU_RC_DPU_DST_ADDR;
 
 /* the scan: (target << 16 | reg) -> count, for values inside a buffer */
 #define SCAN_SLOTS 4096
@@ -126,6 +131,15 @@ static void init(void)
 	m4 = getenv("RKNPU_FAKE_M4") != NULL;
 	m6 = m4 || getenv("RKNPU_FAKE_M6") != NULL;
 	m7 = m6 || getenv("RKNPU_FAKE_M7") != NULL;
+	e = getenv("RKNPU_FAKE_SOC");
+	if (e && !strcmp(e, "3588")) {
+		soc = RKNPU_SOC_RK3588;
+		ncores = 3;
+		rules = &rknpu_rc_rules_rk3588;
+		dst_reg = 0x4020u;      /* DPU_DST_BASE_ADDR on the RK3588 (r88gen) */
+		if (!getenv("RKNPU_FAKE_TOTAL_MB"))
+			total_max = 3072ull << 20;
+	}
 	atexit(report);
 }
 
@@ -188,7 +202,7 @@ static void tick(void)
 {
 	unsigned c;
 
-	for (c = 0; c < RKNPU_NUM_CORES; c++)
+	for (c = 0; c < ncores; c++)
 		if (core_job[c].active && ++core_job[c].age >= 2)
 			core_job[c].active = 0;
 }
@@ -219,7 +233,7 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 	unsigned allowed = RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | (m6 ? 0 : RKNPU_SUBMIT_CLEAN) |
 			   (m7 ? 0 : RKNPU_SUBMIT_M7_PATH);
 
-	if (in->core >= RKNPU_NUM_CORES || !in->task_count || in->task_count > RKNPU_MAX_TASKS ||
+	if (in->core >= ncores || !in->task_count || in->task_count > RKNPU_MAX_TASKS ||
 	    (in->flags & ~allowed))
 		return -EINVAL;
 	if ((in->flags & RKNPU_SUBMIT_CLEAN) &&
@@ -272,7 +286,8 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 		ta = fake_ns();
 		memcpy(dst, src, fetched * 8);
 		tb = fake_ns();
-		why = rknpu_rc_check_stream((const unsigned long long *)dst, fetched, 0, in_bo, x, &bad);
+		why = rknpu_rc_check_stream_rules(rules, (const unsigned long long *)dst, fetched, 0, in_bo, x,
+						  &bad, NULL);
 		key = rknpu_rc_cbuf_merge(key, rknpu_rc_cbuf_key((const unsigned long long *)dst, fetched), i == 0);
 		tc += tb - ta;
 		tk += fake_ns() - tb;
@@ -300,7 +315,7 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 		 * them run too. The numbers stay garbage. */
 		if (scribble)
 			for (k = 0; k < fetched; k++)
-				if (dst[k] && RKNPU_RC_REG(dst[k]) == RKNPU_RC_DPU_DST_ADDR) {
+				if (dst[k] && RKNPU_RC_REG(dst[k]) == dst_reg) {
 					struct fbo *o = find_range(x, RKNPU_RC_VALUE(dst[k]), 1);
 
 					if (o)
@@ -312,7 +327,7 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 		if (in->tasks[i].regcmd_count > max_entries)
 			max_entries = in->tasks[i].regcmd_count;
 	}
-	if (core_job[other].active) {
+	if (rules->shared_cbuf && core_job[other].active) {
 		n_overlap++;
 		if (rknpu_rc_cbuf_collide(key, core_job[other].key)) {
 			n_cbuf_wait++;
@@ -377,7 +392,7 @@ static int do_wait1(struct rkx *x, const rknpu_wait_in *in, rknpu_wait_out *o)
 	memset(o, 0, sizeof(*o));
 	o->seqno = in->seqno;
 	n_wait++;
-	for (c = 0; c < RKNPU_NUM_CORES; c++) {
+	for (c = 0; c < ncores; c++) {
 		struct fjob *j = &core_job[c];
 
 		if (j->seq != in->seqno || j->owner != x)
@@ -430,7 +445,7 @@ void rkx_close(struct rkx *x)
 	unsigned i, c;
 
 	pthread_mutex_lock(&lk);
-	for (c = 0; c < RKNPU_NUM_CORES; c++)
+	for (c = 0; c < ncores; c++)
 		if (core_job[c].owner == x) {
 			core_job[c].active = 0;
 			core_job[c].owner = NULL;
@@ -465,12 +480,14 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		i->interface_version = RKNPU_INTERFACE_VERSION;
 		i->struct_size = sizeof(*i);
 		i->flags = RKNPU_INFO_INTERRUPTS_CONNECTED | RKNPU_INFO_DOMAINS_ON;
-		i->core_count = RKNPU_NUM_CORES;
+		i->core_count = ncores;
+		i->soc = soc;
 		i->m3_version = RKNPU_M3_VERSION;
 		i->m4_version = RKNPU_M4_VERSION;
 		i->copy_arena_bytes = RKNPU_COPY_ARENA_BYTES;
 		i->bo_max_kib = RKNPU_BO_MAX_SIZE >> 10;
-		i->bo_max_total_kib = (m4 ? RKNPU_BO_MAX_TOTAL : RKNPU_BO_MAX_TOTAL_IOMMU) >> 10;
+		i->bo_max_total_kib = (unsigned)((m4 ? RKNPU_BO_MAX_TOTAL :
+					soc == RKNPU_SOC_RK3588 ? 3072ull << 20 : RKNPU_BO_MAX_TOTAL_IOMMU) >> 10);
 		if (!m4) {
 			i->m6_version = RKNPU_M6_VERSION;
 			i->mem_mode = RKNPU_MEM_IOMMU;
@@ -551,7 +568,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		memcpy(&h, in, sizeof(h));
 		b = find(x, h.handle);
 		if (!b) { r = -EINVAL; break; }
-		for (c = 0; c < RKNPU_NUM_CORES; c++)
+		for (c = 0; c < ncores; c++)
 			if (core_job[c].active && core_job[c].owner == x)
 				r = -EBUSY;
 		if (r)
@@ -780,4 +797,10 @@ static void report(void)
 			n_refused, n_wait, n_poll, nbo_peak, total_peak / 1048576.0,
 			bo_max_seen / 1048576.0, n_prep, n_fini, n_unfini, n_overlap, n_cbuf_wait,
 			n_clean, n_wprep);
+}
+
+/* charsiu_npu_lock: one process here, nothing to wait for */
+int rkx_npu_lock(void)
+{
+	return 0;
 }

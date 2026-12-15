@@ -62,4 +62,12 @@ int rkx_dc_usable(void);
 void rkx_dc_clean(const void *p, size_t n);
 void rkx_dc_clean_inval(const void *p, size_t n);
 
+/*
+ * charsiu_npu_lock: one process on the NPU at a time, held until the process
+ * exits. Says so on stderr and waits if another process holds it. 0 when
+ * held, -1 when no lock could be made (charsiu then runs unlocked, as
+ * device.c does).
+ */
+int rkx_npu_lock(void);
+
 #endif /* RKNPU_XPORT_H */

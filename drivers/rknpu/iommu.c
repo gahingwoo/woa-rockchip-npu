@@ -1,6 +1,10 @@
 /*
  * iommu.c - RK3576 NPU, M6: the driver owns the four NPU IOMMUs
  *
+ * RK3588: the same, over its four instances (two on core 0, one each on
+ * cores 1 and 2, NPU_SOC.MmuOff); rk3588-base.dtsi names them
+ * "rockchip,rk3568-iommu", the v2 tables used here.
+ *
  * Each NPU core has two Rockchip IOMMU instances at +0x2000 and +0x2100 of
  * its window (rk3576.dtsi: rknn_mmu_0/1, "rockchip,rk3576-npu-iommu",
  * "rockchip,rk3568-iommu", the v2 page-table format). Windows does not know
@@ -51,8 +55,6 @@
 
 #include "rknpu.h"
 
-static const ULONG MmuOff[RKNPU_MMUS_PER_CORE] = { NPU_MMU0_OFF, NPU_MMU1_OFF };
-
 #define MMU_POLL_US             1000u   /* RK_MMU_POLL_TIMEOUT_US */
 #define MMU_DTE_ADDR_DUMMY_V2   0xCAFEB000u /* rk_dte_pt_address_v2(DTE_ADDR_DUMMY), as a u32 */
 #define PHYS_40BIT              0xFFFFFFFFFFull
@@ -65,7 +67,9 @@ MmuRd(
     _In_ ULONG Reg
     )
 {
-    return NpuRd(Ctx, NpuCoreBase(N) + MmuOff[I] + Reg);
+    if (I >= NpuMmuCount(Ctx, N))
+        return 0;       /* RK3588 cores 1 and 2 have one instance */
+    return NpuRd(Ctx, NpuMmuBase(Ctx, N, I) + Reg);
 }
 
 static __forceinline VOID
@@ -77,7 +81,8 @@ MmuWr(
     _In_ ULONG V
     )
 {
-    NpuWr(Ctx, NpuCoreBase(N) + MmuOff[I] + Reg, V);
+    if (I < NpuMmuCount(Ctx, N))
+        NpuWr(Ctx, NpuMmuBase(Ctx, N, I) + Reg, V);
 }
 
 /* Table writes (write-combined) are in memory before the IOMMU is told. */
@@ -228,8 +233,8 @@ ZapLines(
 
     if (!NpuSafeToRead(Ctx))
         return;
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
-        for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        for (i = 0; i < NpuMmuCount(Ctx, n); i++) {
             if (!(MmuRd(Ctx, n, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING))
                 continue;       /* turning it on zaps the whole TLB */
             for (p = 0; p < Pages; p++)
@@ -357,7 +362,7 @@ MmuCondition(
 {
     ULONG i, st;
 
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         if (What == MMU_ALL_RESET) {
             if (MmuRd(Ctx, N, i, RK_MMU_DTE_ADDR) != 0)
                 return FALSE;
@@ -402,7 +407,7 @@ MmuCommand(
 {
     ULONG i;
 
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++)
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++)
         MmuWr(Ctx, N, i, RK_MMU_COMMAND, Cmd);
 }
 
@@ -418,7 +423,7 @@ MmuStall(
     if (MmuCondition(Ctx, N, MMU_ALL_STALL) || !MmuCondition(Ctx, N, MMU_ALL_PAGING))
         return TRUE;
     /* a bank left in PAGE_FAULT_ACTIVE ignores ENABLE_STALL */
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++)
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++)
         if (MmuRd(Ctx, N, i, RK_MMU_STATUS) & RK_MMU_ST_PAGE_FAULT_ACTIVE)
             MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_PAGE_FAULT_DONE);
     MmuCommand(Ctx, N, RK_MMU_CMD_ENABLE_STALL);
@@ -446,7 +451,8 @@ MmuStatusPair(
     return (MmuRd(Ctx, N, 0, RK_MMU_STATUS) & 0xFFFF) << 16 | (MmuRd(Ctx, N, 1, RK_MMU_STATUS) & 0xFFFF);
 }
 
-/* rk_iommu_enable() for core N's two instances. JobLock and BoLock held. */
+/* rk_iommu_enable() for core N's instances (two, or one on RK3588 cores 1
+ * and 2). JobLock and BoLock held. */
 static NTSTATUS
 MmuEnable(
     _In_ PDEVICE_CONTEXT Ctx,
@@ -460,7 +466,7 @@ MmuEnable(
         RKNPU_LOG("core %u IOMMU: stall timed out, status 0x%08x", N, MmuStatusPair(Ctx, N));
 
     /* rk_iommu_force_reset(): DTE_ADDR must hold what is written to it */
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         MmuWr(Ctx, N, i, RK_MMU_DTE_ADDR, MMU_DTE_ADDR_DUMMY_V2);
         if (MmuRd(Ctx, N, i, RK_MMU_DTE_ADDR) != MMU_DTE_ADDR_DUMMY_V2) {
             RKNPU_LOG("core %u IOMMU %u: DTE_ADDR is not functioning (reads 0x%08x)",
@@ -476,7 +482,7 @@ MmuEnable(
         goto out;
     }
 
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         MmuWr(Ctx, N, i, RK_MMU_DTE_ADDR, want);
         MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_ZAP_CACHE);
         MmuWr(Ctx, N, i, RK_MMU_INT_MASK, RK_MMU_IRQ_MASK);
@@ -514,14 +520,14 @@ NpuMmuEnsureLocked(
 
     if (!Ctx->Mmu.On || !Ctx->Mmu.Dt)
         return STATUS_INVALID_DEVICE_STATE;
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         if (!(MmuRd(Ctx, N, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING) ||
             ((MmuRd(Ctx, N, i, RK_MMU_DTE_ADDR) ^ want) & ~0xFu))
             ok = FALSE;
     }
     if (ok) {
         /* the ISR masks an instance that faults with no job to stop */
-        for (i = 0; i < RKNPU_MMUS_PER_CORE; i++)
+        for (i = 0; i < NpuMmuCount(Ctx, N); i++)
             if (MmuRd(Ctx, N, i, RK_MMU_INT_MASK) != RK_MMU_IRQ_MASK)
                 MmuWr(Ctx, N, i, RK_MMU_INT_MASK, RK_MMU_IRQ_MASK);
         return STATUS_SUCCESS;
@@ -549,7 +555,7 @@ NpuMmuDisableLocked(
         if (!MmuPoll(Ctx, N, MMU_NO_PAGING))
             RKNPU_LOG("core %u IOMMU: paging did not go off, status 0x%08x", N, MmuStatusPair(Ctx, N));
     }
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         MmuWr(Ctx, N, i, RK_MMU_INT_MASK, 0);
         MmuWr(Ctx, N, i, RK_MMU_DTE_ADDR, 0);
     }
@@ -574,7 +580,7 @@ NpuMmuIsr(
     BOOLEAN ours = FALSE;
     ULONG i, ms, iova, st;
 
-    for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         ms = MmuRd(Ctx, N, i, RK_MMU_INT_STATUS);
         if (!ms)
             continue;

@@ -22,4 +22,22 @@
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off);
 int munmap(void *addr, size_t len);
 
+/* charsiu 0.3's weight cache: an access hint, which the mapping ignores */
+#define POSIX_MADV_NORMAL       0
+#define POSIX_MADV_RANDOM       1
+#define POSIX_MADV_SEQUENTIAL   2
+#define POSIX_MADV_WILLNEED     3
+#define POSIX_MADV_DONTNEED     4
+#define MADV_DONTNEED           4
+static inline int posix_madvise(void *addr, size_t len, int adv)
+{
+	(void)addr; (void)len; (void)adv;
+	return 0;
+}
+static inline int madvise(void *addr, size_t len, int adv)
+{
+	(void)addr; (void)len; (void)adv;
+	return 0;
+}
+
 #endif

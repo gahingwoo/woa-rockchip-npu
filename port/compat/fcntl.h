@@ -24,6 +24,28 @@
  * process. CHARSIU_NPU_IDLE=1 keeps charsiu from asking, as on Linux.
  */
 int charsiu_compat_open(const char *path, int flags, ...);
+
+/* charsiu 0.3: a hint the CRT has no use for, and close-on-exec, which a
+ * process started again by /model never inherits here anyway (_execv makes a
+ * new process; descriptors opened with O_CLOEXEC are not inherited) */
+#define POSIX_FADV_NORMAL       0
+#define POSIX_FADV_RANDOM       1
+#define POSIX_FADV_SEQUENTIAL   2
+#define POSIX_FADV_WILLNEED     3
+#define POSIX_FADV_DONTNEED     4
+static inline int posix_fadvise(int fd, long long off, long long len, int adv)
+{
+	(void)fd; (void)off; (void)len; (void)adv;
+	return 0;
+}
+#define F_GETFD                 1
+#define F_SETFD                 2
+#define FD_CLOEXEC              1
+static inline int fcntl(int fd, int cmd, ...)
+{
+	(void)fd;
+	return cmd == F_GETFD ? 0 : 0;
+}
 #define open(...) charsiu_compat_open(__VA_ARGS__)
 
 #endif

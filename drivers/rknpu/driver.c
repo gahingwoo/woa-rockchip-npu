@@ -1,5 +1,13 @@
 /*
- * driver.c - RK3576 NPU (RKNN, two cores): device, interrupts, M2 IOCTLs
+ * driver.c - RK3576 NPU (RKNN, two cores) and RK3588 NPU (three cores):
+ *            device, interrupts, M2 IOCTLs
+ *
+ * The RK3588 (ACPI\RKCP3588, the edk2-rk3588 fork for the TaishanPi 4M)
+ * is the same driver with another NPU_SOC (below): three cores at
+ * 0xFDAB0000 + 0x10000 * n, GSIV 142, 143 and 144, core 0 with two IOMMU
+ * instances and cores 1 and 2 with one, each core with a CBUF of its own,
+ * and mainline rocket's RK3588 PC_TASK_CON. What follows says RK3576 where
+ * it was written for it; the RK3588 differences are in NPU_SOC.
  *
  * A KMDF function driver for ACPI\RKCP3576, which edk2-rk3576 publishes in
  * an SSDT (Npu.asl, OEM table ID RKNPU) only when "NPU (experimental)" is
@@ -65,9 +73,44 @@ EVT_WDF_FILE_CLEANUP NpuEvtFileCleanup;
 EVT_WDF_DEVICE_FILE_CREATE NpuEvtFileCreate;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP NpuEvtDeviceCleanup;
 
-#define REGS_MIN_LEN    RKNPU_REGS_WINDOW
+/* ------------------------------------------------------------ the SoCs */
 
-static const ULONG MmuOff[RKNPU_MMUS_PER_CORE] = { NPU_MMU0_OFF, NPU_MMU1_OFF };
+/*
+ * RK3576: edk2-rk3576 Npu.asl and Npu.c; rk3576.dtsi as the NPU series adds
+ * it. PMU 0x27380000, CRU 0x27200000.
+ */
+const NPU_SOC NpuSocRk3576 = {
+    RKNPU_SOC_RK3576, L"ACPI\\RKCP3576", 2, 0x8000u, RKNPU_REGS_WINDOW,
+    { 2, 2, 0 }, { { 0x2000u, 0x2100u }, { 0x2000u, 0x2100u }, { 0, 0 } },
+    RK3576_TASK_LAST_LAYER_CLEAR | RK3576_TASK_COUNT_CLEAR | RK3576_TASK_PP_EN | RK3576_TASK_NUMBER(1),
+    0x27380000ull, 0x230u, 0x1u, 0x570u, 0x01C00000u,
+    0x27200000ull, 86, 7, 0x3u, 28, { 0x200u, 0x1u, 0x0u, 0x130u, 0x1021u },
+    { 0x1C0u, 0, 0, 0, 0 }, { 2, 0, 0, 0, 0 },
+    RKNPU_BO_MAX_TOTAL_IOMMU, &rknpu_rc_rules_rk3576,
+};
+
+/*
+ * RK3588: rk3588-base.dtsi (rknn_core_0..2, rknn_mmu_0..2, GIC SPI 110..112),
+ * pm-domains.c rk3588_pm_domains (PD_NPU: PWR_STATUS 0x180 bit 1; NPUTOP,
+ * NPU1, NPU2: REPAIR_STATUS 0x290 bits 2..4), clk-rk3588.c "npu" (gates
+ * CLKGATE_CON27 bits 0, 2 aclk/hclk_npu1; CON28 bits 0, 2 aclk/hclk_npu2;
+ * CON29 bits 0, 1, 4 hclk_npu_root, clk_npu_dsu0, pclk_npu_root; CON30
+ * bits 6, 8 aclk/hclk_npu0; clk_npu_dsu0 = CLKSEL_CON73 mux [9:7] gpll
+ * cpll aupll npll spll, div [6:2]; the PLLs at PLL_CON 112, 104, 96, 120 and
+ * MODE_CON0 shifts 2, 8, 6, 0). PMU 0xFD8D8000, CRU 0xFD7C0000. IOVA: one
+ * table for every core as on the RK3576, but up to 3 GiB of buffers, since
+ * rocket gives each of charsiu's three fds an address space of its own and
+ * charsiu splits a model's weights across them.
+ */
+const NPU_SOC NpuSocRk3588 = {
+    RKNPU_SOC_RK3588, L"ACPI\\RKCP3588", 3, 0x10000u, RKNPU_REGS_WINDOW_RK3588,
+    { 2, 1, 1 }, { { 0x9000u, 0xA000u }, { 0xA000u, 0 }, { 0xA000u, 0 } },
+    RK3588_TASK_CON_ONE,
+    0xFD8D8000ull, 0x180u, 0x2u, 0x290u, 0x1Cu,
+    0xFD7C0000ull, 73, 7, 0x7u, 27, { 0x5u, 0x5u, 0x13u, 0x140u, 0x0u },
+    { 0x1C0u, 0x1A0u, 0x180u, 0x1E0u, 0 }, { 2, 8, 6, 0, 0 },
+    (SIZE_T)3072u << 20, &rknpu_rc_rules_rk3588,
+};
 
 /* ------------------------------------------------- PMU and CRU (read only) */
 
@@ -90,35 +133,48 @@ CruRd(
 }
 
 /*
- * The SSDT's _STA test: PD_NPU on (STATUS0 bit 0 clear), NPUTOP, NPU0 and
- * NPU1 on (REPAIR0 bits 22..24), the NPU clocks ungated.
+ * The SSDT's _STA test. RK3576: PD_NPU on (STATUS0 bit 0 clear), NPUTOP,
+ * NPU0 and NPU1 on (REPAIR0 bits 22..24), the NPU clocks ungated. RK3588:
+ * PD_NPU on (PWR_STATUS bit 1 clear), NPUTOP, NPU1 and NPU2 on (REPAIR
+ * bits 2..4), the NPU clocks ungated.
  */
 static BOOLEAN
 NpuDomainsOn(
+    _In_ const NPU_SOC *Soc,
     _In_ const rknpu_clock_info *C
     )
 {
-    return (C->pmu_status0 & 0x1) == 0 &&
-           (C->pmu_repair0 & 0x01C00000) == 0x01C00000 &&
-           (C->cru_gate28 & 0x200) == 0 && (C->cru_gate29 & 0x1) == 0 &&
-           (C->cru_gate31 & 0x130) == 0 && (C->cru_gate32 & 0x1021) == 0;
+    ULONG i;
+
+    if ((C->pmu_status & Soc->PmuStatusBit) != 0 ||
+        (C->pmu_repair & Soc->PmuRepairMask) != Soc->PmuRepairMask)
+        return FALSE;
+    for (i = 0; i < 5; i++)
+        if (C->cru_gate[i] & Soc->GateMask[i])
+            return FALSE;
+    return TRUE;
 }
 
-/* GPLL as edk2-rk3576 Npu.c NpuGpllRate() computes it. */
+/* A PLL as edk2-rk3576 Npu.c NpuGpllRate() computes the GPLL (the RK3588
+ * PLLs have the same CON0..2 fields). 0 for a mux value with no PLL. */
 static ULONG
-NpuGpllHz(
-    _In_ PDEVICE_CONTEXT Ctx
+NpuPllHz(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Mux
     )
 {
-    ULONG con0, con1, m, p, s;
+    ULONG con0, con1, m, p, s, at;
     SHORT k;
     LONGLONG rate;
 
-    if (((CruRd(Ctx, CRU_MODE_CON00) >> CRU_GPLL_MODE_SHIFT) & 0x3) != 1)
+    if (Mux >= NPU_PLL_MUXES || Ctx->Soc->PllCon0[Mux] == 0)
+        return 0;
+    at = Ctx->Soc->PllCon0[Mux];
+    if (((CruRd(Ctx, CRU_MODE_CON00) >> Ctx->Soc->PllModeShift[Mux]) & 0x3) != 1)
         return OSC_HZ;
-    con0 = CruRd(Ctx, CRU_GPLL_CON0);
-    con1 = CruRd(Ctx, CRU_GPLL_CON0 + 4);
-    k = (SHORT)(CruRd(Ctx, CRU_GPLL_CON0 + 8) & 0xFFFF);
+    con0 = CruRd(Ctx, at);
+    con1 = CruRd(Ctx, at + 4);
+    k = (SHORT)(CruRd(Ctx, at + 8) & 0xFFFF);
     if (con0 & 0x8000)
         return OSC_HZ;
     m = con0 & 0x3FF;
@@ -139,21 +195,24 @@ NpuReadClocks(
     _Out_ rknpu_clock_info *C
     )
 {
+    const NPU_SOC *soc = Ctx->Soc;
+    ULONG i;
+
     RtlZeroMemory(C, sizeof(*C));
     if (!Ctx->Pmu || !Ctx->Cru)
         return FALSE;
 
-    C->pmu_status0  = PmuRd(Ctx, PMU_STATUS0);
-    C->pmu_repair0  = PmuRd(Ctx, PMU_REPAIR0);
-    C->cru_clksel86 = CruRd(Ctx, CRU_CLKSEL86);
-    C->cru_gate28   = CruRd(Ctx, CRU_GATE(28));
-    C->cru_gate29   = CruRd(Ctx, CRU_GATE(29));
-    C->cru_gate31   = CruRd(Ctx, CRU_GATE(31));
-    C->cru_gate32   = CruRd(Ctx, CRU_GATE(32));
-    C->gpll_hz      = NpuGpllHz(Ctx);
-    /* clk_rknn_dsu0: mux [8:7] (0 = gpll), div [6:2] */
-    if (((C->cru_clksel86 >> 7) & 0x3) == 0)
-        C->dsu0_hz = C->gpll_hz / (((C->cru_clksel86 >> 2) & 0x1F) + 1);
+    C->pmu_status = PmuRd(Ctx, soc->PmuStatusOff);
+    C->pmu_repair = PmuRd(Ctx, soc->PmuRepairOff);
+    C->cru_clksel = CruRd(Ctx, CRU_CLKSEL(soc->Clksel));
+    C->cru_gate_first = soc->GateFirst;
+    for (i = 0; i < 5; i++)
+        C->cru_gate[i] = CruRd(Ctx, CRU_GATE(soc->GateFirst + i));
+    /* the dsu0 clock: mux at MuxShift, div [6:2] */
+    C->dsu0_mux = (C->cru_clksel >> soc->MuxShift) & soc->MuxMask;
+    C->pll_hz = NpuPllHz(Ctx, C->dsu0_mux);
+    if (C->pll_hz)
+        C->dsu0_hz = C->pll_hz / (((C->cru_clksel >> 2) & 0x1F) + 1);
     return TRUE;
 }
 
@@ -171,7 +230,7 @@ NpuSafeToRead(
 
     if (!NpuReadClocks(Ctx, &c))
         return TRUE;
-    return NpuDomainsOn(&c);
+    return NpuDomainsOn(Ctx->Soc, &c);
 }
 
 /*
@@ -184,20 +243,21 @@ NpuSafeToReadFast(
     _In_ PDEVICE_CONTEXT Ctx
     )
 {
+    const NPU_SOC *soc = Ctx->Soc;
     rknpu_clock_info c;
+    ULONG i;
 
     if (!Ctx->Pmu || !Ctx->Cru)
         return TRUE;
     RtlZeroMemory(&c, sizeof(c));
-    c.pmu_status0 = PmuRd(Ctx, PMU_STATUS0);
-    if (c.pmu_status0 & 0x1)
+    c.pmu_status = PmuRd(Ctx, soc->PmuStatusOff);
+    if (c.pmu_status & soc->PmuStatusBit)
         return FALSE;
-    c.pmu_repair0 = PmuRd(Ctx, PMU_REPAIR0);
-    c.cru_gate28  = CruRd(Ctx, CRU_GATE(28));
-    c.cru_gate29  = CruRd(Ctx, CRU_GATE(29));
-    c.cru_gate31  = CruRd(Ctx, CRU_GATE(31));
-    c.cru_gate32  = CruRd(Ctx, CRU_GATE(32));
-    return NpuDomainsOn(&c);
+    c.pmu_repair = PmuRd(Ctx, soc->PmuRepairOff);
+    for (i = 0; i < 5; i++)
+        if (soc->GateMask[i])
+            c.cru_gate[i] = CruRd(Ctx, CRU_GATE(soc->GateFirst + i));
+    return NpuDomainsOn(soc, &c);
 }
 
 /* -------------------------------------------------------- interrupts */
@@ -211,7 +271,7 @@ NpuEvtIsr(
     PDEVICE_CONTEXT ctx = GetContext(WdfInterruptGetDevice(Interrupt));
     ULONG n = GetInterruptContext(Interrupt)->CoreIndex;
     CORE_STATE *core = &ctx->Core[n];
-    ULONG base = NpuCoreBase(n);
+    ULONG base = NpuCoreBase(ctx, n);
     BOOLEAN ours = FALSE;
     ULONG st;
 
@@ -233,7 +293,7 @@ NpuEvtIsr(
         ours = TRUE;
     }
 
-    /* The core's two IOMMU instances share the line (M6: a fault stops the job). */
+    /* The core's IOMMU instances share the line (M6: a fault stops the job). */
     if (NpuMmuIsr(ctx, n))
         ours = TRUE;
 
@@ -295,24 +355,26 @@ NpuEvtPrepareHardware(
             nint++;
         }
     }
-    if (nmem == 0 || ctx->RegsLen < REGS_MIN_LEN || nint < RKNPU_NUM_CORES) {
-        RKNPU_LOG("resources: %u memory (first 0x%llx+0x%llx), %u interrupts; need 64 KiB and 2",
-                  nmem, ctx->RegsPa.QuadPart, (ULONGLONG)ctx->RegsLen, nint);
+    if (nmem == 0 || ctx->RegsLen < ctx->Soc->RegsLen || nint < NpuCores(ctx)) {
+        RKNPU_LOG("resources: %u memory (first 0x%llx+0x%llx), %u interrupts; need 0x%x bytes and %u",
+                  nmem, ctx->RegsPa.QuadPart, (ULONGLONG)ctx->RegsLen, nint, ctx->Soc->RegsLen,
+                  NpuCores(ctx));
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    ctx->Regs = (PUCHAR)MmMapIoSpaceEx(ctx->RegsPa, REGS_MIN_LEN, PAGE_READWRITE | PAGE_NOCACHE);
+    ctx->Regs = (PUCHAR)MmMapIoSpaceEx(ctx->RegsPa, ctx->Soc->RegsLen, PAGE_READWRITE | PAGE_NOCACHE);
     if (!ctx->Regs)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     /* Not in _CRS, and not fatal: GET_INFO then reports no clocks. */
-    pa.QuadPart = PMU_PAGE_PA;
+    pa.QuadPart = (LONGLONG)ctx->Soc->PmuPa;
     ctx->Pmu = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
-    pa.QuadPart = CRU_PAGE_PA;
+    pa.QuadPart = (LONGLONG)ctx->Soc->CruPa;
     ctx->Cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
 
-    RKNPU_LOG("registers at 0x%llx+0x%llx, GSIV %u/%u, PMU %s, CRU %s",
-              ctx->RegsPa.QuadPart, (ULONGLONG)ctx->RegsLen, ctx->Core[0].Gsiv, ctx->Core[1].Gsiv,
+    RKNPU_LOG("RK%x: registers at 0x%llx+0x%llx, GSIV %u/%u/%u, PMU %s, CRU %s",
+              ctx->Soc->Soc, ctx->RegsPa.QuadPart, (ULONGLONG)ctx->RegsLen, ctx->Core[0].Gsiv,
+              ctx->Core[1].Gsiv, ctx->Core[2].Gsiv,
               ctx->Pmu ? "mapped" : "not mapped", ctx->Cru ? "mapped" : "not mapped");
     return STATUS_SUCCESS;
 }
@@ -336,10 +398,68 @@ NpuEvtReleaseHardware(
         ctx->Pmu = NULL;
     }
     if (ctx->Regs) {
-        MmUnmapIoSpace(ctx->Regs, REGS_MIN_LEN);
+        MmUnmapIoSpace(ctx->Regs, ctx->Soc->RegsLen);
         ctx->Regs = NULL;
     }
     return STATUS_SUCCESS;
+}
+
+/*
+ * The first board run's answer, on disk: what `rknputest info` checks, under
+ * Device Parameters as DWORDs, written at every D0 entry (PASSIVE_LEVEL) so
+ * `reg query` reads it with no tool at all:
+ *   ProbeSoc 0x3576 / 0x3588, ProbeCores, ProbeDomainsOn, ProbePmuStatus,
+ *   ProbePmuRepair, ProbeDsu0Hz, ProbeDsu0Mux,
+ *   ProbeCore<n>Version, ProbeCore<n>VersionNum, ProbeCore<n>Gsiv,
+ *   ProbeCore<n>Mmu0, ProbeCore<n>Mmu1 (MMU STATUS; 0 for an instance the
+ *   core does not have).
+ * Reads only; no flush (D0 entry is not a hang suspect).
+ */
+static VOID
+NpuProbeSet(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PCWSTR Name,
+    _In_ ULONG Value
+    )
+{
+    UNICODE_STRING n;
+
+    RtlInitUnicodeString(&n, Name);
+    (VOID)WdfRegistryAssignULong(Ctx->CrumbKey, &n, Value);
+}
+
+static VOID
+NpuProbeReport(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ const rknpu_clock_info *C,
+    _In_ BOOLEAN ClocksValid
+    )
+{
+    static const PCWSTR nm[RKNPU_NUM_CORES][5] = {
+        { L"ProbeCore0Version", L"ProbeCore0VersionNum", L"ProbeCore0Gsiv", L"ProbeCore0Mmu0", L"ProbeCore0Mmu1" },
+        { L"ProbeCore1Version", L"ProbeCore1VersionNum", L"ProbeCore1Gsiv", L"ProbeCore1Mmu0", L"ProbeCore1Mmu1" },
+        { L"ProbeCore2Version", L"ProbeCore2VersionNum", L"ProbeCore2Gsiv", L"ProbeCore2Mmu0", L"ProbeCore2Mmu1" },
+    };
+    ULONG n;
+
+    if (!Ctx->CrumbKey)
+        return;
+    NpuProbeSet(Ctx, L"ProbeSoc", Ctx->Soc->Soc);
+    NpuProbeSet(Ctx, L"ProbeCores", NpuCores(Ctx));
+    NpuProbeSet(Ctx, L"ProbeDomainsOn", ClocksValid ? (NpuDomainsOn(Ctx->Soc, C) ? 1 : 0) : 0xFFFFFFFFu);
+    NpuProbeSet(Ctx, L"ProbePmuStatus", C->pmu_status);
+    NpuProbeSet(Ctx, L"ProbePmuRepair", C->pmu_repair);
+    NpuProbeSet(Ctx, L"ProbeDsu0Hz", C->dsu0_hz);
+    NpuProbeSet(Ctx, L"ProbeDsu0Mux", C->dsu0_mux);
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        ULONG base = NpuCoreBase(Ctx, n);
+
+        NpuProbeSet(Ctx, nm[n][0], NpuRd(Ctx, base + PC_VERSION));
+        NpuProbeSet(Ctx, nm[n][1], NpuRd(Ctx, base + PC_VERSION_NUM));
+        NpuProbeSet(Ctx, nm[n][2], Ctx->Core[n].Gsiv);
+        NpuProbeSet(Ctx, nm[n][3], NpuRd(Ctx, NpuMmuBase(Ctx, n, 0) + RK_MMU_STATUS));
+        NpuProbeSet(Ctx, nm[n][4], NpuMmuCount(Ctx, n) > 1 ? NpuRd(Ctx, NpuMmuBase(Ctx, n, 1) + RK_MMU_STATUS) : 0);
+    }
 }
 
 /* No power change: the firmware powered the NPU and nothing here moves it. */
@@ -351,14 +471,16 @@ NpuEvtD0Entry(
 {
     PDEVICE_CONTEXT ctx = GetContext(Device);
     rknpu_clock_info c;
+    BOOLEAN clocks;
     ULONG n;
 
     UNREFERENCED_PARAMETER(PreviousState);
 
-    if (NpuReadClocks(ctx, &c)) {
-        RKNPU_LOG("D0 entry: STATUS0 0x%08x REPAIR0 0x%08x CLKSEL86 0x%08x, gpll %u Hz, dsu0 %u Hz",
-                  c.pmu_status0, c.pmu_repair0, c.cru_clksel86, c.gpll_hz, c.dsu0_hz);
-        if (!NpuDomainsOn(&c)) {
+    clocks = NpuReadClocks(ctx, &c);
+    if (clocks) {
+        RKNPU_LOG("D0 entry: PMU status 0x%08x repair 0x%08x CLKSEL%u 0x%08x, mux %u pll %u Hz, dsu0 %u Hz",
+                  c.pmu_status, c.pmu_repair, ctx->Soc->Clksel, c.cru_clksel, c.dsu0_mux, c.pll_hz, c.dsu0_hz);
+        if (!NpuDomainsOn(ctx->Soc, &c)) {
             /* _STA said on when the device was enumerated; something has
              * changed since. Reading the NPU now could be an SError. */
             RKNPU_LOG("D0 entry: the NPU is not powered or not clocked; failing the start");
@@ -366,18 +488,19 @@ NpuEvtD0Entry(
         }
     }
 
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
-        ULONG base = NpuCoreBase(n);
+    for (n = 0; n < NpuCores(ctx); n++) {
+        ULONG base = NpuCoreBase(ctx, n);
 
         RKNPU_LOG("core %u version=0x%08x version_num=0x%08x mmu status=0x%08x/0x%08x",
                   n, NpuRd(ctx, base + PC_VERSION), NpuRd(ctx, base + PC_VERSION_NUM),
-                  NpuRd(ctx, base + NPU_MMU0_OFF + RK_MMU_STATUS),
-                  NpuRd(ctx, base + NPU_MMU1_OFF + RK_MMU_STATUS));
+                  NpuRd(ctx, NpuMmuBase(ctx, n, 0) + RK_MMU_STATUS),
+                  NpuMmuCount(ctx, n) > 1 ? NpuRd(ctx, NpuMmuBase(ctx, n, 1) + RK_MMU_STATUS) : 0);
         /* stale interrupt state, before the interrupts are connected */
         NpuWr(ctx, base + PC_INTERRUPT_MASK, 0);
         NpuWr(ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
     }
     NpuM3D0Entry(ctx);      /* records each core's version, to check a reset against */
+    NpuProbeReport(ctx, &c, clocks);
     return STATUS_SUCCESS;
 }
 
@@ -416,9 +539,10 @@ NpuFillCore(
     )
 {
     CORE_STATE *core = &Ctx->Core[N];
-    ULONG base = NpuCoreBase(N);
+    ULONG base = NpuCoreBase(Ctx, N);
     ULONG i;
 
+    O->mmu_count = NpuMmuCount(Ctx, N);
     if (ReadHw) {
         O->pc_version          = NpuRd(Ctx, base + PC_VERSION);
         O->pc_version_num      = NpuRd(Ctx, base + PC_VERSION_NUM);
@@ -428,11 +552,13 @@ NpuFillCore(
         O->pc_interrupt_raw    = NpuRd(Ctx, base + PC_INTERRUPT_RAW_STATUS);
         O->pc_task_con         = NpuRd(Ctx, base + PC_TASK_CON);
         O->pc_task_status      = NpuRd(Ctx, base + PC_TASK_STATUS);
-        for (i = 0; i < RKNPU_MMUS_PER_CORE; i++) {
-            O->mmu_status[i]      = NpuRd(Ctx, base + MmuOff[i] + RK_MMU_STATUS);
-            O->mmu_dte_addr[i]    = NpuRd(Ctx, base + MmuOff[i] + RK_MMU_DTE_ADDR);
-            O->mmu_int_rawstat[i] = NpuRd(Ctx, base + MmuOff[i] + RK_MMU_INT_RAWSTAT);
-            O->mmu_int_mask[i]    = NpuRd(Ctx, base + MmuOff[i] + RK_MMU_INT_MASK);
+        for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
+            ULONG m = NpuMmuBase(Ctx, N, i);
+
+            O->mmu_status[i]      = NpuRd(Ctx, m + RK_MMU_STATUS);
+            O->mmu_dte_addr[i]    = NpuRd(Ctx, m + RK_MMU_DTE_ADDR);
+            O->mmu_int_rawstat[i] = NpuRd(Ctx, m + RK_MMU_INT_RAWSTAT);
+            O->mmu_int_mask[i]    = NpuRd(Ctx, m + RK_MMU_INT_MASK);
         }
     }
     O->gsiv           = core->Gsiv;
@@ -481,20 +607,21 @@ NpuEvtIoDeviceControl(
         RtlZeroMemory(o, sizeof(*o));
         o->interface_version = RKNPU_INTERFACE_VERSION;
         o->struct_size = sizeof(*o);
-        o->core_count = RKNPU_NUM_CORES;
+        o->core_count = NpuCores(ctx);
+        o->soc = ctx->Soc->Soc;
         o->regs_pa = (ULONGLONG)ctx->RegsPa.QuadPart;
         o->regs_len = (ULONG)ctx->RegsLen;
         if (ctx->InterruptsConnected)
             o->flags |= RKNPU_INFO_INTERRUPTS_CONNECTED;
         if (NpuReadClocks(ctx, &o->clocks)) {
             o->flags |= RKNPU_INFO_CLOCKS_VALID;
-            on = NpuDomainsOn(&o->clocks);
+            on = NpuDomainsOn(ctx->Soc, &o->clocks);
         } else {
             on = TRUE;      /* _STA's word for it */
         }
         if (on)
             o->flags |= RKNPU_INFO_DOMAINS_ON;
-        for (i = 0; i < RKNPU_NUM_CORES; i++)
+        for (i = 0; i < NpuCores(ctx); i++)
             NpuFillCore(ctx, i, on, &o->core[i]);
         o->m3_version = RKNPU_M3_VERSION;
         o->bo_count = ctx->BoCount;
@@ -523,7 +650,7 @@ NpuEvtIoDeviceControl(
         off = in->offset;           /* METHOD_BUFFERED: in and out share the buffer */
         n = in->count;
         /* only the blocks the device tree describes (rknpu_ioctl.h) */
-        if (!rknpu_read_range_ok(off, n)) {
+        if (!rknpu_read_range_ok_soc(ctx->Soc->Soc, off, n)) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
@@ -661,6 +788,31 @@ NpuEvtFileCreate(
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
+/*
+ * Which SoC: the hardware ID the firmware's SSDT gave the device. The
+ * interrupt objects are made in device add, before the resources are seen,
+ * so this has to be known here; anything not RKCP3588 is the RK3576.
+ */
+static const NPU_SOC *
+NpuSocFromHardwareId(
+    _In_ PWDFDEVICE_INIT DeviceInit
+    )
+{
+    WCHAR ids[256];
+    ULONG len = 0, i;
+
+    RtlZeroMemory(ids, sizeof(ids));
+    if (!NT_SUCCESS(WdfFdoInitQueryProperty(DeviceInit, DevicePropertyHardwareID,
+                                            sizeof(ids) - 2 * sizeof(WCHAR), ids, &len)))
+        return &NpuSocRk3576;
+    /* a MULTI_SZ: any entry that contains RKCP3588 */
+    for (i = 0; i + 8 <= ARRAYSIZE(ids) - 2; i++)
+        if (ids[i] == L'R' && ids[i + 1] == L'K' && ids[i + 2] == L'C' && ids[i + 3] == L'P' &&
+            ids[i + 4] == L'3' && ids[i + 5] == L'5' && ids[i + 6] == L'8' && ids[i + 7] == L'8')
+            return &NpuSocRk3588;
+    return &NpuSocRk3576;
+}
+
 /* Device Parameters values that decide the device's security, read before
  * the device object exists (m3.c reads the rest at start). */
 static ULONG
@@ -699,9 +851,12 @@ NpuEvtDeviceAdd(
      * which interactive users get in */
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
     BOOLEAN userAccess = FALSE;
+    const NPU_SOC *soc;
     WDFKEY key;
 
     UNREFERENCED_PARAMETER(Driver);
+
+    soc = NpuSocFromHardwareId(DeviceInit);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = NpuEvtPrepareHardware;
@@ -740,7 +895,9 @@ NpuEvtDeviceAdd(
 
     ctx = GetContext(device);
     ctx->Device = device;
+    ctx->Soc = soc;
     ctx->UserAccess = userAccess;
+    RKNPU_LOG("%ws: RK%x, %u cores", soc->HardwareId, soc->Soc, soc->Cores);
     if (userAccess)
         RKNPU_LOG("UserAccess = 1: interactive users may open the device in IOMMU mode");
     status = NpuM3DeviceInit(ctx);
@@ -752,8 +909,8 @@ NpuEvtDeviceAdd(
         return status;
 
     /* Interrupt objects take the interrupt resources in creation order:
-     * GSIV 279 (core 0), then 280 (core 1). */
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
+     * RK3576 GSIV 279 (core 0), then 280 (core 1); RK3588 142, 143, 144. */
+    for (n = 0; n < NpuCores(ctx); n++) {
         status = NpuCreateInterrupt(device, n, &ctx->Core[n].Interrupt);
         if (!NT_SUCCESS(status))
             return status;

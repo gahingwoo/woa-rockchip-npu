@@ -32,6 +32,27 @@
  *                                        stream (RKNPU_SUBMIT_COPY)
  *   GEM_CLOSE                            FREE_BO, after the device's last job
  *
+ * THE SoC. charsiu 0.3 drives the RK3576, the RK3588 and the RK356x, each
+ * with its own register stream, and asks charsiu_soc() which one it is on.
+ * device.c reads that from the device tree (the rocket core's compatible,
+ * or the machine's); here the driver says it: rknpu_info.soc, from the
+ * hardware ID the firmware's SSDT gave the device (ACPI\RKCP3576 or
+ * ACPI\RKCP3588). CHARSIU_SOC overrides it as on Linux. A driver older than
+ * interface 2 only ever bound the RK3576. charsiu_open_rk3588() opens only
+ * on an RK3588 and charsiu_open() only on an RK3576, as device.c does.
+ *
+ * THE RK3588'S THREE CORES. rocket gives charsiu one node for all three
+ * cores and its scheduler runs each fd's jobs on whichever core is free;
+ * charsiu's RK3588 backend opens one fd a core (CHARSIU_NPU3588_CORES). Here
+ * the device of open order i asks core i mod core_count first, then the
+ * others, so three devices land on three cores, and a fourth still finds a
+ * free one. Each RK3588 core has a CBUF of its own, so the driver never
+ * makes two RK3588 jobs wait for each other (the RK3576's shared-CBUF rule
+ * is the RK3576's alone).
+ *
+ * ONE PROCESS ON THE NPU (charsiu_npu_lock): device.c's flock on
+ * /run/lock/charsiu-npu.lock is a named mutex here (rkx_npu_lock).
+ *
  * Running N jobs of one submit back to back on one core is what rocket does
  * too: they share one entity, and an entity's jobs never overlap. Waiting for
  * more than a BO's own fences is never wrong, only slower; M5 is where that
@@ -109,6 +130,7 @@
 struct charsiu_device {
 	struct rkx *x;
 	unsigned index;                 /* open order, for the core preference */
+	unsigned ncores;                /* rknpu_info.core_count: 2 (RK3576) or 3 (RK3588) */
 	pthread_mutex_t lock;
 
 	int pending;                    /* a SUBMIT not yet waited for */
@@ -160,6 +182,7 @@ static void async_start(struct charsiu_device *dev);
 static void async_stop(struct charsiu_device *dev);
 static int async_join(struct charsiu_device *dev);
 
+static void user_dc_defaults(void);
 static unsigned dev_count;              /* opened so far, under no lock: open is single-threaded */
 static pthread_mutex_t open_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -362,11 +385,14 @@ static int dev_wait(struct charsiu_device *dev, unsigned ms)
  * probe says they trap, both are off before npudev reads them (it reads
  * each once, at its first decode call, after the devices are open), and a
  * user's =1 is overridden with one line saying so. Where they work, the
- * defaults stand.
+ * defaults stand. charsiu 0.3's RK3588 decode attention does the same
+ * (CHARSIU_NPU3588_DATTN_DCC, DC CVAC on the mirror's new positions), so it
+ * goes on the same list: off where it traps, FINI_BO instead.
  */
 static void user_dc_defaults(void)
 {
-	static const char *const nm[] = { "CHARSIU_NPU_EARLY_DONE", "CHARSIU_NPU_USER_CLEAN" };
+	static const char *const nm[] = { "CHARSIU_NPU_EARLY_DONE", "CHARSIU_NPU_USER_CLEAN",
+					  "CHARSIU_NPU3588_DATTN_DCC" };
 	static int done;
 	unsigned i;
 
@@ -385,7 +411,159 @@ static void user_dc_defaults(void)
 	}
 }
 
+/* ------------------------------------------------------------ the SoC */
+
+static int soc_known;
+static enum charsiu_soc soc_cached;
+static char soc_what[96];
+
+/* What the driver says, once a process: rknpu_info.soc. */
+static enum charsiu_soc soc_from_driver(char *what, size_t n)
+{
+	rknpu_info info;
+	unsigned got = 0;
+	struct rkx *x;
+	int err = 0;
+
+	if (soc_known) {
+		if (what)
+			snprintf(what, n, "%s", soc_what);
+		return soc_cached;
+	}
+	soc_known = 1;
+	soc_cached = CHARSIU_SOC_UNKNOWN;
+	x = rkx_open(getenv("CHARSIU_ACCEL"), &err);
+	if (!x) {
+		snprintf(soc_what, sizeof(soc_what), "no rknpu.sys device (\\\\.\\RKNPU, %d)", err);
+	} else {
+		memset(&info, 0, sizeof(info));
+		if (rkx_ioctl(x, IOCTL_RKNPU_GET_INFO, NULL, 0, &info, sizeof(info), &got) || got < 16) {
+			snprintf(soc_what, sizeof(soc_what), "rknpu.sys does not answer GET_INFO");
+		} else if (info.interface_version < 2) {
+			/* an interface 1 driver bound ACPI\RKCP3576 only */
+			soc_cached = CHARSIU_SOC_RK3576;
+			snprintf(soc_what, sizeof(soc_what), "rknpu.sys interface %u (RK3576 only)",
+				 info.interface_version);
+		} else {
+			soc_cached = info.soc == RKNPU_SOC_RK3588 ? CHARSIU_SOC_RK3588 :
+				     info.soc == RKNPU_SOC_RK3576 ? CHARSIU_SOC_RK3576 : CHARSIU_SOC_OTHER;
+			snprintf(soc_what, sizeof(soc_what), "rknpu.sys, soc 0x%x, %u cores", info.soc,
+				 info.core_count);
+		}
+		rkx_close(x);
+	}
+	if (what)
+		snprintf(what, n, "%s", soc_what);
+	return soc_cached;
+}
+
+/* device.c's reads a device tree under root; here there is none to read, so
+ * the driver answers whatever the root (charsiu doctor's fake roots are a
+ * Linux test). */
+enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n)
+{
+	(void)root;
+	return soc_from_driver(what, n);
+}
+
+enum charsiu_soc charsiu_soc(char *what, size_t n)
+{
+	const char *e = getenv("CHARSIU_SOC");
+
+	/* before any backend reads its switches: the RK3588 backend reads
+	 * CHARSIU_NPU3588_DATTN_DCC when it is made, before its first open */
+	user_dc_defaults();
+
+	if (e && *e) {
+		if (what)
+			snprintf(what, n, "CHARSIU_SOC=%s", e);
+		return !strcmp(e, "rk3576") ? CHARSIU_SOC_RK3576
+		     : !strcmp(e, "rk3588") ? CHARSIU_SOC_RK3588
+		     : !strcmp(e, "rk356x") ? CHARSIU_SOC_RK356X : CHARSIU_SOC_OTHER;
+	}
+	return soc_from_driver(what, n);
+}
+
+const char *charsiu_soc_name(enum charsiu_soc soc)
+{
+	switch (soc) {
+	case CHARSIU_SOC_RK3576: return "rk3576";
+	case CHARSIU_SOC_RK3588: return "rk3588";
+	case CHARSIU_SOC_RK356X: return "rk356x";
+	case CHARSIU_SOC_OTHER:  return "not an rk3576, rk3588 or rk356x";
+	default:                 return "unknown";
+	}
+}
+
+/* ONE PROCESS ON THE NPU: device.c's flock, as a named mutex (rkx_npu_lock). */
+int charsiu_npu_lock(void)
+{
+	static int state = -2;
+	const char *e = getenv("CHARSIU_NPU_LOCK");
+
+	if (state != -2)
+		return state;
+	if (e && !strcmp(e, "0"))
+		return state = 0;
+	return state = rkx_npu_lock();
+}
+
+/* device.c names the holder's pid from the lock file; a mutex has no file */
+int charsiu_npu_lock_holder(const char *file)
+{
+	(void)file;
+	return 0;
+}
+
+size_t charsiu_bo_bytes_live, charsiu_bo_bytes_peak;
+
+void charsiu_bo_count(long long delta)
+{
+	size_t now = __atomic_add_fetch(&charsiu_bo_bytes_live, (size_t)delta, __ATOMIC_RELAXED);
+
+	if (delta > 0 && now > __atomic_load_n(&charsiu_bo_bytes_peak, __ATOMIC_RELAXED))
+		__atomic_store_n(&charsiu_bo_bytes_peak, now, __ATOMIC_RELAXED);
+}
+
+static struct charsiu_device *open_dev(const char *path);
+
+/* device.c's guard: the stream a caller builds is one SoC's; say it once. */
+static struct charsiu_device *open_on(const char *path, enum charsiu_soc want)
+{
+	char what[160];
+	enum charsiu_soc soc;
+	static int said;
+
+	charsiu_note_install();
+	soc = charsiu_soc(what, sizeof(what));
+	if (soc != want) {
+		if (!said++)
+			fprintf(stderr, "charsiu: this NPU is %s (%s), and this register stream is the "
+				"%s's, so the NPU is not opened and charsiu runs on the CPU "
+				"(CHARSIU_SOC=%s overrides)\n", charsiu_soc_name(soc), what,
+				charsiu_soc_name(want), charsiu_soc_name(want));
+		return NULL;
+	}
+	charsiu_npu_lock();
+	return open_dev(path);
+}
+
 struct charsiu_device *charsiu_open(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK3576);
+}
+
+struct charsiu_device *charsiu_open_rk3588(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK3588);
+}
+
+struct charsiu_device *charsiu_open_rk356x(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK356X);
+}
+
+static struct charsiu_device *open_dev(const char *path)
 {
 	struct charsiu_device *dev;
 	struct rkx *x;
@@ -393,7 +571,6 @@ struct charsiu_device *charsiu_open(const char *path)
 	unsigned got = 0;
 	int err = 0;
 
-	charsiu_note_install();
 	/*
 	 * device.c's path is a Linux node (/dev/accel/accelN); nothing that
 	 * names one means anything here. CHARSIU_ACCEL still picks the device.
@@ -430,6 +607,8 @@ struct charsiu_device *charsiu_open(const char *path)
 		return NULL;
 	}
 	dev->x = x;
+	/* interface 2: the SoC's cores (the check above refused interface 1) */
+	dev->ncores = info.core_count >= 1 && info.core_count <= RKNPU_NUM_CORES ? info.core_count : 2;
 	/* M6: an M4 driver leaves these 0, which is M4's model */
 	dev->mem_mode = info.m6_version ? info.mem_mode : RKNPU_MEM_BYPASS;
 	dev->cached = info.m6_version && info.bo_cached;
@@ -570,6 +749,7 @@ int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo 
 	bo->map = (void *)(uintptr_t)mb.user_va;
 	dev->bos++;
 	dev->bo_bytes += cb.size;
+	charsiu_bo_count((long long)size);
 	if (dev->bos > dev->bo_peak)
 		dev->bo_peak = dev->bos;
 	if (dev->bo_bytes > dev->bo_bytes_peak)
@@ -612,6 +792,7 @@ void charsiu_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo)
 	if (!rkx_ioctl(dev->x, IOCTL_RKNPU_FREE_BO, &fh, sizeof(fh), NULL, 0, &got)) {
 		dev->bos--;
 		dev->bo_bytes -= size;
+		charsiu_bo_count(-(long long)bo->size);
 	}
 	pthread_mutex_unlock(&dev->lock);
 	bo->handle = 0;
@@ -791,7 +972,7 @@ static int submit_chunk(struct charsiu_device *dev, rknpu_submit_m7_in *m7)
 		inlen = sizeof(*m7);
 	}
 	for (;;) {
-		in->core = (dev->index + try) % RKNPU_NUM_CORES;
+		in->core = (dev->index + try) % dev->ncores;
 		memset(&o8, 0, sizeof(o8));
 		ts = rkx_now_us();
 		r = rkx_ioctl(dev->x, IOCTL_RKNPU_SUBMIT, m7, inlen, &o8,
@@ -806,9 +987,9 @@ static int submit_chunk(struct charsiu_device *dev, rknpu_submit_m7_in *m7)
 		}
 		if (r != -EBUSY)
 			break;
-		/* the other handle's job on that core; try the other core, then wait */
+		/* another handle's job on that core; try the other cores, then wait */
 		dev->busy++;
-		if (++try % RKNPU_NUM_CORES)
+		if (++try % dev->ncores)
 			continue;
 		if (!t0)
 			t0 = rkx_now_us();
@@ -840,7 +1021,7 @@ static int submit_chunk(struct charsiu_device *dev, rknpu_submit_m7_in *m7)
 			r == -EACCES ? ", a stream wrote the PC block, a register charsiu never "
 				       "writes, or an address outside this device's buffers (the "
 				       "driver's debug log and its M3Value breadcrumbs name the entry)" :
-			r == -EBUSY ? ", both cores stayed busy" : "");
+			r == -EBUSY ? ", every core stayed busy" : "");
 		return r;
 	}
 	dev->pending = 1;

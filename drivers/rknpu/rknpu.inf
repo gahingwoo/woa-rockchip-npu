@@ -1,5 +1,5 @@
 ;
-; rknpu.inf - RK3576 NPU (RKNN, two cores)
+; rknpu.inf - RK3576 NPU (RKNN, two cores) and RK3588 NPU (three cores)
 ;
 ; Device setup class: ComputeAccelerator, which Device Manager lists as
 ; "Neural processors" (the class MCDM NPU drivers such as Intel's use).
@@ -16,6 +16,11 @@
 ; interrupts and gives tools\rknputest access (\\.\RKNPU, administrators
 ; only). It runs an NPU job only when asked to through the M3 IOCTLs
 ; (rknputest m3); until then it does what the M2 driver did.
+;
+; It also binds ACPI\RKCP3588, the RK3588 NPU (three cores at 0xFDAB0000,
+; GSIV 142..144), which the edk2-rk3588 fork for the TaishanPi 4M publishes
+; behind its own "NPU" setup option; the same driver picks the RK3588 layout
+; from that hardware ID.
 ;
 ; rknpu.man, the performance counter manifest ("RK3576 NPU", "RK3576 NPU
 ; Memory"), is copied into the driver store beside rknpu.sys. An INF has no
@@ -58,6 +63,7 @@ rknpu.man = 1
 
 [Standard.NTARM64.10.0...16299]
 %RKNPU.DeviceDesc% = RKNPU_Inst,ACPI\RKCP3576
+%RKNPU88.DeviceDesc% = RKNPU_Inst,ACPI\RKCP3588
 
 [RKNPU_Inst.NT]
 CopyFiles = RKNPU_CopyFiles
@@ -100,7 +106,8 @@ KmdfLibraryVersion = 1.31
 
 [Strings]
 ProviderName     = "woa-rockchip-npu"
-DiskName         = "RK3576 NPU Installation Disk"
+DiskName         = "Rockchip NPU Installation Disk"
 ClassName        = "Neural processors"
 RKNPU.DeviceDesc = "Rockchip RK3576 NPU"
-RKNPU.SvcDesc    = "Rockchip RK3576 NPU driver"
+RKNPU88.DeviceDesc = "Rockchip RK3588 NPU"
+RKNPU.SvcDesc    = "Rockchip NPU driver (RK3576, RK3588)"

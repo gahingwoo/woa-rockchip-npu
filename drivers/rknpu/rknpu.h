@@ -23,12 +23,14 @@
 #define RKNPU_LOG(fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rknpu: " fmt "\n", __VA_ARGS__)
 
-/* The window: core 0 at +0x0000, core 1 at +0x8000. */
-#define NPU_CORE_STRIDE         0x8000u
+/*
+ * The window, per SoC (NPU_SOC below): RK3576 core 0 at +0x0000, core 1 at
+ * +0x8000, each with IOMMU instances at +0x2000 and +0x2100; RK3588 core n
+ * at +0x10000 * n, core 0's IOMMUs at +0x9000 and +0xA000, cores 1 and 2's
+ * at +0xA000. pc, cna and core are at the same offsets in a core on both.
+ */
 #define NPU_PC_OFF              0x0000u
 #define NPU_CNA_OFF             0x1000u
-#define NPU_MMU0_OFF            0x2000u
-#define NPU_MMU1_OFF            0x2100u
 #define NPU_CORE_OFF            0x3000u
 
 /* PC (rocket_registers.h) */
@@ -58,6 +60,9 @@
 #define S_POINTER_EXECUTER_PP_EN (1u << 2)  /* *_S_POINTER_EXECUTER_PP_EN(1) */
 #define S_POINTER_PP_MODE       (1u << 3)   /* *_S_POINTER_POINTER_PP_MODE(1) */
 #define S_POINTER_CORE_BIT      0x10000000u /* "extra_bit", times the core index */
+/* rocket_registers.h, the RK3588 PC_TASK_CON: RESERVED_0(1) | TASK_COUNT_CLEAR(1) |
+ * TASK_PP_EN(1) | TASK_NUMBER(1), as rocket_job_hw_submit() writes it */
+#define RK3588_TASK_CON_ONE     ((1u << 14) | (1u << 13) | (1u << 12) | 1u)
 /* v17-0009, rocket_job.c: the RK3576 PC_TASK_CON layout */
 #define RK3576_TASK_NUMBER(n)   ((n) & 0xFFFFu)
 #define RK3576_TASK_PP_EN       (1u << 16)
@@ -99,16 +104,45 @@
 #define NPU_PT_ENTRIES          1024u
 
 /* PMU and CRU, one page each, read only (see rknpu_clock_info). */
-#define PMU_PAGE_PA             0x27380000ull
-#define PMU_STATUS0             0x230u
-#define PMU_REPAIR0             0x570u
-#define CRU_PAGE_PA             0x27200000ull
-#define CRU_GPLL_CON0           0x1C0u
-#define CRU_MODE_CON00          0x280u
-#define CRU_GPLL_MODE_SHIFT     2
-#define CRU_CLKSEL86            (0x300u + 86u * 4u)
+#define CRU_CLKSEL(n)           (0x300u + (n) * 4u)
 #define CRU_GATE(n)             (0x800u + (n) * 4u)
+#define CRU_MODE_CON00          0x280u
 #define OSC_HZ                  24000000u
+#define NPU_PLL_MUXES           5
+
+/*
+ * What differs between the SoCs this driver runs on. The firmware's SSDT
+ * gives the window and the interrupts; this gives the layout inside the
+ * window and the PMU and CRU bits its _STA tests (edk2-rk3576 Npu.asl, the
+ * edk2-rk3588 fork's Npu.asl for the TaishanPi 4M).
+ */
+typedef struct _NPU_SOC {
+    ULONG           Soc;            /* RKNPU_SOC_* */
+    PCWSTR          HardwareId;     /* L"ACPI\\RKCP3576" */
+    ULONG           Cores;
+    ULONG           CoreStride;
+    ULONG           RegsLen;        /* the window the driver maps */
+    ULONG           MmuCount[RKNPU_NUM_CORES];
+    ULONG           MmuOff[RKNPU_NUM_CORES][RKNPU_MMUS_PER_CORE];
+    ULONG           TaskCon;        /* PC_TASK_CON for one task */
+    ULONGLONG       PmuPa;
+    ULONG           PmuStatusOff;   /* bit set: PD_NPU off */
+    ULONG           PmuStatusBit;
+    ULONG           PmuRepairOff;   /* all bits set: the NPU's subdomains on */
+    ULONG           PmuRepairMask;
+    ULONGLONG       CruPa;
+    ULONG           Clksel;         /* CLKSEL_CON number of the dsu0 clock */
+    ULONG           MuxShift, MuxMask;
+    ULONG           GateFirst;      /* CLKGATE_CON(GateFirst + i), i < 5 */
+    ULONG           GateMask[5];    /* bits that must read 0 (ungated) */
+    ULONG           PllCon0[NPU_PLL_MUXES];   /* per mux value: the PLL's CON0, 0 if not a PLL we read */
+    ULONG           PllModeShift[NPU_PLL_MUXES];
+    SIZE_T          BoMaxTotalIommu;
+    const rknpu_rc_rules *Rules;
+} NPU_SOC;
+
+extern const NPU_SOC NpuSocRk3576;
+extern const NPU_SOC NpuSocRk3588;
 
 #define RKNPU_POOL_TAG          'UPNR'
 
@@ -263,6 +297,7 @@ typedef struct _JOB_RECORD {
 
 typedef struct _DEVICE_CONTEXT {
     WDFDEVICE       Device;
+    const NPU_SOC  *Soc;            /* from the hardware ID, at device add */
     PUCHAR          Regs;
     SIZE_T          RegsLen;
     PHYSICAL_ADDRESS RegsPa;
@@ -371,9 +406,25 @@ NpuDevCopy(
         *d++ = *s++;
 }
 
-static __forceinline ULONG NpuCoreBase(ULONG core)
+static __forceinline ULONG NpuCoreBase(PDEVICE_CONTEXT c, ULONG core)
 {
-    return core * NPU_CORE_STRIDE;
+    return core * c->Soc->CoreStride;
+}
+
+static __forceinline ULONG NpuCores(PDEVICE_CONTEXT c)
+{
+    return c->Soc->Cores;
+}
+
+static __forceinline ULONG NpuMmuCount(PDEVICE_CONTEXT c, ULONG core)
+{
+    return c->Soc->MmuCount[core];
+}
+
+/* IOMMU instance i of core n, as an offset into the window */
+static __forceinline ULONG NpuMmuBase(PDEVICE_CONTEXT c, ULONG core, ULONG i)
+{
+    return NpuCoreBase(c, core) + c->Soc->MmuOff[core][i];
 }
 
 /* driver.c */

@@ -238,3 +238,32 @@ void rkx_dc_clean_inval(const void *p, size_t n)
 		__asm__ __volatile__("dc civac, %0" :: "r"(a) : "memory");
 	__asm__ __volatile__("dsb sy" ::: "memory");
 }
+
+/*
+ * charsiu_npu_lock (device.c: an flock on /run/lock/charsiu-npu.lock). A
+ * named mutex, held until the process exits (the handle is never closed, so
+ * Windows releases it then, abandoned, which the next waiter takes as
+ * free). Global\ so two users' processes see the same one; a process
+ * without the right to make a global object falls back to its session's.
+ */
+int rkx_npu_lock(void)
+{
+	HANDLE m = CreateMutexW(NULL, FALSE, L"Global\\charsiu-npu");
+	DWORD w;
+
+	if (!m)
+		m = CreateMutexW(NULL, FALSE, L"Local\\charsiu-npu");
+	if (!m) {
+		fprintf(stderr, "charsiu: cannot make the NPU lock (error %lu), so nothing stops a "
+			"second charsiu sharing the NPU and garbling both\n", GetLastError());
+		return -1;
+	}
+	w = WaitForSingleObject(m, 0);
+	if (w == WAIT_TIMEOUT) {
+		fprintf(stderr, "charsiu: the NPU is in use by another charsiu; waiting for it to "
+			"finish (Ctrl-C to give up)\n");
+		w = WaitForSingleObject(m, INFINITE);
+		fprintf(stderr, "charsiu: the NPU is free; going on\n");
+	}
+	return (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) ? 0 : -1;
+}

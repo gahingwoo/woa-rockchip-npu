@@ -191,7 +191,8 @@ static int fake_ioctl_locked(unsigned int code, const void *inb, unsigned int in
         o->interface_version = RKNPU_INTERFACE_VERSION;
         o->struct_size = sizeof(*o);
         o->flags = RKNPU_INFO_INTERRUPTS_CONNECTED | RKNPU_INFO_DOMAINS_ON;
-        o->core_count = RKNPU_NUM_CORES;
+        o->core_count = 2;      /* the RK3576 (m3 and m6 run its streams) */
+        o->soc = RKNPU_SOC_RK3576;
         o->m3_version = RKNPU_M3_VERSION;
         /* M6: answers as IOMMU mode, so `m6` runs; the addresses are made up
          * either way, and the buffers are not cached (no PREP/FINI needed) */
@@ -279,7 +280,7 @@ static int fake_ioctl_locked(unsigned int code, const void *inb, unsigned int in
         rknpu_submit_out o;
         unsigned int t;
 
-        if (s->core >= RKNPU_NUM_CORES || s->task_count == 0 || s->task_count > RKNPU_MAX_TASKS)
+        if (s->core >= 2 || s->task_count == 0 || s->task_count > RKNPU_MAX_TASKS)
             return -1;
         unsigned int key = RKNPU_RC_CBUF_ANY, other = s->core ^ 1u, collided = 0;
 

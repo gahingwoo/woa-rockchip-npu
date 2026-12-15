@@ -90,7 +90,6 @@ static const GUID NpuDsmGuid =
 
 #define FOURGIB                 0x100000000ull
 
-static const ULONG MmuInst[RKNPU_MMUS_PER_CORE] = { NPU_MMU0_OFF, NPU_MMU1_OFF };
 
 /* ------------------------------------------------- cache maintenance (M6) */
 
@@ -227,7 +226,7 @@ NpuM3DeviceInit(
     for (n = 0; n < RKNPU_BO_HASH; n++)
         InitializeListHead(&Ctx->BoHash[n]);
     KeQueryPerformanceCounter(&Ctx->QpcFreq);
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         KeInitializeEvent(&Ctx->Core[n].Done, NotificationEvent, FALSE);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
@@ -279,7 +278,7 @@ NpuM3DeviceInit(
         RKNPU_LOG("IOMMU mode: no memory for the page directory; running in bypass mode");
         Ctx->Mmu.On = FALSE;
     }
-    Ctx->BoMaxTotal = Ctx->Mmu.On ? RKNPU_BO_MAX_TOTAL_IOMMU : RKNPU_BO_MAX_TOTAL;
+    Ctx->BoMaxTotal = Ctx->Mmu.On ? Ctx->Soc->BoMaxTotalIommu : RKNPU_BO_MAX_TOTAL;
     RKNPU_LOG("memory: %s, %s buffers, at most %Iu MiB", Ctx->Mmu.On ? "IOMMU" : "bypass (M4)",
               Ctx->CachedBos ? "cached" : "write-combined", Ctx->BoMaxTotal >> 20);
     return STATUS_SUCCESS;
@@ -292,8 +291,8 @@ NpuM3D0Entry(
 {
     ULONG n;
 
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
-        Ctx->Core[n].Version = NpuRd(Ctx, NpuCoreBase(n) + PC_VERSION);
+    for (n = 0; n < NpuCores(Ctx); n++)
+        Ctx->Core[n].Version = NpuRd(Ctx, NpuCoreBase(Ctx, n) + PC_VERSION);
 }
 
 /* -------------------------------------------------------------- jobs */
@@ -324,7 +323,7 @@ OwnerUncopiedJobActive(
 {
     ULONG n;
 
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         if (JobActive(&Ctx->Core[n].Job) && !Ctx->Core[n].Job.Copied && Ctx->Core[n].Job.Owner == Owner)
             return TRUE;
     return FALSE;
@@ -339,7 +338,7 @@ OwnerJobActive(
 {
     ULONG n;
 
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         if (JobActive(&Ctx->Core[n].Job) && Ctx->Core[n].Job.Owner == Owner)
             return TRUE;
     return FALSE;
@@ -358,7 +357,7 @@ NpuHwSubmit(
 {
     CORE_JOB *j = &Ctx->Core[N].Job;
     const rknpu_task *t = &j->Tasks[j->NextTask];
-    ULONG base = NpuCoreBase(N);
+    ULONG base = NpuCoreBase(Ctx, N);
     ULONG sp = S_POINTER_PP_EN | S_POINTER_EXECUTER_PP_EN | S_POINTER_PP_MODE | (S_POINTER_CORE_BIT * N);
 
     j->NextTask++;
@@ -369,8 +368,8 @@ NpuHwSubmit(
     NpuWr(Ctx, base + PC_REGISTER_AMOUNTS, ((t->regcmd_count + 1) / 2 - 1) & PC_DATA_AMOUNT_MASK);
     NpuWr(Ctx, base + PC_INTERRUPT_MASK, PC_INT_DPU_0 | PC_INT_DPU_1);
     NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INT_DPU_0 | PC_INT_DPU_1);
-    NpuWr(Ctx, base + PC_TASK_CON, RK3576_TASK_LAST_LAYER_CLEAR | RK3576_TASK_COUNT_CLEAR |
-                                   RK3576_TASK_PP_EN | RK3576_TASK_NUMBER(1));
+    /* RK3576: v17-0009's layout; RK3588: rocket's (NPU_SOC.TaskCon) */
+    NpuWr(Ctx, base + PC_TASK_CON, Ctx->Soc->TaskCon);
     NpuWr(Ctx, base + PC_TASK_DMA_BASE_ADDR, 0);
     NpuWr(Ctx, base + PC_OPERATION_ENABLE, 1);
 }
@@ -388,7 +387,7 @@ NpuM3Isr(
     )
 {
     CORE_JOB *j = &Ctx->Core[N].Job;
-    ULONG base = NpuCoreBase(N);
+    ULONG base = NpuCoreBase(Ctx, N);
     ULONG raw, ts;
 
     if (!j->InFlight)
@@ -461,7 +460,7 @@ NpuM3JobFaultLocked(
     )
 {
     CORE_JOB *j = &Ctx->Core[N].Job;
-    ULONG base = NpuCoreBase(N);
+    ULONG base = NpuCoreBase(Ctx, N);
 
     if (!j->InFlight)
         return;
@@ -493,7 +492,7 @@ NpuJobStop(
 {
     CORE_STATE *core = &Ctx->Core[N];
     CORE_JOB *j = &core->Job;
-    ULONG base = NpuCoreBase(N);
+    ULONG base = NpuCoreBase(Ctx, N);
     BOOLEAN stopped = FALSE;
 
     WdfInterruptAcquireLock(core->Interrupt);
@@ -584,7 +583,7 @@ NpuResetCore(
     )
 {
     CORE_STATE *core = &Ctx->Core[N];
-    ULONG base = NpuCoreBase(N);
+    ULONG base = NpuCoreBase(Ctx, N);
     NTSTATUS status;
 
     *VersionAfter = 0;
@@ -680,9 +679,9 @@ NpuJobFinish(
         if (Lean && !timedOut && !ver && j->Result == RKNPU_JOB_DONE) {
             /* version_after and mmu_status stay 0 */
         } else if (NpuSafeToRead(Ctx)) {
-            O->version_after = (timedOut || ver) ? ver : NpuRd(Ctx, NpuCoreBase(N) + PC_VERSION);
-            for (i = 0; i < RKNPU_MMUS_PER_CORE; i++)
-                O->mmu_status[i] = NpuRd(Ctx, NpuCoreBase(N) + MmuInst[i] + RK_MMU_STATUS);
+            O->version_after = (timedOut || ver) ? ver : NpuRd(Ctx, NpuCoreBase(Ctx, N) + PC_VERSION);
+            for (i = 0; i < NpuMmuCount(Ctx, N); i++)
+                O->mmu_status[i] = NpuRd(Ctx, NpuMmuBase(Ctx, N, i) + RK_MMU_STATUS);
         }
     }
     if (Crumbs || timedOut)
@@ -780,9 +779,9 @@ NpuCheckEntriesLocked(
     unsigned int bad = 0, unlisted = 0;
     int why;
 
-    why = rknpu_rc_check_stream_ex((const unsigned long long *)Ent, Count,
-                                   Ctx->AllowUnlisted ? RKNPU_RC_ALLOW_UNLISTED : 0,
-                                   BoLookupInBo, L, &bad, &unlisted);
+    why = rknpu_rc_check_stream_rules(Ctx->Soc->Rules, (const unsigned long long *)Ent, Count,
+                                      Ctx->AllowUnlisted ? RKNPU_RC_ALLOW_UNLISTED : 0,
+                                      BoLookupInBo, L, &bad, &unlisted);
     if (unlisted && InterlockedIncrement(&Ctx->UnlistedLogged) <= 16)
         RKNPU_LOG("SUBMIT: stream 0x%08x has %u entries off the list, let through (M4AllowUnlisted)",
                   StreamAddr, unlisted);
@@ -1530,7 +1529,7 @@ NpuSubmit(
     status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, &outLen);
     if (!NT_SUCCESS(status))
         return status;
-    if (in.core >= RKNPU_NUM_CORES || in.task_count == 0 || in.task_count > RKNPU_MAX_TASKS ||
+    if (in.core >= NpuCores(Ctx) || in.task_count == 0 || in.task_count > RKNPU_MAX_TASKS ||
         (in.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
         return STATUS_INVALID_PARAMETER;
     m7path = (in.flags & RKNPU_SUBMIT_M7_PATH) ? TRUE : FALSE;
@@ -1544,7 +1543,7 @@ NpuSubmit(
     n = in.core;
     core = &Ctx->Core[n];
     j = &core->Job;
-    base = NpuCoreBase(n);
+    base = NpuCoreBase(Ctx, n);
 
     WdfWaitLockAcquire(Ctx->JobLock, NULL);
     SUBMIT_STAMP(RKNPU_SP_ENTRY);
@@ -1559,8 +1558,8 @@ NpuSubmit(
     }
     /* bypass mode: paging must be off, or every address would be translated
      * through tables nobody set up (M6 turns it on in the BoLock section) */
-    for (i = 0; !Ctx->Mmu.On && i < RKNPU_MMUS_PER_CORE; i++) {
-        if (NpuRd(Ctx, base + MmuInst[i] + RK_MMU_STATUS) & RK_MMU_STATUS_PAGING) {
+    for (i = 0; !Ctx->Mmu.On && i < NpuMmuCount(Ctx, n); i++) {
+        if (NpuRd(Ctx, NpuMmuBase(Ctx, n, i) + RK_MMU_STATUS) & RK_MMU_STATUS_PAGING) {
             RKNPU_LOG("SUBMIT: core %u IOMMU %u has paging on; bypass mode runs with it off", n, i);
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto out_job;
@@ -1582,8 +1581,8 @@ NpuSubmit(
         if (!NT_SUCCESS(status)) {
             RKNPU_LOG("SUBMIT: core %u IOMMU could not be turned on: 0x%08x", n, status);
             NpuCrumb(Ctx, RKNPU_CRUMB_IOMMU, 0, n, (ULONG)status,
-                     NpuRd(Ctx, base + NPU_MMU0_OFF + RK_MMU_STATUS) << 16 |
-                     (NpuRd(Ctx, base + NPU_MMU1_OFF + RK_MMU_STATUS) & 0xFFFF));
+                     NpuRd(Ctx, NpuMmuBase(Ctx, n, 0) + RK_MMU_STATUS) << 16 |
+                     (NpuMmuCount(Ctx, n) > 1 ? NpuRd(Ctx, NpuMmuBase(Ctx, n, 1) + RK_MMU_STATUS) & 0xFFFF : 0));
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto out_bo;
         }
@@ -1633,8 +1632,8 @@ NpuSubmit(
      * this holds JobLock. The streams are already in this core's arena or,
      * without the copy flag, frozen (their handle is the one waiting here).
      */
-    other = &Ctx->Core[n ^ 1];
-    if (JobActive(&other->Job) && rknpu_rc_cbuf_collide(key, other->Job.CbufKey)) {
+    other = Ctx->Soc->Rules->shared_cbuf ? &Ctx->Core[n ^ 1] : NULL;     /* RK3588: a CBUF a core */
+    if (other && JobActive(&other->Job) && rknpu_rc_cbuf_collide(key, other->Job.CbufKey)) {
         LARGE_INTEGER to;
 
         WdfWaitLockRelease(Ctx->BoLock);
@@ -1742,7 +1741,7 @@ NpuSubmitStats(
     o->version = RKNPU_M8_VERSION;
     o->phases = RKNPU_SUBMIT_PHASES;
     WdfWaitLockAcquire(Ctx->JobLock, NULL);
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
+    for (n = 0; n < NpuCores(Ctx); n++) {
         CORE_STATE *core = &Ctx->Core[n];
 
         o->core[n].submits = core->SubmitCount;
@@ -1812,10 +1811,10 @@ NpuWait(
             BOOLEAN active = FALSE;
 
             WdfWaitLockAcquire(Ctx->JobLock, NULL);
-            for (n = 0; n < RKNPU_NUM_CORES; n++)
+            for (n = 0; n < NpuCores(Ctx); n++)
                 if (Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
                     break;
-            if (n < RKNPU_NUM_CORES)
+            if (n < NpuCores(Ctx))
                 active = JobActive(&Ctx->Core[n].Job);
             WdfWaitLockRelease(Ctx->JobLock);
             if (!active) {
@@ -1840,10 +1839,10 @@ NpuWait(
     }
 
     WdfWaitLockAcquire(Ctx->JobLock, NULL);
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         if (in.seqno != 0 && Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
             break;
-    if (n == RKNPU_NUM_CORES) {
+    if (n == NpuCores(Ctx)) {
         ULONG h;
 
         RtlZeroMemory(out, sizeof(*out));
@@ -1930,7 +1929,7 @@ NpuReset(
     status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    if (n >= RKNPU_NUM_CORES)
+    if (n >= NpuCores(Ctx))
         return STATUS_INVALID_PARAMETER;
 
     WdfWaitLockAcquire(Ctx->JobLock, NULL);
@@ -1944,8 +1943,8 @@ NpuReset(
         out->dsm_status = (unsigned int)rs;
         out->dsm_return = ret;
         out->version_after = ver;
-        for (i = 0; i < RKNPU_MMUS_PER_CORE; i++)
-            out->mmu_status[i] = NpuRd(Ctx, NpuCoreBase(n) + MmuInst[i] + RK_MMU_STATUS);
+        for (i = 0; i < NpuMmuCount(Ctx, n); i++)
+            out->mmu_status[i] = NpuRd(Ctx, NpuMmuBase(Ctx, n, i) + RK_MMU_STATUS);
         *Info = sizeof(*out);
         status = STATUS_SUCCESS;
     }
@@ -2045,10 +2044,10 @@ NpuM3FileCleanup(
 
     InitializeListHead(&mine);
     WdfWaitLockAcquire(Ctx->JobLock, NULL);
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         if (Ctx->Core[n].Job.Owner == FileObject && JobActive(&Ctx->Core[n].Job))
             NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         if (Ctx->Core[n].Job.Owner == FileObject)
             Ctx->Core[n].Job.Owner = NULL;
     /* a later handle may get the same file object address */
@@ -2083,13 +2082,13 @@ NpuM3D0Exit(
 {
     ULONG n;
 
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
+    for (n = 0; n < NpuCores(Ctx); n++) {
         CORE_STATE *core = &Ctx->Core[n];
         BOOLEAN wake = FALSE;
 
         WdfInterruptAcquireLock(core->Interrupt);
         if (core->Job.InFlight) {
-            ULONG base = NpuCoreBase(n);
+            ULONG base = NpuCoreBase(Ctx, n);
             NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
             NpuWr(Ctx, base + PC_OPERATION_ENABLE, 0);
             NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
@@ -2108,7 +2107,7 @@ NpuM3D0Exit(
      * buffers keep their IOVAs; the next SUBMIT turns paging on again. */
     if (Ctx->Mmu.On && Ctx->BoLock) {
         WdfWaitLockAcquire(Ctx->BoLock, NULL);
-        for (n = 0; n < RKNPU_NUM_CORES; n++)
+        for (n = 0; n < NpuCores(Ctx); n++)
             NpuMmuDisableLocked(Ctx, n);
         WdfWaitLockRelease(Ctx->BoLock);
     }
@@ -2139,6 +2138,6 @@ NpuM3FreeAll(
     while (!IsListEmpty(&mine))
         BoDestroy(CONTAINING_RECORD(RemoveHeadList(&mine), NPU_BO, Link));
     /* M4: every handle has closed, so no job is running from an arena */
-    for (n = 0; n < RKNPU_NUM_CORES; n++)
+    for (n = 0; n < NpuCores(Ctx); n++)
         NpuArenaFree(Ctx, n);
 }

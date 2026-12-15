@@ -43,14 +43,18 @@ CFLAGS_M := -O2 -std=c11 -ffp-contract=fast -fno-builtin -w
 LIBM_SRC := libm/expf.c libm/exp2f_data.c libm/sinf.c libm/cosf.c libm/sincosf_data.c \
             libm/powf.c libm/powf_log2_data.c libm/math_errf.c
 
+# charsiu's own LLM list (its Makefile), minus src/device.c
 LLM := $(CHARSIU)/src/gguf.c $(CHARSIU)/src/tokenizer.c $(CHARSIU)/src/llama.c \
-       $(CHARSIU)/src/npuquant.c $(CHARSIU)/src/npudev.c $(CHARSIU)/src/npupool.c \
-       $(CHARSIU)/src/npufp16.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c
+       $(CHARSIU)/src/npuquant.c $(CHARSIU)/src/aclipcal.c $(CHARSIU)/src/npudev.c \
+       $(CHARSIU)/src/npupool.c $(CHARSIU)/src/npufp16.c $(CHARSIU)/src/job.c \
+       $(CHARSIU)/src/regcmd.c $(CHARSIU)/src/npu3588.c $(CHARSIU)/src/job_rk3588.c \
+       $(CHARSIU)/src/npu356x.c $(CHARSIU)/src/membudget.c
 DEV_WIN  := device_rknpu.c xport_win.c compat/compat_win.c
 DEV_FAKE := device_rknpu.c test/xport_fake.c
 
 WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gemm_test.exe \
-           $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe
+           $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
+           $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe
 
 all: win
 
@@ -63,8 +67,8 @@ $(B)/win/libm/%.o: libm/%.c | $(B)/win
 	$(WCC) $(CFLAGS_M) -Ilibm -c $< -o $@
 
 # 16 MiB of stack for every thread, as near Linux's 8 MiB default as matters
-WLDFLAGS := -static -Wl,--stack,16777216 -lpthread -lpowrprof -lsynchronization
-WDEFS    = -Icompat $(CPPFLAGS_C) -DCHARSIU_BUILD=\"$(COMMIT)-win-$(PORTREV)\"
+WLDFLAGS := -static -Wl,--stack,16777216 -lpthread -lpowrprof -lsynchronization -lws2_32
+WDEFS    = -Icompat -I$(CHARSIU)/tools $(CPPFLAGS_C) -DCHARSIU_BUILD=\"$(COMMIT)-win-$(PORTREV)\"
 WRC      := $(if $(LLVM_MINGW),$(LLVM_MINGW)/bin/)aarch64-w64-mingw32-windres
 
 # Every exe carries win/utf8.manifest: the process code page is UTF-8, so a
@@ -73,7 +77,10 @@ WRC      := $(if $(LLVM_MINGW),$(LLVM_MINGW)/bin/)aarch64-w64-mingw32-windres
 $(B)/win/utf8.o: win/utf8.rc win/utf8.manifest | $(B)/win
 	$(WRC) -I win -O coff -o $@ win/utf8.rc
 
-$(B)/win/charsiu_run.exe: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
+# charsiu_run's chat line editor (tools/lineedit.c) is termios; win/lineedit_win.c
+# stands in for it with plain lines
+$(B)/win/charsiu_run.exe: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c win/lineedit_win.c \
+                          $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
                           $(LLM) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
@@ -91,6 +98,21 @@ $(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM) $(DEV_WIN) $
 # the gate charsiu pull runs on every download: the gguf parser (the device
 # layer only because compat_win.c reports through it)
 $(B)/win/charsiu_check.exe: $(CHARSIU)/tools/charsiu_check.c $(CHARSIU)/src/gguf.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
+# charsiu's perplexity and logits tool (its RK3588 day-one step 3 prints the
+# logits fnv64 the board must match on the CPU and on the NPU)
+$(B)/win/charsiu_ppl.exe: $(CHARSIU)/tools/charsiu_ppl.c $(LLM) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
+# charsiu's RK3588 board tests, unchanged: the int8 control and the int32
+# accumulator against the CPU (day-one steps 1 and 2), and one job timed
+$(B)/win/rk3588_gemm_test.exe: $(CHARSIU)/tools/rk3588_gemm_test.c $(CHARSIU)/src/job_rk3588.c \
+                               $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
+$(B)/win/rk3588_gemm_bench.exe: $(CHARSIU)/tools/rk3588_gemm_bench.c $(CHARSIU)/src/job_rk3588.c \
+                                $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # The math must come from libm.o, not from UCRT: no exe may import these.
@@ -112,11 +134,19 @@ $(B)/host/devtest: test/devtest.c $(DEV_FAKE) $(CHARSIU)/src/job.c $(CHARSIU)/sr
 
 # charsiu_run on the in-memory driver: run a real model through the device
 # layer and the driver's checks (the text is garbage: nothing computes)
-$(B)/host/charsiu_run-fake: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
+$(B)/host/charsiu_run-fake: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c \
+                            $(CHARSIU)/tools/lineedit.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
                             $(LLM) $(DEV_FAKE) | $(B)/host
 	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-fake\" -o $@ $^ -lm -lpthread
 
-host: $(B)/host/devtest $(B)/host/charsiu_run-fake
+# charsiu's RK3588 board test on the in-memory driver (RKNPU_FAKE_SOC=3588):
+# its streams through the driver's RK3588 rules; nothing computes, so the
+# control fails by design and what is checked is that nothing is refused
+$(B)/host/rk3588_gemm_test-fake: $(CHARSIU)/tools/rk3588_gemm_test.c $(CHARSIU)/src/job_rk3588.c \
+                                 $(DEV_FAKE) | $(B)/host
+	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-fake\" -o $@ $^ -lm -lpthread
+
+host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake
 
 check: $(B)/host/devtest
 	$(B)/host/devtest
@@ -139,7 +169,8 @@ libm-check: $(B)/host/libmcheck
 LCFLAGS := -O2 -std=c11 -Wall -Wextra -I$(CHARSIU)/include -I$(CHARSIU)/third_party \
            -DCHARSIU_BUILD=\"$(COMMIT)-linux-$(PORTREV)\"
 
-$(B)/linux/charsiu_run: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
+$(B)/linux/charsiu_run: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c \
+                        $(CHARSIU)/tools/lineedit.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
                         $(LLM) $(CHARSIU)/src/device.c | $(B)/linux
 	$(CC) $(LCFLAGS) -static -o $@ $^ -lm -lpthread
 

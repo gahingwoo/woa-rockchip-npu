@@ -5,7 +5,8 @@
  * rknpuCounters.h (the Register, Unregister and Add helpers used here) and
  * rknpuCounters.rc (the names, linked in through rknpu.rc):
  *
- *   "RK3576 NPU"         instances core0 and core1 (RKNPU_PERF_CORE)
+ *   "RK3576 NPU"         instances core0 and core1, and core2 on an RK3588
+ *                        (RKNPU_PERF_CORE; the set keeps its name there)
  *   "RK3576 NPU Memory"  one instance (RKNPU_PERF_MEMORY)
  *
  * Both are callback providers: nothing is copied anywhere until a consumer
@@ -53,7 +54,7 @@ NpuPcwVersion(VOID)
 static BOOLEAN NpuCoreRegistered;
 static BOOLEAN NpuMemoryRegistered;
 
-static const PCWSTR CoreName[RKNPU_NUM_CORES] = { L"core0", L"core1" };
+static const PCWSTR CoreName[RKNPU_NUM_CORES] = { L"core0", L"core1", L"core2" };
 
 /* ------------------------------------------------ writers (interrupt lock) */
 
@@ -257,7 +258,7 @@ NpuPerfCoreCallback(
 
     if (!ctx)
         return STATUS_SUCCESS;
-    for (n = 0; n < RKNPU_NUM_CORES; n++) {
+    for (n = 0; n < NpuCores(ctx); n++) {
         RtlInitUnicodeString(&name, CoreName[n]);
         switch (Type) {
         case PcwCallbackEnumerateInstances:

@@ -20,6 +20,8 @@
 /* this file is where the M7 wrappers live, so it sees the real calls */
 #define CHARSIU_COMPAT_NO_SYNC
 #define CHARSIU_COMPAT_NO_FOPEN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <powerbase.h>
 #include <errno.h>
@@ -34,6 +36,8 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/statvfs.h>
 
 /* --------------------------------------------- the generic timer, EL0 */
 
@@ -750,4 +754,271 @@ long syscall(long number, ...)
 		errno = ENOSYS;
 		return -1;
 	}
+}
+
+/* ---------------------------------------------------- charsiu 0.3 pieces */
+
+/* signal.h: sigaction through signal(); a SA_SIGINFO handler gets NULLs */
+static void (*sig_info_fn[32])(int, siginfo_t *, void *);
+static struct sigaction sig_cur[32];
+
+static void sig_info_tramp(int sig)
+{
+	if (sig >= 0 && sig < 32 && sig_info_fn[sig])
+		sig_info_fn[sig](sig, NULL, NULL);
+}
+
+int charsiu_compat_sigaction(int sig, const struct sigaction *sa, struct sigaction *old)
+{
+	if (sig < 0 || sig >= 32) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (old)
+		*old = sig_cur[sig];
+	if (!sa)
+		return 0;
+	sig_cur[sig] = *sa;
+	/* the CRT knows SIGINT, SIGILL, SIGFPE, SIGSEGV, SIGTERM, SIGBREAK, SIGABRT */
+	if (sig != SIGINT && sig != SIGILL && sig != SIGFPE && sig != SIGSEGV && sig != SIGTERM &&
+	    sig != SIGBREAK && sig != SIGABRT)
+		return 0;
+	if (sa->sa_flags & SA_SIGINFO) {
+		sig_info_fn[sig] = sa->sa_sigaction;
+		signal(sig, sig_info_tramp);
+	} else {
+		signal(sig, sa->sa_handler);
+	}
+	return 0;
+}
+
+/* sys/statvfs.h */
+int statvfs(const char *path, struct statvfs *st)
+{
+	ULARGE_INTEGER avail, total, freeb;
+
+	if (!GetDiskFreeSpaceExA(path, &avail, &total, &freeb)) {
+		errno = ENOENT;
+		return -1;
+	}
+	st->f_bsize = st->f_frsize = 1;
+	st->f_blocks = total.QuadPart;
+	st->f_bfree = freeb.QuadPart;
+	st->f_bavail = avail.QuadPart;
+	return 0;
+}
+
+/* unistd.h: pread with an explicit offset, so two threads never race on the
+ * file position (ReadFile with an OVERLAPPED offset on a synchronous handle) */
+long long charsiu_compat_pread(int fd, void *buf, size_t n, long long off)
+{
+	HANDLE h = (HANDLE)_get_osfhandle(fd);
+	OVERLAPPED ov;
+	DWORD got = 0;
+
+	if (h == INVALID_HANDLE_VALUE) {
+		errno = EBADF;
+		return -1;
+	}
+	if (n > 0x40000000u)
+		n = 0x40000000u;
+	memset(&ov, 0, sizeof(ov));
+	ov.Offset = (DWORD)off;
+	ov.OffsetHigh = (DWORD)((unsigned long long)off >> 32);
+	if (!ReadFile(h, buf, (DWORD)n, &got, &ov)) {
+		if (GetLastError() == ERROR_HANDLE_EOF)
+			return 0;
+		errno = EIO;
+		return -1;
+	}
+	return (long long)got;
+}
+
+/* stdio.h: getline */
+long long charsiu_compat_getline(char **line, size_t *cap, FILE *f)
+{
+	size_t n = 0;
+	int c;
+
+	if (!line || !cap) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (!*line || !*cap) {
+		*cap = 128;
+		*line = (char *)malloc(*cap);
+		if (!*line)
+			return -1;
+	}
+	while ((c = fgetc(f)) != EOF) {
+		if (n + 2 > *cap) {
+			char *p = (char *)realloc(*line, *cap * 2);
+
+			if (!p)
+				return -1;
+			*line = p;
+			*cap *= 2;
+		}
+		(*line)[n++] = (char)c;
+		if (c == '\n')
+			break;
+	}
+	if (!n)
+		return -1;
+	(*line)[n] = '\0';
+	return (long long)n;
+}
+
+/* ------------------------------------------------- sockets (sys/socket.h) */
+
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT    0x40000000      /* as compat/sys/socket.h */
+#endif
+
+static int sock_errno(void)
+{
+	switch (WSAGetLastError()) {
+	case WSAEWOULDBLOCK:    return EAGAIN;
+	case WSAEINTR:          return EINTR;
+	case WSAEADDRINUSE:     return EADDRINUSE;
+	case WSAECONNRESET:     return ECONNRESET;
+	case WSAETIMEDOUT:      return ETIMEDOUT;
+	case WSAEINVAL:         return EINVAL;
+	case WSAEACCES:         return EACCES;
+	default:                return EIO;
+	}
+}
+
+static SOCKET sock_of(int fd)
+{
+	return (SOCKET)_get_osfhandle(fd);
+}
+
+/* a Winsock socket as a CRT descriptor, or -1 (the socket is closed) */
+static int sock_wrap(SOCKET s)
+{
+	int fd;
+
+	if (s == INVALID_SOCKET) {
+		errno = sock_errno();
+		return -1;
+	}
+	fd = _open_osfhandle((intptr_t)s, _O_RDWR | _O_BINARY);
+	if (fd < 0) {
+		closesocket(s);
+		errno = EMFILE;
+	}
+	return fd;
+}
+
+int charsiu_compat_socket(int af, int type, int proto)
+{
+	static int started;
+	WSADATA wd;
+
+	if (!started) {
+		if (WSAStartup(MAKEWORD(2, 2), &wd)) {
+			errno = EIO;
+			return -1;
+		}
+		started = 1;
+	}
+	/* no WSA_FLAG_OVERLAPPED: the CRT's ReadFile and WriteFile then work on it */
+	return sock_wrap(WSASocketW(af, type, proto, NULL, 0, 0));
+}
+
+int charsiu_compat_bind(int fd, const struct sockaddr *a, int len)
+{
+	if ((bind)(sock_of(fd), a, len)) {
+		errno = sock_errno();
+		return -1;
+	}
+	return 0;
+}
+
+int charsiu_compat_listen(int fd, int backlog)
+{
+	if ((listen)(sock_of(fd), backlog)) {
+		errno = sock_errno();
+		return -1;
+	}
+	return 0;
+}
+
+int charsiu_compat_accept(int fd, struct sockaddr *a, socklen_t *len)
+{
+	int l = len ? (int)*len : 0;
+	SOCKET s = (accept)(sock_of(fd), a, len ? &l : NULL);
+
+	if (len)
+		*len = (socklen_t)l;
+	return sock_wrap(s);
+}
+
+/* SO_RCVTIMEO and SO_SNDTIMEO: a struct timeval on Linux, milliseconds here */
+int charsiu_compat_setsockopt(int fd, int level, int opt, const void *v, socklen_t len)
+{
+	if (level == SOL_SOCKET && (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) && len >= (socklen_t)sizeof(struct timeval)) {
+		const struct timeval *tv = (const struct timeval *)v;
+		DWORD ms = (DWORD)(tv->tv_sec * 1000 + tv->tv_usec / 1000);
+
+		v = &ms;
+		len = sizeof(ms);
+		if ((setsockopt)(sock_of(fd), level, opt, (const char *)v, len)) {
+			errno = sock_errno();
+			return -1;
+		}
+		return 0;
+	}
+	if ((setsockopt)(sock_of(fd), level, opt, (const char *)v, (int)len)) {
+		errno = sock_errno();
+		return -1;
+	}
+	return 0;
+}
+
+int charsiu_compat_getsockopt(int fd, int level, int opt, void *v, socklen_t *len)
+{
+	int l = (int)*len;
+
+	if ((getsockopt)(sock_of(fd), level, opt, (char *)v, &l)) {
+		errno = sock_errno();
+		return -1;
+	}
+	*len = (socklen_t)l;
+	return 0;
+}
+
+long long charsiu_compat_recv(int fd, void *buf, size_t n, int flags)
+{
+	SOCKET s = sock_of(fd);
+	u_long on = 1, off = 0;
+	int r, nb = (flags & MSG_DONTWAIT) != 0;
+
+	if (nb)
+		ioctlsocket(s, FIONBIO, &on);
+	r = (recv)(s, (char *)buf, (int)(n > 0x7fffffff ? 0x7fffffff : n), flags & ~MSG_DONTWAIT);
+	if (r < 0)
+		errno = sock_errno();
+	if (nb)
+		ioctlsocket(s, FIONBIO, &off);
+	return r;
+}
+
+long long charsiu_compat_send(int fd, const void *buf, size_t n, int flags)
+{
+	int r = (send)(sock_of(fd), (const char *)buf, (int)(n > 0x7fffffff ? 0x7fffffff : n), flags);
+
+	if (r < 0)
+		errno = sock_errno();
+	return r;
+}
+
+int charsiu_compat_shutdown(int fd, int how)
+{
+	if ((shutdown)(sock_of(fd), how)) {
+		errno = sock_errno();
+		return -1;
+	}
+	return 0;
 }
