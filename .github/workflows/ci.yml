@@ -281,6 +281,7 @@ jobs:
       - name: The front door
         run: sh win/test/frontdoor.sh external/charsiu/build "$RUNNER_TEMP/model/SmolLM2-135M-Instruct-Q4_0.gguf"
       - name: A model through the Windows device layer on both SoCs (in-memory driver)
+        timeout-minutes: 15
         run: |
           set -eux
           make -C port host
@@ -288,11 +289,13 @@ jobs:
           # RK3576 (charsiu's two-device path) and RK3588 (three cores): every
           # stream through the driver's rules for that SoC, none refused
           RKNPU_FAKE_SCRIBBLE=1 RKNPU_FAKE_REPORT=1 CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 \
-            port/build/host/charsiu_run-fake "$m" -p "Hello there" -n 4 -t 2 > r76.out 2> r76.err
+            timeout 300 port/build/host/charsiu_run-fake "$m" -p "Hello there" -n 4 -t 2 > r76.out 2> r76.err \
+            || { tail -40 r76.err; exit 1; }
           grep "rknpu-fake:" r76.err
           grep -q "rknpu-fake: [1-9][0-9]* SUBMITs.* 0 refused" r76.err
           RKNPU_FAKE_SOC=3588 RKNPU_FAKE_SCRIBBLE=1 RKNPU_FAKE_REPORT=1 CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 \
-            CHARSIU_NPU3588_CORES=3 port/build/host/charsiu_run-fake "$m" -p "Hello there" -n 4 -t 2 > r88.out 2> r88.err
+            CHARSIU_NPU3588_CORES=3 timeout 300 port/build/host/charsiu_run-fake "$m" -p "Hello there" -n 4 -t 2 \
+            > r88.out 2> r88.err || { tail -40 r88.err; exit 1; }
           grep "rknpu-fake:\|per core" r88.err
           grep -q "rknpu-fake: [1-9][0-9]* SUBMITs.* 0 refused" r88.err
           grep -q "rk3588 NPU per core (3 of 3)" r88.err
@@ -301,12 +304,13 @@ jobs:
           # (aarch64 only: the tool's fp16 arm uses __fp16)
           for a in "" "--i32 64 32" "--i32 1024 256" "--i32 --tiled 2048 2048" "--f16"; do
             # shellcheck disable=SC2086
-            RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 port/build/host/rk3588_gemm_test-fake $a > r88.txt 2>&1 || true
+            rc=0; RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 timeout 120 port/build/host/rk3588_gemm_test-fake $a > r88.txt 2>&1 || rc=$?
+            [ "$rc" -ne 124 ] || { tail -20 r88.txt; echo "rk3588_gemm_test-fake $a timed out"; exit 1; }
             grep "rknpu-fake:" r88.txt
             grep -q "rknpu-fake: [1-9][0-9]* SUBMITs.* 0 refused" r88.txt || { cat r88.txt; exit 1; }
           done
           # and the RK3576 build of the same layer refuses it (another SoC's stream)
-          if port/build/host/rk3588_gemm_test-fake > r76g.txt 2>&1; then cat r76g.txt; exit 1; fi
+          if timeout 120 port/build/host/rk3588_gemm_test-fake > r76g.txt 2>&1; then cat r76g.txt; exit 1; fi
           grep -q "this NPU is rk3576" r76g.txt
 
   windows:

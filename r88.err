@@ -1,0 +1,22 @@
+charsiu: rk3588 int4 weights (W4A8): the gguf is 4-bit (q4_0/q4_1), steps from this model's own calibration, eight bits on layers 0-1; CHARSIU_NPU3588_W4=0 for int8
+charsiu: s.gguf (llama, 30 layers)
+charsiu: charsiu_calibrate is not installed (No such file or directory)
+charsiu: the int4 calibration did not finish (status 127): plain int4 steps this time
+charsiu: rk3588 int8 weights (w8a8): no step table for this model's int4
+charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at 1024 on the host, 3 cores (CHARSIU_NPU3588_CORES), one fd and one job a core a call, each core packing only its own output channels (weights take one copy in all, not one a core); int4 and the fp16 attention mirror stay on the CPU
+charsiu: could not hold /dev/cpu_dma_latency (Permission denied), so deep idle stays allowed, which cost 2-5% of decode on a TaishanPi 4M (r574). The 60-charsiu-cpu-dma-latency udev rule from charsiu-install.sh gives it to group render; check this user is in render and run: sudo udevadm trigger --sysname-match=cpu_dma_latency
+charsiu: rk3588 NPU batched layout w (M on the width, h = 1) (CHARSIU_NPU3588_LAYOUT), lean sync on (CHARSIU_NPU3588_LEAN_SYNC); decode stays w = 1
+charsiu: rk3588 NPU decode knobs: stream decode (task width up to 4096), decode h = 1, K slice 1024 (batched rows a job 128), register cache on, flag wait on, K diagonal off, host pool on, fuse off, batched calls of up to 8 rows stream
+charsiu: CPUs 0-5 cap 1024 (fast); one class, nothing to pin
+charsiu: rk3588 NPU staged at load: 211 of 211 tensors packed in 99 ms (quantise 49, pack 50); CHARSIU_NPU3588_EAGER=0 packs on first use
+charsiu: prompt batched, 2 tokens in chunks of 128 (widths 1x2)
+charsiu: rk3588 NPU: 844 calls, 1265 rows, 2928 tasks, 211 tensors packed, 0 refused to the CPU, 12.3 ms on the device
+charsiu: rk3588 NPU rounds: 844 tensor-calls in 484 rounds (240 of them grouped, 600 tensors in those); per token over 6 tokens: 140.7 tensor-calls, 80.7 rounds
+charsiu: rk3588 NPU packing: 211 tensors in 49 ms, 211 of them at load (49 ms), 0 on first use (0 ms)
+charsiu: rk3588 NPU gate and up joined in the backend: 0 rounds in the sum items, 60 after the outlier fix
+charsiu: rk3588 NPU DATA_REUSE on 846 of 2214 tasks emitted
+charsiu: rk3588 NPU long-prompt attention (LATTN_MIN 1024, QK 1): 0 layer calls, 0 rows, 0 tasks, 0.0 ms, 0 refused to the CPU, 0 positions mirrored; ms mirror 0.0, q pack 0.0, scores 0.0, softmax 0.0, values 0.0, sum 0.0, alloc 0.0
+charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC 0.35, head 0, SDOT): 240 calls, 115200 rows, 1.9 ms, 7.9 us a call
+charsiu: rk3588 NPU register cache: 354 rounds from the cache, 375 emitted
+charsiu: rk3588 NPU per core (3 of 3): core 0 484 jobs 976 tasks, core 1 484 jobs 976 tasks, core 2 484 jobs 976 tasks
+rknpu-fake: 1452 SUBMITs, 2928 tasks (max 4 a SUBMIT), 368928 entries (max 126 a stream), arena peak 4032 bytes, 0 busy, 0 refused, 2904 waits (0 polled RUNNING); buffers peak 660 (135.6 MiB), largest 9.0 MiB; 3537 PREP_BO, 543 FINI_BO, 0 jobs from unflushed streams; 0 SUBMITs overlapped the other core's job, 0 of them on the same CBUF window (waited); M7: 3015 FINIs by SUBMIT, 1452 PREPs by WAIT
