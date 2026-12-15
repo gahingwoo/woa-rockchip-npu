@@ -124,18 +124,6 @@ jobs:
           RKNPU_FAKE_UCACHE=1 port/build/host/devtest
           RKNPU_FAKE_UCACHE=1 CHARSIU_RKNPU_UCACHE=0 port/build/host/devtest
           CHARSIU_RKNPU_ASYNC=1 RKNPU_FAKE_UCACHE=1 port/build/host/devtest
-          # RK3588: charsiu's own board test, its every program through the
-          # driver's RK3588 rules (nothing computes, so only refusals count)
-          make -C port build/host/rk3588_gemm_test-fake
-          for a in "" "--i32 64 32" "--i32 1024 256" "--i32 --tiled 2048 2048" "--f16"; do
-            # shellcheck disable=SC2086
-            RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 port/build/host/rk3588_gemm_test-fake $a > r88.txt 2>&1 || true
-            grep "rknpu-fake:" r88.txt
-            grep -q "rknpu-fake: [1-9][0-9]* SUBMITs.* 0 refused" r88.txt || { cat r88.txt; exit 1; }
-          done
-          # and the RK3576 build of the same layer refuses it (another SoC's stream)
-          if port/build/host/rk3588_gemm_test-fake > r76.txt 2>&1; then cat r76.txt; exit 1; fi
-          grep -q "this NPU is rk3576" r76.txt
       - name: Wording
         run: |
           # No en or em dashes, and the project's wording rule for public files.
@@ -308,6 +296,18 @@ jobs:
           grep "rknpu-fake:\|per core" r88.err
           grep -q "rknpu-fake: [1-9][0-9]* SUBMITs.* 0 refused" r88.err
           grep -q "rk3588 NPU per core (3 of 3)" r88.err
+          # RK3588: charsiu's own board test, its every program through the
+          # driver's RK3588 rules (nothing computes, so only refusals count)
+          # (aarch64 only: the tool's fp16 arm uses __fp16)
+          for a in "" "--i32 64 32" "--i32 1024 256" "--i32 --tiled 2048 2048" "--f16"; do
+            # shellcheck disable=SC2086
+            RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 port/build/host/rk3588_gemm_test-fake $a > r88.txt 2>&1 || true
+            grep "rknpu-fake:" r88.txt
+            grep -q "rknpu-fake: [1-9][0-9]* SUBMITs.* 0 refused" r88.txt || { cat r88.txt; exit 1; }
+          done
+          # and the RK3576 build of the same layer refuses it (another SoC's stream)
+          if port/build/host/rk3588_gemm_test-fake > r76g.txt 2>&1; then cat r76g.txt; exit 1; fi
+          grep -q "this NPU is rk3576" r76g.txt
 
   windows:
     name: WDK build, test-signed (ARM64)
