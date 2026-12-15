@@ -1,8 +1,8 @@
-# woa-rk3576-npu
+# woa-rockchip-npu
 
 [English](README.md)
 
-在 Windows on Arm 上使用 Rockchip RK3576 的 NPU：一个 KMDF 驱动（`rknpu.sys`），加上 [charsiu](https://github.com/gahingwoo/charsiu) 大模型运行时的移植，让在 Linux 上能用 NPU 跑的模型，在 Windows 上也能跑。
+在 Windows on Arm 上使用 Rockchip 芯片的 NPU：一个 KMDF 驱动（`rknpu.sys`），加上 [charsiu](https://github.com/gahingwoo/charsiu) 大模型运行时的移植，让在 Linux 上能用 NPU 跑的模型，在 Windows 上也能跑。目前支持 RK3576，RK3588 的支持正在进行中。
 
 第一次接触这些板子？请从 [edk2-rk3576](https://github.com/gahingwoo/edk2-rk3576/blob/main/README.zh-CN.md) 开始：先装好固件和 Windows。
 

@@ -27,10 +27,10 @@ cat > "$S/README.txt" <<TXT
 charsiu for Windows on Arm, $(cat "$S/VERSION")
 
 Install:  powershell -NoProfile -ExecutionPolicy Bypass -File charsiu-install.ps1 --zip <this zip>
-or, from the release:  irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1 | iex
+or, from the release:  irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1 | iex
 
 Then, in a new terminal:  charsiu   (charsiu --help lists the commands)
-The NPU driver: docs/use.md in https://github.com/gahingwoo/woa-rk3576-npu
+The NPU driver: docs/use.md in https://github.com/gahingwoo/woa-rockchip-npu
 TXT
 # CRLF for the files Notepad and cmd read
 for f in README.txt bin/charsiu.cmd; do sed -i 's/\r*$/\r/' "$S/$f"; done

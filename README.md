@@ -1,10 +1,11 @@
-# woa-rk3576-npu
+# woa-rockchip-npu
 
 [简体中文](README.zh-CN.md)
 
-The Rockchip RK3576 NPU under Windows on Arm: a KMDF driver (`rknpu.sys`)
-and a port of the [charsiu](https://github.com/gahingwoo/charsiu) LLM
-runtime, so models that run on the NPU under Linux run on it under Windows.
+Rockchip NPUs under Windows on Arm: a KMDF driver (`rknpu.sys`) and a
+port of the [charsiu](https://github.com/gahingwoo/charsiu) LLM runtime,
+so models that run on the NPU under Linux run on it under Windows. The
+RK3576 is supported; RK3588 support is in progress.
 
 New to these boards? Start at
 [edk2-rk3576](https://github.com/gahingwoo/edk2-rk3576#from-a-new-board-to-windows-or-linux):

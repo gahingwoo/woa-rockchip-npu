@@ -191,7 +191,7 @@ export LOCALAPPDATA="$T/la" TEMP="$T/tmp" PROCESSOR_ARCHITECTURE=ARM64
 	> "$T/i3.out" 2>&1 || { cat "$T/i3.out"; fail "installer through a scriptblock"; }
 for f in i1 i2 i3; do
 	grep -q 'DRY RUN. Nothing above was done' "$T/$f.out" || { cat "$T/$f.out"; fail "$f: no dry run summary"; }
-	grep -q 'would download https://github.com/gahingwoo/woa-rk3576-npu/releases/latest/download/charsiu-windows-arm64.zip' "$T/$f.out" \
+	grep -q 'would download https://github.com/gahingwoo/woa-rockchip-npu/releases/latest/download/charsiu-windows-arm64.zip' "$T/$f.out" \
 		|| fail "$f: no package download"
 done
 grep -q 'would pnputil /add-driver' "$T/i3.out" && grep -q 'stage only' "$T/i3.out" || fail "--driver dry run"

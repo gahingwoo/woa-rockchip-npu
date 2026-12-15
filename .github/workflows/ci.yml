@@ -203,7 +203,7 @@ jobs:
           cp LICENSE "$out/LICENSE.txt"
           cp port/libm/LICENSE.optimized-routines "$out/"
           git -C external/charsiu rev-parse HEAD > "$out/charsiu-commit.txt"
-          git rev-parse HEAD > "$out/woa-rk3576-npu-commit.txt"
+          git rev-parse HEAD > "$out/woa-rockchip-npu-commit.txt"
           (cd "$out" && sha256sum ./*.exe linux/* > SHA256SUMS)
           ls -la "$out"
       - name: Upload
@@ -354,7 +354,7 @@ jobs:
 
           $pfxPw = 'rknpu-test'
           $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-                    -Subject 'CN=woa-rk3576-npu test signing' `
+                    -Subject 'CN=woa-rockchip-npu test signing' `
                     -CertStoreLocation Cert:\CurrentUser\My `
                     -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5)
           $pfx = Join-Path $env:RUNNER_TEMP 'rknpu-test.pfx'

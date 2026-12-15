@@ -9,13 +9,13 @@
 在 PowerShell 里（不需要管理员）：
 
 ```
-irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1 | iex
+irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1 | iex
 ```
 
 带参数：
 
 ```
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1))) --dry-run
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 ```
 
 还没有正式版，所以要给它 CI 产物：`--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`。

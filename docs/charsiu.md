@@ -13,13 +13,13 @@ is board-tested through `charsiu_run` ([use.md](use.md)).
 From PowerShell, no administrator needed:
 
 ```
-irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1 | iex
+irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1 | iex
 ```
 
 With options:
 
 ```
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1))) --dry-run
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 ```
 
 There is no release yet, so give it the CI artifacts:

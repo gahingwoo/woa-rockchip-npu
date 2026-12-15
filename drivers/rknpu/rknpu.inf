@@ -99,7 +99,7 @@ KmdfService = rknpu, RKNPU_wdfsect
 KmdfLibraryVersion = 1.31
 
 [Strings]
-ProviderName     = "woa-rk3576-npu"
+ProviderName     = "woa-rockchip-npu"
 DiskName         = "RK3576 NPU Installation Disk"
 ClassName        = "Neural processors"
 RKNPU.DeviceDesc = "Rockchip RK3576 NPU"

@@ -1,10 +1,10 @@
 # charsiu-install.ps1 - set up charsiu on Windows on Arm (RK3576, rknpu.sys)
 #
-#   irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1 | iex
+#   irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1 | iex
 #
 # or, to pass options, either of
 #
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rk3576-npu/main/win/charsiu-install.ps1))) --dry-run
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 #   powershell -NoProfile -ExecutionPolicy Bypass -File charsiu-install.ps1 --dry-run
 #
 # Options (each also as -PascalCase: -DryRun, -Zip, ...):
@@ -44,7 +44,7 @@
 function Install-Charsiu {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is ten times slower drawing it
-    $Repo = 'gahingwoo/woa-rk3576-npu'
+    $Repo = 'gahingwoo/woa-rockchip-npu'
     $PkgName = 'charsiu-windows-arm64.zip'
     $DrvName = 'rknpu-windows-arm64.zip'
     $NpuKey = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP3576\0'
