@@ -22,6 +22,7 @@ the firmware and Windows come first.
 | SUBMIT phase timing (`rknputest submit-stats`) | CI only |
 | `charsiu` commands, `charsiu serve`, installer | CI only |
 | ArmSoM CM5-IO | not tried: its firmware has no NPU option |
+| RK3588 (JLCLab (LCKFB) TaishanPi 4M): driver, three cores, charsiu 0.3's RK3588 backend | CI only ([first board run](docs/rk3588.md)) |
 
 No release yet: the driver and charsiu are CI artifacts.
 
@@ -40,6 +41,7 @@ Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
 ## Docs
 
 - [Use](docs/use.md): turn the NPU on, install the driver, run a model
+- [RK3588](docs/rk3588.md): the TaishanPi 4M, install and the first checks
 - [charsiu on Windows](docs/charsiu.md): the commands, the installer, who
   may use the NPU
 - Developers: [architecture and settings](docs/dev/architecture.md),
