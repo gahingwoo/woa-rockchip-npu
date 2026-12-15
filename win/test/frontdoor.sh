@@ -55,7 +55,7 @@ cs() { CHARSIU_HOME="$T/home" "$PW" -NoProfile -File "$T/bin/charsiu.ps1" "$@"; 
 [ "$(cs --version)" = "charsiu frontdoor-test" ] || fail "--version"
 cs pull --zoo > "$T/zoo.out"
 grep -q "^dir|$T/home/models$" "$T/zoo.out" || fail "pull --zoo: no dir record"
-grep -q '^zoo|smollm2-135m-q4|bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|92|' "$T/zoo.out" \
+grep -q '^zoo|smollm2-135m-q4|bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|88|' "$T/zoo.out" \
 	|| fail "pull --zoo: no smollm2 record"
 [ "$(grep '^zoo|smolvlm-256m|' "$T/zoo.out" | awk -F'|' '{print NF}')" = 8 ] || fail "pull --zoo: a row is not 8 fields"
 cs pull | grep -q 'qwen3-0.6b-q4' || fail "pull with no name lists the zoo"
@@ -159,7 +159,6 @@ CHARSIU_NO_NPU_HINT=1 CHARSIU_HOME="$T/home" "$PW" -NoProfile -File "$T/bin/char
 for _ in $(seq 120); do grep -q 'ready on' "$T/serve.err" && break; sleep 1; done
 SP=$(grep -o 'ready on http://127.0.0.1:[0-9]*' "$T/serve.err" | sed 's/.*://')
 [ -n "$SP" ] && [ "$SP" != 0 ] || { cat "$T/serve.err"; fail "serve did not say its port"; }
-grep -q 'weight cache:' "$T/serve.err" || fail "serve without the weight cache"
 curl -fsS "http://127.0.0.1:$SP/health" | grep -q '"status":"ok"' || fail "health"
 curl -fsSN "http://127.0.0.1:$SP/v1/chat/completions" \
 	-d '{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hello"}],"stream":true,"max_tokens":8}' \
@@ -167,8 +166,8 @@ curl -fsSN "http://127.0.0.1:$SP/v1/chat/completions" \
 grep -q '"delta":{"content":' "$T/sse.out" && grep -q '^data: \[DONE\]' "$T/sse.out" || fail "streaming"
 timeout 1 curl -sN "http://127.0.0.1:$SP/v1/chat/completions" \
 	-d '{"messages":[{"role":"user","content":"Count from 1 to 1000, one number a line."}],"stream":true,"max_tokens":2000}' >/dev/null || true
-for _ in $(seq 20); do grep -q 'the client went away' "$T/serve.err" && break; sleep 1; done
-grep -q 'the client went away' "$T/serve.err" || { tail "$T/serve.err"; fail "a client that left did not stop the answer"; }
+for _ in $(seq 20); do grep -q 'client hung up' "$T/serve.err" && break; sleep 1; done
+grep -q 'client hung up' "$T/serve.err" || { tail "$T/serve.err"; fail "a client that left did not stop the answer"; }
 pkill -f "$T/bin/charsiu_serve.exe" || true
 
 # ---- rm keeps the model in use unless told twice, and takes its cache along

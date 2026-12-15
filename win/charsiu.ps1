@@ -758,13 +758,22 @@ function Invoke-Serve([string[]]$A) {
     Set-RunEnvironment
     $argv = New-Object System.Collections.Generic.List[string]
     $argv.AddRange([string[]]@($model, '-c', $ctx, '-t', $threads))
-    if ((Use-Cache) -and -not ($A -contains '--cache' -or $A -contains '--cache-at')) { $argv.AddRange([string[]](Get-CacheArgs $model)) }
-    if ($A.Count) { $argv.AddRange([string[]]$A) }
-
+    # charsiu 0.3's charsiu_serve has no weight cache (--cache is charsiu_run's)
+    # and wants a real port: --port 0 asks the system for a free one here
     $port = '11434'; $hostA = ''
-    for ($i = 0; $i -lt $A.Count - 1; $i++) {
-        if ($A[$i] -eq '--port') { $port = $A[$i + 1] }
-        if ($A[$i] -eq '--host') { $hostA = $A[$i + 1] }
+    for ($i = 0; $i -lt $A.Count; $i++) {
+        if ($A[$i] -eq '--cache') { continue }
+        if ($A[$i] -eq '--cache-at') { $i++; continue }
+        if ($A[$i] -eq '--port' -and $i + 1 -lt $A.Count) {
+            $port = $A[$i + 1]
+            if ($port -eq '0') {
+                $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+                $l.Start(); $port = [string]$l.LocalEndpoint.Port; $l.Stop()
+            }
+            $argv.AddRange([string[]]@('--port', $port)); $i++; continue
+        }
+        if ($A[$i] -eq '--host' -and $i + 1 -lt $A.Count) { $hostA = $A[$i + 1] }
+        $argv.Add($A[$i])
     }
     # this machine only unless told otherwise (charsiu_serve.exe's own default)
     if (-not $hostA) { $hostA = '127.0.0.1'; $argv.AddRange([string[]]@('--host', $hostA)) }

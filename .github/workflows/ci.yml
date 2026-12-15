@@ -126,6 +126,7 @@ jobs:
           CHARSIU_RKNPU_ASYNC=1 RKNPU_FAKE_UCACHE=1 port/build/host/devtest
           # RK3588: charsiu's own board test, its every program through the
           # driver's RK3588 rules (nothing computes, so only refusals count)
+          make -C port build/host/rk3588_gemm_test-fake
           for a in "" "--i32 64 32" "--i32 1024 256" "--i32 --tiled 2048 2048" "--f16"; do
             # shellcheck disable=SC2086
             RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 port/build/host/rk3588_gemm_test-fake $a > r88.txt 2>&1 || true
