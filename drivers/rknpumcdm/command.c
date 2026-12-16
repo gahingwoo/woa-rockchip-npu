@@ -1255,7 +1255,8 @@ NmRender(
     /* the record at the cursor, and the cursor past it: what dxgkrnl
      * hands SubmitCommand is the extent the render advanced (nmpriv.h) */
     (VOID)nm_priv_put(&Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize, &rec);
-    NmPatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
+    if (a->PatchList)
+        NmPatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
     NmMarkDmaBuffer(Arg);
     InterlockedIncrement(&q->Renders);
     return STATUS_SUCCESS;

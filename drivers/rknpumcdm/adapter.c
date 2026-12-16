@@ -237,6 +237,11 @@ NmQueryParam(
  *                      time (Task Manager's Copy graph) is that work;
  *                      0: it runs while the paging buffer is built and the
  *                      node completes at once, as before (command.c)
+ *   PatchList          1 (the default): a render lists one patch location
+ *                      per allocation, as since M1; 0: none, so dxgkrnl has
+ *                      nothing to patch before SubmitCommand (M3, an A/B
+ *                      for the per-job cost; the heaps' NPU addresses are
+ *                      fixed, so nothing needs patching either way)
  */
 static VOID
 NmReadKnobs(
@@ -258,6 +263,8 @@ NmReadKnobs(
     A->NpuTemp = NmQueryParam(A, L"NpuTemp", 1) != 0;
     A->PagingOnNode = NmQueryParam(A, L"PagingOnNode", 1) != 0;
     NmLog(A, L"KnobPagingOnNode", A->PagingOnNode);
+    A->PatchList = NmQueryParam(A, L"PatchList", 1) != 0;
+    NmLog(A, L"KnobPatchList", A->PatchList);
     NmLog(A, L"KnobNpuTemp", A->NpuTemp);
     NmLog(A, L"KnobFaultReport", A->FaultReport);
     NmLog(A, L"KnobResetEngineStrict", A->ResetStrict);

@@ -198,6 +198,7 @@ struct _NM_ADAPTER {
     /* The paging node on the node (command.c, nmpage.h). PagingOnNode is
      * the switch; PageAsync says the worker runs, so packets wait for it. */
     ULONG PagingOnNode;
+    ULONG PatchList;        /* PatchList: 1 a patch location per allocation (M1), 0 none (M3 A/B) */
     BOOLEAN PageAsync;
     nmp_node PageQ;                 /* dxgkrnl's interrupt lock */
     KSPIN_LOCK PageRingLock;        /* PageRing, PageOps */

@@ -49,6 +49,7 @@ its error, as at M1, unless `FaultReport` is 1. One process at a time.
 | `FaultReport` | 0 | 1: a faulting job is reported as `DXGK_INTERRUPT_DMA_FAULTED` and dxgkrnl resets the engine |
 | `ResetEngineStrict` | 0 | 1: ResetEngine fails when the `_DSM` reset fails, so dxgkrnl resets the whole adapter |
 | `PagingOnNode` | 1 | 0: map and unmap heaps while VidMm builds the paging buffer, and complete the paging node at once (before this switch) |
+| `PatchList` | 1 | 0: a render lists no patch locations, so dxgkrnl patches nothing before SubmitCommand (M3 A/B for the per-job cost) |
 
 All are read when the device starts.
 
@@ -307,6 +308,12 @@ PASS:
 - The bench prints `multi-process: PASS`: two burns at once, both exact.
 - The bench prints `M3 speed: PASS`: an exact MCDM arm is within 5% of
   `kmdf` for prompt and decode tok/s.
+
+If MCDM is more than 5% behind, try the one driver-side switch: set
+`PatchList` to 0 (the table above), restart the device (`pnputil
+/restart-device "ACPI\RKCP3588\0"`), and run the bench again with
+`-Arms mcdm-fast -Out C:\mcdm\m3-nopatch`. Check that the burn still
+passes.
 
 Send back `C:\mcdm\m3` (results.csv, summary-*.txt, log-*). For the
 first reading, compare the `overhead` column and the `rknpumcdm stages`
