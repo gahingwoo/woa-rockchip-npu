@@ -122,9 +122,12 @@ static void print_mcdm_info(KMT_HANDLE adapter)
            "submissions without a job %u\n", mi.version, (mi.caps & RKNPU_MCDM_CAP_RENDER) ? "on" : "OFF",
            mi.cores, mi.paging_node, mi.heaps, mi.heap_kib, mi.maps, mi.unmaps, mi.other_submits);
     for (i = 0; i < mi.cores && i < RKNPU_NUM_CORES; i++)
-        printf("  node %u: renders %u (refused %u), started %u, completed %u (faulted %u), preempted %u, "
-               "resets %u, deepest queue %u\n", i, mi.renders[i], mi.refused[i], mi.started[i], mi.completed[i],
-               mi.faulted[i], mi.preempted[i], mi.resets[i], mi.queue_max[i]);
+        printf("  node %u: renders %u (refused %u, empty %u), started %u, completed %u (faulted %u), "
+               "preempted %u, resets %u, deepest queue %u\n", i, mi.renders[i], mi.refused[i], mi.empty_renders[i],
+               mi.started[i], mi.completed[i], mi.faulted[i], mi.preempted[i], mi.resets[i], mi.queue_max[i]);
+    printf("  last submission's private data: %u bytes, this submission %u..%u, first word 0x%08x%s\n",
+           mi.last_priv_size, mi.last_priv_start, mi.last_priv_end, mi.last_priv_magic,
+           mi.last_priv_magic == 0x31504D4Eu ? " (a job)" : "");
 }
 
 /* the NPU adapter: identity, a device, GET_INFO */
@@ -331,11 +334,13 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         return 2;
     }
     printf("burn: %u rounds in %.1f s, %u failed\n", round, (GetTickCount64() - t0) / 1000.0, bad);
+    print_mcdm_info(adapter);
     for (c = 0; c < m1.cores && c < RKNPU_NUM_CORES; c++) {
         unsigned int done = m1.completed[c] - m0.completed[c], flt = m1.faulted[c] - m0.faulted[c];
 
-        printf("  core %u: %u jobs through dxgkrnl (%u started, %u refused, %u faulted, %u preempted, %u resets), "
-               "%.0f jobs/s\n", c, done, m1.started[c] - m0.started[c], m1.refused[c] - m0.refused[c], flt,
+        printf("  core %u: %u jobs through dxgkrnl (%u rendered, %u started, %u refused, %u faulted, %u preempted, "
+               "%u resets), %.0f jobs/s\n", c, done, m1.renders[c] - m0.renders[c], m1.started[c] - m0.started[c],
+               m1.refused[c] - m0.refused[c], flt,
                m1.preempted[c] - m0.preempted[c], m1.resets[c] - m0.resets[c],
                done / ((GetTickCount64() - t0) / 1000.0));
         if (flt || (c < ncores && done == 0))

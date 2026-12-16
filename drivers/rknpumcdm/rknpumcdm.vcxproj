@@ -96,6 +96,7 @@
 
   <ItemGroup>
     <ClInclude Include="rknpumcdm.h" />
+    <ClInclude Include="nmpriv.h" />
     <ClInclude Include="..\rknpu\rknpu.h" />
     <ClInclude Include="..\rknpu\rknpu_os.h" />
     <ClInclude Include="..\..\include\rknpu_escape.h" />

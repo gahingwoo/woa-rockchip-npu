@@ -714,7 +714,7 @@ NmRender(
     NM_CONTEXT *ctx = (NM_CONTEXT *)hContext;
     NM_DEVICE *dev = ctx->Device;
     NM_ADAPTER *a = dev->Adapter;
-    NM_DMA_PRIV *priv = (NM_DMA_PRIV *)Arg->pDmaBufferPrivateData;
+    NM_DMA_PRIV rec;
     NM_ALLOCATION *sal = NULL;
     rknpu_mcdm_job job;
     ULONG len, slot = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
@@ -726,13 +726,14 @@ NmRender(
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     /* dxgkrnl hands the private data out again as it was left
      * (maliwddm command.c MwRender): no job unless this render makes one */
-    if (priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv))
-        priv->Magic = 0;
+    nm_priv_clear(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize);
     if (ctx->Node >= NM_CORE_NODES || Arg->CommandLength == 0) {
+        if (ctx->Node < NM_CORE_NODES)
+            InterlockedIncrement(&a->Node[ctx->Node].EmptyRenders);
         NmMarkDmaBuffer(Arg);
         return STATUS_SUCCESS;
     }
-    if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv))
+    if (Arg->pDmaBufferPrivateData == NULL || Arg->DmaBufferPrivateDataSize < sizeof(NM_DMA_PRIV))
         return STATUS_INVALID_PARAMETER;
     q = &a->Node[ctx->Node];
 
@@ -804,16 +805,20 @@ NmRender(
         return status;
     }
 
-    priv->Magic = NM_DMA_PRIV_MAGIC;
-    priv->Node = ctx->Node;
-    priv->TaskCount = job.task_count;
-    priv->Slot = slot;
-    priv->CbufKey = key;
-    priv->StatusOff = soff;
-    priv->Seq = job.seq;
-    priv->Ctx = ctx;
-    priv->StatusAlloc = sal;
-    RtlCopyMemory(priv->Tasks, job.tasks, job.task_count * sizeof(rknpu_task));
+    RtlZeroMemory(&rec, FIELD_OFFSET(NM_DMA_PRIV, Tasks));
+    rec.Magic = NM_DMA_PRIV_MAGIC;
+    rec.Node = ctx->Node;
+    rec.TaskCount = job.task_count;
+    rec.Slot = slot;
+    rec.CbufKey = key;
+    rec.StatusOff = soff;
+    rec.Seq = job.seq;
+    rec.Ctx = ctx;
+    rec.StatusAlloc = sal;
+    RtlCopyMemory(rec.Tasks, job.tasks, job.task_count * sizeof(rknpu_task));
+    /* the record at the cursor, and the cursor past it: what dxgkrnl
+     * hands SubmitCommand is the extent the render advanced (nmpriv.h) */
+    (VOID)nm_priv_put(&Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize, &rec);
     NmPatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
     NmMarkDmaBuffer(Arg);
     InterlockedIncrement(&q->Renders);
@@ -832,26 +837,6 @@ NmPatch(
 }
 
 /* --------------------------------------------------------- the queues */
-
-/* The private data of this submission, if it carries a job for Node. */
-static NM_DMA_PRIV *
-NmPrivOf(
-    _In_opt_ PVOID Base,
-    _In_ UINT Size,
-    _In_ UINT Start,
-    _In_ UINT End
-    )
-{
-    NM_DMA_PRIV *p;
-
-    if (Base == NULL || Start > End || End > Size || End - Start < sizeof(NM_DMA_PRIV))
-        return NULL;
-    p = (NM_DMA_PRIV *)((PUCHAR)Base + Start);
-    if (p->Magic != NM_DMA_PRIV_MAGIC || p->Node >= NM_CORE_NODES || p->TaskCount == 0 ||
-        p->TaskCount > RKNPU_MAX_TASKS || p->Slot >= NM_SLOTS || p->Ctx == NULL)
-        return NULL;
-    return p;
-}
 
 static __forceinline ULONG
 NmQpcToUs(
@@ -1185,8 +1170,19 @@ NmSubmitCommand(
         return NmSync(a, NmSyncDone, &d);
     }
     priv = Arg->Flags.Paging ? NULL :
-           NmPrivOf(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
-                    Arg->DmaBufferPrivateDataSubmissionStartOffset, Arg->DmaBufferPrivateDataSubmissionEndOffset);
+           nm_priv_find(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
+                        Arg->DmaBufferPrivateDataSubmissionStartOffset,
+                        Arg->DmaBufferPrivateDataSubmissionEndOffset, NM_CORE_NODES);
+    /* what dxgkrnl handed over, for MCDM_INFO (the first board run's
+     * submissions all came without their job) */
+    InterlockedExchange(&a->LastPrivSize, (LONG)Arg->DmaBufferPrivateDataSize);
+    InterlockedExchange(&a->LastPrivStart, (LONG)Arg->DmaBufferPrivateDataSubmissionStartOffset);
+    InterlockedExchange(&a->LastPrivEnd, (LONG)Arg->DmaBufferPrivateDataSubmissionEndOffset);
+    InterlockedExchange(&a->LastPrivMagic,
+                        (Arg->pDmaBufferPrivateData != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(ULONG) &&
+                         Arg->DmaBufferPrivateDataSubmissionStartOffset <= Arg->DmaBufferPrivateDataSize - sizeof(ULONG)) ?
+                        *(const LONG *)((const UCHAR *)Arg->pDmaBufferPrivateData +
+                                        Arg->DmaBufferPrivateDataSubmissionStartOffset) : 0);
     RtlZeroMemory(&qj, FIELD_OFFSET(NM_QJOB, Tasks));
     qj.Fence = Arg->SubmissionFenceId;
     qj.SubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -1194,14 +1190,16 @@ NmSubmitCommand(
         qj.TaskCount = priv->TaskCount;
         qj.CbufKey = priv->CbufKey;
         qj.Slot = priv->Slot;
-        qj.Ctx = priv->Ctx;
+        qj.Ctx = (NM_CONTEXT *)priv->Ctx;
         qj.Seq = priv->Seq;
         /* the heap is in this DMA buffer's list, so VidMm has it mapped now
          * and until the completion: its view stands still meanwhile */
-        if (priv->StatusAlloc != NULL && priv->StatusAlloc->Bo.Kva != NULL)
-            qj.StatusKva = (PUCHAR)priv->StatusAlloc->Bo.Kva + priv->StatusOff;
+        if (priv->StatusAlloc != NULL && ((NM_ALLOCATION *)priv->StatusAlloc)->Bo.Kva != NULL)
+            qj.StatusKva = (PUCHAR)((NM_ALLOCATION *)priv->StatusAlloc)->Bo.Kva + priv->StatusOff;
         RtlCopyMemory(qj.Tasks, priv->Tasks, priv->TaskCount * sizeof(rknpu_task));
     } else {
+        if (priv != NULL)
+            NmCtxSlotFree((NM_CONTEXT *)priv->Ctx, priv->Slot);     /* a job for another node: dropped */
         InterlockedIncrement(&a->OtherSubmits);
     }
     s.A = a;
@@ -1303,13 +1301,13 @@ NmCancelCommand(
     const DXGKARG_CANCELCOMMAND *Arg
     )
 {
-    NM_DMA_PRIV *priv = NmPrivOf(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
-                                 Arg->DmaBufferPrivateDataSubmissionStartOffset,
-                                 Arg->DmaBufferPrivateDataSubmissionEndOffset);
+    NM_DMA_PRIV *priv = nm_priv_find(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
+                                     Arg->DmaBufferPrivateDataSubmissionStartOffset,
+                                     Arg->DmaBufferPrivateDataSubmissionEndOffset, NM_CORE_NODES);
 
     UNREFERENCED_PARAMETER(hAdapter);
     if (priv != NULL) {
-        NmCtxSlotFree(priv->Ctx, priv->Slot);
+        NmCtxSlotFree((NM_CONTEXT *)priv->Ctx, priv->Slot);
         priv->Magic = 0;
     }
     return STATUS_SUCCESS;
@@ -1491,6 +1489,12 @@ NmMcdmInfo(
     Info->maps = (unsigned int)A->Maps;
     Info->unmaps = (unsigned int)A->Unmaps;
     Info->other_submits = (unsigned int)A->OtherSubmits;
+    Info->last_priv_size = (unsigned int)A->LastPrivSize;
+    Info->last_priv_start = (unsigned int)A->LastPrivStart;
+    Info->last_priv_end = (unsigned int)A->LastPrivEnd;
+    Info->last_priv_magic = (unsigned int)A->LastPrivMagic;
+    for (n = 0; n < NM_CORE_NODES; n++)
+        Info->empty_renders[n] = (unsigned int)A->Node[n].EmptyRenders;
 }
 
 NTSTATUS APIENTRY

@@ -29,6 +29,7 @@
 
 #include "rknpu_escape.h"
 #include "rknpu_mcdm.h"
+#include "nmpriv.h"
 
 #define NM_TAG                  'MPNR'
 
@@ -59,12 +60,10 @@
 #define NM_DMA_MARKER           0x304D4E52u     /* "RNM0" */
 
 /* A job context's stream slots: each holds one job's checked copies. */
-#define NM_SLOTS                4u
 #define NM_SLOT_BYTES           RKNPU_COPY_ARENA_BYTES
 #define NM_SLOT_WAIT_MS         2000u
 /* Jobs a core node holds between SubmitCommand and their completion. */
 #define NM_QUEUE_DEPTH          16u
-#define NM_DMA_PRIV_MAGIC       0x31504D4Eu     /* "NMP1" */
 
 /* QAI 47, DXGKQAITYPE_64BITONLYCAPS (maliwddm adapter.c) */
 #define NM_QAI_64BITONLYCAPS    47
@@ -128,19 +127,7 @@ typedef struct _NM_CONTEXT {
     ULONG NextSlot;
 } NM_CONTEXT;
 
-/* A job DMA buffer's private data: what DxgkDdiRender checked. */
-typedef struct _NM_DMA_PRIV {
-    ULONG Magic;            /* NM_DMA_PRIV_MAGIC; anything else carries no job */
-    ULONG Node;
-    ULONG TaskCount;
-    ULONG Slot;
-    ULONG CbufKey;
-    ULONG StatusOff;        /* into StatusAlloc */
-    ULONGLONG Seq;          /* the caller's */
-    NM_CONTEXT *Ctx;
-    NM_ALLOCATION *StatusAlloc;     /* a heap of this DMA buffer's allocation list */
-    rknpu_task Tasks[RKNPU_MAX_TASKS];  /* pointing at the slot's copies */
-} NM_DMA_PRIV;
+/* NM_DMA_PRIV, the job record from Render to SubmitCommand: nmpriv.h */
 
 /* A job between SubmitCommand and its completion. */
 typedef struct _NM_QJOB {
@@ -169,6 +156,7 @@ typedef struct _NM_NODE {
     LONG EscapeSubmitting;  /* escaped SUBMITs in progress on this core (escape.c) */
     ULONG QueueMax;
     volatile LONG Renders, Refused, Started, Completed, Faulted, Preempted, Resets;
+    volatile LONG EmptyRenders;     /* renders with no command (no job) */
 } NM_NODE;
 
 /* What the interrupt has to tell dxgkrnl once the core's lock is dropped. */
@@ -199,6 +187,8 @@ struct _NM_ADAPTER {
     NM_NODE Node[NM_CORE_NODES];
     volatile LONG64 DxgSeq;     /* the core's job sequence for dxgkrnl jobs */
     volatile LONG Heaps, HeapKib, Maps, Unmaps, OtherSubmits;
+    /* the last core-node submission's private data, as dxgkrnl gave it */
+    volatile LONG LastPrivSize, LastPrivStart, LastPrivEnd, LastPrivMagic;
 
     /* For the trace and CollectDbgInfo */
     volatile LONG Escapes;

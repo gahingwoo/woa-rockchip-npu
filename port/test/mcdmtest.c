@@ -10,6 +10,11 @@
  * device_rknpu.c reads, and the heaps never hand out overlapping or
  * misaligned buffers whatever the order of allocations and frees.
  *
+ * And the driver's job record from DxgkDdiRender to DxgkDdiSubmitCommand
+ * (drivers/rknpumcdm/nmpriv.h) through a stand-in for dxgkrnl that hands
+ * SubmitCommand the extent the render advanced the private-data cursor by,
+ * as the first M1 board run showed it does.
+ *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
  */
@@ -25,6 +30,7 @@
 #include "rknpu_mcdm.h"
 #include "xport_d3dkmt.h"
 #include "mcdm_heap.h"
+#include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 
 static int fails;
 
@@ -340,15 +346,167 @@ static void test_heap(void)
     }
 }
 
+/* ---- the job record, Render to SubmitCommand ------------------------------ */
+
+/*
+ * A stand-in for dxgkrnl's side of one DMA buffer's private data: Render is
+ * handed a cursor at `at` and the room left; SubmitCommand gets the base,
+ * the whole size, and [start, end) = where the cursor was and where the
+ * render left it. `advance_seen` 0 models a dxgkrnl that ignores the
+ * cursor and hands over [0, size) (what maliwddm's reads at the base
+ * relied on).
+ */
+struct fake_priv {
+    unsigned char buf[3 * sizeof(NM_DMA_PRIV)];
+    unsigned int size;
+    unsigned int at;
+    int advance_seen;
+};
+
+typedef void (*render_fn)(void **cursor, unsigned int room, const NM_DMA_PRIV *job);
+
+/* the driver's render (command.c NmRender): clear, then the record put */
+static void render_now(void **cursor, unsigned int room, const NM_DMA_PRIV *job)
+{
+    nm_priv_clear(*cursor, room);
+    if (job)
+        CHECK(nm_priv_put(cursor, room, job) == 1);
+}
+
+/* the first board run's render: written at the cursor, cursor left alone */
+static void render_m1_board(void **cursor, unsigned int room, const NM_DMA_PRIV *job)
+{
+    nm_priv_clear(*cursor, room);
+    if (job && room >= sizeof(*job))
+        *(NM_DMA_PRIV *)*cursor = *job;
+}
+
+/* One Render then one SubmitCommand; the record SubmitCommand finds. */
+static NM_DMA_PRIV *fake_submit(struct fake_priv *f, render_fn render, const NM_DMA_PRIV *job)
+{
+    void *cursor = f->buf + f->at;
+    unsigned int start = f->at, end;
+
+    render(&cursor, f->size - f->at, job);
+    end = (unsigned int)((unsigned char *)cursor - f->buf);
+    if (!f->advance_seen) {
+        start = 0;
+        end = f->size;
+    }
+    f->at = end < f->size ? end : 0;
+    return nm_priv_find(f->buf, f->size, start, end, 3);
+}
+
+/* What the M1 driver's SubmitCommand asked of the extent before nmpriv.h. */
+static int old_find(unsigned int start, unsigned int end, unsigned int size)
+{
+    return !(start > end || end > size || end - start < sizeof(NM_DMA_PRIV));
+}
+
+static void job_record(NM_DMA_PRIV *j, unsigned node, unsigned long long seq)
+{
+    unsigned i;
+
+    memset(j, 0, sizeof(*j));
+    j->Magic = NM_DMA_PRIV_MAGIC;
+    j->Node = node;
+    j->TaskCount = 3;
+    j->Slot = (unsigned)(seq % NM_SLOTS);
+    j->Seq = seq;
+    j->Ctx = (void *)(uintptr_t)0x1000;
+    j->StatusAlloc = (void *)(uintptr_t)0x2000;
+    j->StatusOff = 64 * (unsigned)(seq % 64);
+    for (i = 0; i < 3; i++) {
+        j->Tasks[i].regcmd = 0x00100000u + i * 0x4000u;
+        j->Tasks[i].regcmd_count = 148;
+    }
+}
+
+static void test_priv(void)
+{
+    struct fake_priv f;
+    NM_DMA_PRIV j, *got;
+    int model;
+
+    for (model = 0; model < 2; model++) {
+        memset(&f, 0xCD, sizeof(f));
+        f.size = sizeof(NM_DMA_PRIV);   /* the context's DmaBufferPrivateDataSize */
+        f.at = 0;
+        f.advance_seen = model == 0;
+        job_record(&j, 2, 41);
+        got = fake_submit(&f, render_now, &j);
+        CHECK(got != NULL && !memcmp(got, &j, sizeof(j)));
+        /* a render with no command leaves no job, not the last one's */
+        got = fake_submit(&f, render_now, NULL);
+        CHECK(got == NULL);
+        job_record(&j, 0, 42);
+        got = fake_submit(&f, render_now, &j);
+        CHECK(got != NULL && got->Seq == 42 && got->Node == 0);
+    }
+
+    /* the extent the render advanced holds the record: the old check finds it */
+    CHECK(old_find(0, sizeof(NM_DMA_PRIV), sizeof(NM_DMA_PRIV)));
+    /* the board run: the cursor was not advanced, the extent was empty, and
+     * the old check found no job in any submission */
+    CHECK(!old_find(0, 0, sizeof(NM_DMA_PRIV)));
+    memset(&f, 0, sizeof(f));
+    f.size = sizeof(NM_DMA_PRIV);
+    f.advance_seen = 1;
+    job_record(&j, 1, 7);
+    got = fake_submit(&f, render_m1_board, &j);
+    CHECK(got != NULL && got->Seq == 7);   /* nm_priv_find takes the empty extent too */
+
+    /* two renders into one buffer: each submission finds its own */
+    memset(&f, 0, sizeof(f));
+    f.size = 2 * sizeof(NM_DMA_PRIV);
+    f.advance_seen = 1;
+    job_record(&j, 0, 100);
+    got = fake_submit(&f, render_now, &j);
+    CHECK(got != NULL && got->Seq == 100 && (unsigned char *)got == f.buf);
+    job_record(&j, 1, 101);
+    got = fake_submit(&f, render_now, &j);
+    CHECK(got != NULL && got->Seq == 101 && (unsigned char *)got == f.buf + sizeof(NM_DMA_PRIV));
+
+    /* refusals: no room, a partial extent, fields out of range */
+    {
+        unsigned char small[sizeof(NM_DMA_PRIV) - 8];
+        void *c = small;
+        NM_DMA_PRIV bad;
+
+        job_record(&j, 0, 5);
+        CHECK(nm_priv_put(&c, sizeof(small), &j) == 0 && c == small);
+        memset(&f, 0, sizeof(f));
+        f.size = sizeof(NM_DMA_PRIV);
+        memcpy(f.buf, &j, sizeof(j));
+        CHECK(nm_priv_find(f.buf, f.size, 0, 16, 3) == NULL);
+        CHECK(nm_priv_find(f.buf, f.size, 8, f.size, 3) == NULL);
+        CHECK(nm_priv_find(NULL, f.size, 0, f.size, 3) == NULL);
+        CHECK(nm_priv_find(f.buf, f.size, 0, f.size, 3) != NULL);
+        bad = j; bad.Node = 3;
+        memcpy(f.buf, &bad, sizeof(bad));
+        CHECK(nm_priv_find(f.buf, f.size, 0, f.size, 3) == NULL);
+        bad = j; bad.TaskCount = 0;
+        memcpy(f.buf, &bad, sizeof(bad));
+        CHECK(nm_priv_find(f.buf, f.size, 0, f.size, 3) == NULL);
+        bad = j; bad.Slot = NM_SLOTS;
+        memcpy(f.buf, &bad, sizeof(bad));
+        CHECK(nm_priv_find(f.buf, f.size, 0, f.size, 3) == NULL);
+        bad = j; bad.Ctx = NULL;
+        memcpy(f.buf, &bad, sizeof(bad));
+        CHECK(nm_priv_find(f.buf, f.size, 0, f.size, 3) == NULL);
+    }
+}
+
 int main(void)
 {
     test_job();
+    test_priv();
     test_status();
     test_heap();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;
     }
-    printf("mcdmtest: the M1 job, status, WAIT outcome and heaps OK\n");
+    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome and heaps OK\n");
     return 0;
 }

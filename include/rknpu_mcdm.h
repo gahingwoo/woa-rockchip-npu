@@ -79,7 +79,14 @@ typedef struct rknpu_mcdm_info {
     unsigned int maps;                  /* MAP_APERTURE_SEGMENT of a heap */
     unsigned int unmaps;
     unsigned int other_submits;         /* submissions with no job (paging, empty) */
-    unsigned int reserved[3];
+    /* the last core-node submission's private data as dxgkrnl handed it to
+     * SubmitCommand: size, this submission's start and end offsets, and the
+     * first word at the start (NM_DMA_PRIV's magic when a job is there) */
+    unsigned int last_priv_size;
+    unsigned int last_priv_start;
+    unsigned int last_priv_end;
+    unsigned int last_priv_magic;
+    unsigned int empty_renders[RKNPU_NUM_CORES];   /* renders with no command, so no job */
 } rknpu_mcdm_info;
 
 /* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */
@@ -229,7 +236,7 @@ RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wa
     o->fault_status = s->fault_status;
 }
 
-typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == 160 ? 1 : -1];
+typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == 176 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];

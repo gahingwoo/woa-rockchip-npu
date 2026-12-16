@@ -181,6 +181,11 @@ timeout is still logged.
 
 ## Known open points
 
+- First M1 board run (CI 49712754730): every job was rendered but reached
+  SubmitCommand without its record, so nothing ran and `burn` failed. The
+  render now advances the private-data cursor past the record
+  (`drivers/rknpumcdm/nmpriv.h`). `npumcdmtest` prints what dxgkrnl
+  handed over (`last submission's private data`) and the empty renders.
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and

@@ -166,11 +166,13 @@ $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_esca
                       $(TOP)/include/rknpu_ioctl.h | $(B)/host
 	$(CC) $(HCFLAGS) -pedantic -o $@ test/escapetest.c
 
-# MCDM M1: the Render path's job packing and checks, the status record, the
-# WAIT outcome and the heap allocator (include/rknpu_mcdm.h, mcdm_heap.h)
+# MCDM M1: the Render path's job packing and checks, the driver's job record
+# from Render to SubmitCommand, the status record, the WAIT outcome and the
+# heap allocator (include/rknpu_mcdm.h, nmpriv.h, mcdm_heap.h)
 $(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h $(TOP)/include/rknpu_mcdm.h \
-                    $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_ioctl.h | $(B)/host
-	$(CC) $(HCFLAGS) -pedantic -fsanitize=address,undefined -o $@ test/mcdmtest.c
+                    $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_ioctl.h \
+                    $(TOP)/drivers/rknpumcdm/nmpriv.h | $(B)/host
+	$(CC) $(HCFLAGS) -I$(TOP)/drivers/rknpumcdm -pedantic -fsanitize=address,undefined -o $@ test/mcdmtest.c
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
       $(B)/host/mcdmtest
