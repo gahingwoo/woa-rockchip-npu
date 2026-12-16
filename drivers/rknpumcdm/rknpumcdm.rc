@@ -1,0 +1,11 @@
+/*
+ * rknpumcdm.rc - resources of rknpumcdm.sys
+ *
+ * The performance counter names perf.c registers, which ctrpp generates
+ * from ../rknpu/rknpu.man, as rknpu.rc links them into rknpu.sys.
+ *
+ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "rknpuCounters.rc"

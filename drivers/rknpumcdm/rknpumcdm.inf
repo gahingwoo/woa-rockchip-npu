@@ -1,0 +1,103 @@
+;
+; rknpumcdm.inf - RK3588 NPU as an MCDM (WDDM compute-only) adapter, M0
+;
+; The other driver for the same device as rknpu.inf. rknpu.sys (KMDF) binds
+; ACPI\RKCP3576 and ACPI\RKCP3588 on every Windows; this one binds only
+; ACPI\RKCP3588, the TaishanPi 4M's NPU, and only on build 26100 or later
+; (the models section below is decorated NTarm64.10.0...26100), so a 23H2
+; install never ranks it. A device has one driver at a time: which one is
+; chosen at install (docs/mcdm.md says how, and how to go back).
+;
+; MCDM: Class=ComputeAccelerator with its class GUID, as Microsoft's MCDM
+; implementation guidelines require; the driver sets ComputeOnly and
+; reports WDDM 2.6 (drivers/rknpumcdm/adapter.c).
+;
+; The "NPU" label. DXCore's hardware-type attribute
+; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU, {D46140C4-ADD7-451B-9E56-06FE8C3B58ED},
+; is what lets Task Manager call an adapter "NPU" rather than "GPU". Learn
+; says it is "reported by a driver" without saying how; it is a REG_MULTI_SZ
+; named DXCoreAttributes under the device's software key:
+;   - the value name and form are those of shipping NVIDIA display INFs,
+;     which list their DXCore attribute GUIDs the same way, e.g.
+;     github.com/galkinvv/galkinvv.github.io infs/572.16/nvwii.inf:
+;     HKR,,DXCoreAttributes,%REG_MULTI_SZ%,"{B69EB219-...}",...
+;   - the NPU GUID in that value on an MCDM NPU is in aurora-silicon/Glass
+;     drivers/AppleAne/AppleAne.inx (Apple Neural Engine on Windows on
+;     Arm, MIT), which reports Task Manager showing "NPU 0".
+; No Intel or Qualcomm NPU INF text was found in a public repository to
+; confirm it against (board-session-prep/npu-mcdm/PRIOR-ART.md). The M0
+; board test reads the label off Task Manager and DXCore.
+;
+; Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+; SPDX-License-Identifier: GPL-2.0-only
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ComputeAccelerator
+ClassGuid   = {F01A9D53-3FF6-48D2-9F97-C8A7004BE10C}
+Provider    = %ProviderName%
+DriverVer   = ; set by stampinf during build
+CatalogFile = rknpumcdm.cat
+PnpLockdown = 1
+
+[ClassInstall32]
+AddReg = RKNPUMCDM_ClassReg
+
+[RKNPUMCDM_ClassReg]
+HKR,,,0,%ClassName%
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rknpumcdm.sys = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTARM64.10.0...26100
+
+; 26100 (24H2) and later only: the board runs 26300
+[Standard.NTARM64.10.0...26100]
+%RKNPUMCDM.DeviceDesc% = RKNPUMCDM_Inst,ACPI\RKCP3588
+
+; FeatureScore below rknpu.inf's default (FF): where both packages are in
+; the driver store on 26100+, this one wins; deleting it (docs/mcdm.md,
+; back-out) puts rknpu.sys back on the device.
+[RKNPUMCDM_Inst.NT]
+FeatureScore = F8
+CopyFiles = RKNPUMCDM_CopyFiles
+AddReg = RKNPUMCDM_SoftwareReg
+
+[RKNPUMCDM_CopyFiles]
+rknpumcdm.sys
+
+[RKNPUMCDM_SoftwareReg]
+; DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU (see the header): exactly one
+; hardware-type GUID per adapter
+HKR,,DXCoreAttributes,%REG_MULTI_SZ%,"{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+HKR,,HardwareInformation.AdapterString,%REG_SZ%,%RKNPUMCDM.DeviceDesc%
+HKR,,HardwareInformation.ChipType,%REG_SZ%,"RK3588 NPU (3 cores)"
+HKR,,HardwareInformation.DacType,%REG_SZ%,"Integrated"
+
+[RKNPUMCDM_Inst.NT.Services]
+AddService = rknpumcdm,0x00000002,RKNPUMCDM_Service
+
+[RKNPUMCDM_Service]
+DisplayName   = %RKNPUMCDM.SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START, as a display miniport must be
+LoadOrderGroup = Video
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\rknpumcdm.sys
+
+[Strings]
+ProviderName         = "woa-rockchip-npu"
+DiskName             = "Rockchip NPU (MCDM) Installation Disk"
+ClassName            = "Neural processors"
+RKNPUMCDM.DeviceDesc = "Rockchip RK3588 NPU (MCDM)"
+RKNPUMCDM.SvcDesc    = "Rockchip RK3588 NPU compute-only driver (MCDM, M0)"
+REG_MULTI_SZ         = 0x00010000
+REG_SZ               = 0x00000000
