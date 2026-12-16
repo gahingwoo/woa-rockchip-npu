@@ -36,6 +36,9 @@
  *                        same handle's running job is taken, in order (the
  *                        earlier one ends first), as rknpumcdm's Render path
  *                        queues a context's jobs (MCDM M3); default 1
+ *   RKNPU_FAKE_BO64      1: one buffer at most RKNPU_BO_MAX_SIZE in IOMMU mode
+ *                        too, as drivers before rknpu-bigbuf; otherwise the
+ *                        device total there, and 64 MiB in bypass (M4) mode
  *
  * M6: a cached buffer counts the PREP_BO and FINI_BO it gets, and SUBMIT
  * refuses (-EIO, logged) a job whose stream buffer was written through its
@@ -90,7 +93,7 @@ struct fjob {
 static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static struct fbo *bos;
 static unsigned nbo, capbo, next_handle;
-static unsigned long long next_addr, total, total_peak, total_max, nbo_peak, bo_max_seen;
+static unsigned long long next_addr, total, total_peak, total_max, nbo_peak, bo_max_seen, bo_max;
 static unsigned long long seqno;
 static struct fjob core_job[RKNPU_NUM_CORES];
 static struct fjob hist[RKNPU_JOB_HISTORY];
@@ -148,6 +151,7 @@ static void init(void)
 		if (!getenv("RKNPU_FAKE_TOTAL_MB"))
 			total_max = 3072ull << 20;
 	}
+	bo_max = m4 || getenv("RKNPU_FAKE_BO64") ? RKNPU_BO_MAX_SIZE : total_max;
 	atexit(report);
 }
 
@@ -496,7 +500,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		i->m3_version = RKNPU_M3_VERSION;
 		i->m4_version = RKNPU_M4_VERSION;
 		i->copy_arena_bytes = RKNPU_COPY_ARENA_BYTES;
-		i->bo_max_kib = RKNPU_BO_MAX_SIZE >> 10;
+		i->bo_max_kib = (unsigned)(bo_max >> 10);
 		i->bo_max_total_kib = (unsigned)((m4 ? RKNPU_BO_MAX_TOTAL :
 					soc == RKNPU_SOC_RK3588 ? 3072ull << 20 : RKNPU_BO_MAX_TOTAL_IOMMU) >> 10);
 		if (!m4) {
@@ -518,7 +522,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 
 		if (inlen < sizeof(req) || outlen < sizeof(req)) { r = -EINVAL; break; }
 		memcpy(&req, in, sizeof(req));
-		if (req.flags || !req.size || req.size > RKNPU_BO_MAX_SIZE) { r = -EINVAL; break; }
+		if (req.flags || !req.size || req.size > bo_max) { r = -EINVAL; break; }
 		size = (req.size + 4095u) & ~4095u;
 		if (total + size > total_max) { r = -ENOSPC; break; }
 		/* a guard page between buffers, so an off-by-one is outside both */

@@ -299,7 +299,9 @@ typedef struct rknpu_info {
     /* M4 (0 from an M3 driver) */
     unsigned int m4_version;            /* RKNPU_M4_VERSION */
     unsigned int copy_arena_bytes;      /* RKNPU_COPY_ARENA_BYTES */
-    unsigned int bo_max_kib;            /* RKNPU_BO_MAX_SIZE / 1024 */
+    unsigned int bo_max_kib;            /* one buffer: RKNPU_BO_MAX_SIZE / 1024 in bypass
+                                         * mode; in IOMMU mode (M6 drivers from rknpu-bigbuf
+                                         * on) bo_max_total_kib, older ones 64 MiB there too */
     unsigned int bo_max_total_kib;      /* RKNPU_BO_MAX_TOTAL / 1024, or the IOMMU mode's */
     /* M6 (0 from an M4 driver) */
     unsigned int m6_version;            /* RKNPU_M6_VERSION */
@@ -346,7 +348,13 @@ typedef struct rknpu_read_regs_in {
 
 /* ---- M3 structures ------------------------------------------------------ */
 
-#define RKNPU_BO_MAX_SIZE       (64u << 20)     /* one buffer */
+#define RKNPU_BO_MAX_SIZE       (64u << 20)     /* one buffer in bypass mode, which needs it
+                                                 * physically contiguous below 4 GiB. In IOMMU
+                                                 * mode a buffer is pages mapped through the
+                                                 * NPU's page tables and may be as large as
+                                                 * the device total (rknpu_info.bo_max_kib):
+                                                 * Qwen3-0.6B's int8 output.weight is 148 MiB
+                                                 * on one core */
 #define RKNPU_BO_MAX_TOTAL      (1024u << 20)   /* all buffers of the device; M3 had 512 MiB,
                                                  * Llama-3.2-1B through charsiu needs about
                                                  * 700 MiB at 512 tokens of context, 790 at 2048 */
