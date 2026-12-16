@@ -9,7 +9,7 @@
  *                        DXCore adapter with its hardware-type and API
  *                        attributes: what Task Manager labels it by.
  *
- *   npumcdmtest burn [S] [--cores C] [--k K] [--n N] [--m M] [--reps R]
+ *   npumcdmtest burn [S] [--cores C] [--k K] [--n N] [--m M] [--reps R] [--hold H]
  *                        M1: charsiu's RK3588 int32 GEMM (rk3588_gemm_bench,
  *                        default K = N = 1024, M = 64, C = 3, R = 200 a
  *                        round) through D3DKMTRender, round after round
@@ -19,7 +19,10 @@
  *                        per-core counters (IOCTL_RKNPU_MCDM_INFO) are
  *                        printed after each round and at the end, with
  *                        dxgkrnl's own running time per node
- *                        (D3DKMTQueryStatistics), what Task Manager draws.
+ *                        (D3DKMTQueryStatistics), what Task Manager draws,
+ *                        and the NPU memory Task Manager shows (PDH GPU
+ *                        Adapter Memory) beside the driver's live heaps.
+ *                        --hold H keeps H MiB of NPU buffers for the burn.
  *
  *   npumcdmtest stats    dxgkrnl's statistics for the NPU adapter now
  *                        (totals since boot), as burn prints them.
@@ -367,6 +370,7 @@ static void dxcore_list(void)
  */
 #define KQS_SIZE            0x328
 #define KQS_ADAPTER         0
+#define KQS_SEGMENT         3
 #define KQS_NODE            5
 #define KQS_PROCESS_NODE    6
 #define KQS_NODE2           18
@@ -409,6 +413,13 @@ typedef struct {
     PDH_SERIES_ACC series[PDH_SERIES];
     HANDLE self;
     int baseline;                           /* this sample sets the baseline */
+    /* memory: what Task Manager's NPU memory fields read, and the driver's heaps */
+    KMT_HANDLE adapter;                     /* for MCDM_INFO; 0: not sampled */
+    int mem_pdh, mem_seen;
+    ULONGLONG shared_last, shared_max, ded_max, proc_last, proc_max;
+    LONG seg_st[2];
+    ULONGLONG seg_limit[2], seg_committed_max[2], seg_resident_max[2], seg_resident_last[2];
+    ULONGLONG heap_last, heap_max;
 } KQS_SNAP;
 
 static LONG kqs_call(KMT_FN qs, LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res)
@@ -428,7 +439,7 @@ static LONG kqs_call(KMT_FN qs, LUID luid, UINT type, HANDLE process, ULONG node
         *(ULONG *)(p + 0x320) = node;
     }
     st = qs(b);
-    memcpy(res, p + 0x18, 16);
+    memcpy(res, p + 0x18, 32);
     return st;
 }
 
@@ -445,7 +456,7 @@ static LONG kqs(LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res
         qg = g ? (KMT_FN)(void *)GetProcAddress(g, "D3DKMTQueryStatistics") : NULL;
         looked = 1;
     }
-    res[0] = res[1] = 0;
+    res[0] = res[1] = res[2] = res[3] = 0;
     if (qw)
         st = kqs_call(qw, luid, type, process, node, res);
     if (st < 0 && qg)
@@ -547,10 +558,143 @@ static void pdh_sample(LUID luid, KQS_SNAP *s)
     free(list);
 }
 
+/* The sum of every instance's raw value of a PDH counter path with
+ * wildcards (bytes, for the GPU memory counters); -1 if none reads. */
+static LONGLONG pdh_sum(const char *wild)
+{
+    static HMODULE m;
+    PDH_OPEN open;
+    PDH_ADD add;
+    PDH_COLLECT collect;
+    PDH_RAW raw;
+    PDH_EXPAND expand;
+    PDH_CLOSE close;
+    char *list, *e;
+    DWORD len = 0;
+    HANDLE q = NULL;
+    LONGLONG sum = -1;
+
+    if (!m)
+        m = LoadLibraryA("pdh.dll");
+    open = m ? (PDH_OPEN)(void *)GetProcAddress(m, "PdhOpenQueryA") : NULL;
+    add = m ? (PDH_ADD)(void *)GetProcAddress(m, "PdhAddEnglishCounterA") : NULL;
+    collect = m ? (PDH_COLLECT)(void *)GetProcAddress(m, "PdhCollectQueryData") : NULL;
+    raw = m ? (PDH_RAW)(void *)GetProcAddress(m, "PdhGetRawCounterValue") : NULL;
+    expand = m ? (PDH_EXPAND)(void *)GetProcAddress(m, "PdhExpandWildCardPathA") : NULL;
+    close = m ? (PDH_CLOSE)(void *)GetProcAddress(m, "PdhCloseQuery") : NULL;
+    if (!open || !add || !collect || !raw || !expand || !close)
+        return -1;
+    if (expand(NULL, wild, NULL, &len, 0) != (LONG)0x800007D2 || len == 0)   /* PDH_MORE_DATA */
+        return -1;
+    list = (char *)calloc(len + 2, 1);
+    if (!list)
+        return -1;
+    if (expand(NULL, wild, list, &len, 0) == 0 && open(NULL, 0, &q) == 0) {
+        HANDLE c[32];
+        ULONG nc = 0, i;
+
+        for (e = list; *e && nc < 32; e += strlen(e) + 1)
+            if (add(q, e, 0, &c[nc]) == 0)
+                nc++;
+        if (nc && collect(q) == 0)
+            for (i = 0; i < nc; i++) {
+                PDH_RAW_MIN v;
+                DWORD type = 0;
+
+                memset(&v, 0, sizeof(v));
+                if (raw(c[i], &type, &v) == 0)
+                    sum = (sum < 0 ? 0 : sum) + v.FirstValue;
+            }
+        close(q);
+    }
+    free(list);
+    return sum;
+}
+
+/*
+ * Task Manager's NPU memory fields: PDH \GPU Adapter Memory (Shared Usage,
+ * Dedicated Usage) for the adapter, \GPU Process Memory for this process,
+ * dxgkrnl's segment statistics, and the driver's live heaps (MCDM_INFO
+ * heap_kib), which are what charsiu holds.
+ */
+static void mem_sample(LUID luid, KQS_SNAP *s)
+{
+    char path[200];
+    LONGLONG v;
+    ULONGLONG r[4];
+    rknpu_mcdm_info mi;
+    unsigned int i;
+
+    snprintf(path, sizeof(path), "\\GPU Adapter Memory(luid_0x%08lX_0x%08lX*)\\Shared Usage",
+             (unsigned long)luid.HighPart, luid.LowPart);
+    if ((v = pdh_sum(path)) >= 0) {
+        s->mem_pdh = 1;
+        s->shared_last = (ULONGLONG)v;
+        if ((ULONGLONG)v > s->shared_max)
+            s->shared_max = (ULONGLONG)v;
+    }
+    snprintf(path, sizeof(path), "\\GPU Adapter Memory(luid_0x%08lX_0x%08lX*)\\Dedicated Usage",
+             (unsigned long)luid.HighPart, luid.LowPart);
+    if ((v = pdh_sum(path)) >= 0 && (ULONGLONG)v > s->ded_max)
+        s->ded_max = (ULONGLONG)v;
+    snprintf(path, sizeof(path), "\\GPU Process Memory(pid_%lu_luid_0x%08lX_0x%08lX*)\\Shared Usage",
+             GetCurrentProcessId(), (unsigned long)luid.HighPart, luid.LowPart);
+    if ((v = pdh_sum(path)) >= 0) {
+        s->proc_last = (ULONGLONG)v;
+        if ((ULONGLONG)v > s->proc_max)
+            s->proc_max = (ULONGLONG)v;
+    }
+    for (i = 0; i < 2; i++) {
+        s->seg_st[i] = kqs(luid, KQS_SEGMENT, NULL, i, r);
+        if (s->seg_st[i] >= 0) {
+            s->seg_limit[i] = r[0];
+            if (r[1] > s->seg_committed_max[i])
+                s->seg_committed_max[i] = r[1];
+            if (r[2] > s->seg_resident_max[i])
+                s->seg_resident_max[i] = r[2];
+            s->seg_resident_last[i] = r[2];
+        }
+    }
+    if (s->adapter && mcdm_info(s->adapter, &mi)) {
+        s->heap_last = (ULONGLONG)mi.heap_kib << 10;
+        if (s->heap_last > s->heap_max)
+            s->heap_max = s->heap_last;
+    }
+    s->mem_seen++;
+}
+
+static void mem_print(const KQS_SNAP *s)
+{
+    unsigned int i;
+
+    printf("NPU memory (Task Manager's shared memory is PDH GPU Adapter Memory, Shared Usage), %d samples:\n",
+           s->mem_seen);
+    if (s->mem_pdh)
+        printf("  adapter shared usage: %.1f MiB at most, %.1f MiB at the end; dedicated %.1f MiB at most\n",
+               s->shared_max / 1048576.0, s->shared_last / 1048576.0, s->ded_max / 1048576.0);
+    else
+        printf("  PDH \\GPU Adapter Memory: not readable\n");
+    printf("  this process's shared usage (GPU Process Memory): %.1f MiB at most, %.1f MiB at the end\n",
+           s->proc_max / 1048576.0, s->proc_last / 1048576.0);
+    for (i = 0; i < 2; i++)
+        if (s->seg_st[i] >= 0)
+            printf("  D3DKMTQueryStatistics SEGMENT %u: limit %.0f MiB, committed %.1f MiB at most, resident %.1f "
+                   "MiB at most (%.1f at the end)\n", i, s->seg_limit[i] / 1048576.0,
+                   s->seg_committed_max[i] / 1048576.0, s->seg_resident_max[i] / 1048576.0,
+                   s->seg_resident_last[i] / 1048576.0);
+        else
+            printf("  D3DKMTQueryStatistics SEGMENT %u: 0x%08lx\n", i, (unsigned long)s->seg_st[i]);
+    printf("  the driver's live heaps (charsiu's buffers, MCDM_INFO): %.1f MiB at most, %.1f MiB at the end\n",
+           s->heap_max / 1048576.0, s->heap_last / 1048576.0);
+    if (s->heap_max)
+        printf("  shared usage / heaps at their peak: %.0f%% (Task Manager rounds to 0.1 GB: under 50 MiB reads "
+               "0.0)\n", s->mem_pdh ? 100.0 * s->shared_max / s->heap_max : 0.0);
+}
+
 static void kqs_sample(LUID luid, KQS_SNAP *s)
 {
     static const UINT types[KQS_TYPES] = { KQS_NODE, KQS_NODE2, KQS_PROCESS_NODE };
-    ULONGLONG r[2];
+    ULONGLONG r[4];
     ULONG t, n;
 
     s->st_adapter = kqs(luid, KQS_ADAPTER, NULL, 0, r);
@@ -567,6 +711,7 @@ static void kqs_sample(LUID luid, KQS_SNAP *s)
             }
         }
     pdh_sample(luid, s);
+    mem_sample(luid, s);
     s->samples++;
     s->baseline = 0;
 }
@@ -629,6 +774,41 @@ static void kqs_print(const KQS_SNAP *s, double seconds)
 
         printf("    %.1f ms  %s\n", s->series[i].acc.total / 1e4, inst ? inst : s->series[i].name);
     }
+    mem_print(s);
+}
+
+/*
+ * burn --hold M: M MiB of buffers on the Render path held for the whole
+ * burn, on a device of this process: CREATE_BO through charsiu's transport,
+ * so pieces of heaps (VidMm allocations) written once (the transport zeroes
+ * each new buffer). What the board's Task Manager shared memory should then
+ * show, plus the bench's own.
+ */
+static struct rkx_kmt *hold_open(unsigned int mib, unsigned long long *held)
+{
+    unsigned long long want = (unsigned long long)mib << 20;
+    struct rkx_kmt *k;
+    rknpu_create_bo bo;
+    unsigned int got;
+    int err = 0;
+
+    *held = 0;
+    k = rkx_kmt_open(&err, 0, 1);
+    if (!k || !rkx_kmt_render(k)) {
+        printf("burn: --hold: no Render-path device (errno %d)\n", -err);
+        if (k)
+            rkx_kmt_close(k);
+        return NULL;
+    }
+    while (*held < want) {
+        memset(&bo, 0, sizeof(bo));
+        bo.size = want - *held < RKNPU_BO_MAX_SIZE ? (unsigned int)(want - *held) : RKNPU_BO_MAX_SIZE;
+        if (rkx_kmt_ioctl(k, IOCTL_RKNPU_CREATE_BO, &bo, sizeof(bo), &bo, sizeof(bo), &got))
+            break;
+        *held += bo.size;
+    }
+    printf("burn: holding %.0f MiB of NPU buffers (asked %u MiB) for the burn\n", *held / 1048576.0, mib);
+    return k;
 }
 
 /*
@@ -694,7 +874,10 @@ static void keeper_close(KEEPER *k)
 static int burn(KMT_HANDLE adapter, int argc, char **argv)
 {
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
+    char hold[16] = "0";
     unsigned int seconds = 30, ncores = 3, round = 0, bad = 0, c;
+    struct rkx_kmt *holder = NULL;
+    unsigned long long held = 0;
     rknpu_mcdm_info m0, m1, mp;
     unsigned int got0, got1;
     static KQS_SNAP ks;
@@ -709,7 +892,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     for (i = 0; i + 1 < argc; i += 2) {
         char *dst = !strcmp(argv[i], "--cores") ? cores : !strcmp(argv[i], "--k") ? k :
                     !strcmp(argv[i], "--n") ? n : !strcmp(argv[i], "--m") ? m :
-                    !strcmp(argv[i], "--reps") ? reps : NULL;
+                    !strcmp(argv[i], "--reps") ? reps : !strcmp(argv[i], "--hold") ? hold : NULL;
 
         if (!dst) {
             printf("burn: unknown option %s\n", argv[i]);
@@ -737,7 +920,10 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
            "Task Manager, NPU 0\n", seconds, k, n, m, cores, reps, getenv("CHARSIU_NPU_TRANSPORT"));
     self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     keeper_open(adapter, RKNPU_NUM_CORES, &keep);
+    if (atoi(hold) > 0)
+        holder = hold_open((unsigned int)atoi(hold), &held);
     kqs_start(&ks, self);
+    ks.adapter = adapter;
     kqs_sample(burn_luid, &ks);
     kt.s = &ks;
     kt.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -780,6 +966,8 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         CloseHandle(kt.stop);
     kqs_sample(burn_luid, &ks);
     keeper_close(&keep);
+    if (holder)
+        rkx_kmt_close(holder);
     if (!(got1 = mcdm_info(adapter, &m1))) {
         printf("FAIL: MCDM_INFO after the burn\n");
         return 2;
@@ -1036,6 +1224,7 @@ int main(int argc, char **argv)
         /* totals since boot: every series counts from 0 */
         kqs_start(&k, NULL);
         k.baseline = 0;
+        k.adapter = a;
         kqs_sample(burn_luid, &k);
         kqs_print(&k, 0);
         print_mcdm_info(a);

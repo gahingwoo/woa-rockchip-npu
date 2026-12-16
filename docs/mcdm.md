@@ -159,6 +159,35 @@ If step 1 shows Code 43, collect the `rknpumcdm` registry key: the first
 `QAI_*` with a non-zero value is the refusal. Also collect
 `Get-WinEvent -LogName System -MaxEvents 50 | ? ProviderName -match 'Dxg|Display'`.
 
+## NPU memory in Task Manager
+
+charsiu's buffers have been VidMm allocations since M1: on the Render path
+(`CHARSIU_NPU_TRANSPORT=mcdm` or `auto`) every buffer is a piece of a heap
+that `D3DKMTCreateAllocation2` makes in the adapter's one aperture segment
+(2 GiB, which Task Manager shows as shared memory), made resident with
+`D3DKMTMakeResident` and mapped with `D3DKMTLock2`. The driver maps a
+heap's pages into the NPU IOMMU at a fixed address when VidMm maps the heap
+(`maps` in `MCDM_INFO` counts that); `heaps` is how many are alive now.
+`CHARSIU_NPU_TRANSPORT=mcdm-escape` is the old path, buffers the driver
+allocates itself, which VidMm does not see.
+
+`burn`'s GEMM fits in one 16 MiB heap, held only while a round runs (each
+round opens and closes its device), so Task Manager's "0.0 GB" was right
+for it: it rounds to 0.1 GB. To see the number move:
+
+```
+C:\mcdm\npumcdmtest.exe burn 30 --hold 512
+```
+
+PASS: Task Manager's NPU 0 shared memory reads about 0.5 GB during the
+burn, and the burn's last lines show `adapter shared usage` and
+`this process's shared usage` near `the driver's live heaps` (512 MiB plus
+the bench's). During `day-one.ps1` the shared memory should be near the
+model's buffers; `npumcdmtest stats` in a second window prints the same
+lines at any moment. If the PDH lines stay at 0 while the heaps are large,
+VidMm does not count the aperture segment for Task Manager, and M3 moves
+the heaps to a memory segment.
+
 ## Test M2: a hang recovers per engine
 
 As administrator, with Task Manager open on the NPU 0 page:
@@ -282,8 +311,9 @@ timeout is still logged.
   PDH agree: 7.1, 9.1 and 9.3% (892 jobs a second a core). With
   `NodePerfData` 0 the cores already read 5.5 to 7% over PDH and
   PROCESS_NODE, so dxgkrnl was counting all along. `NodePerfData` is on
-  by default since. Task Manager's memory fields stay at 0.0 GB: the
-  buffers are the driver's own maps, not VidMm allocations (M2).
+  by default since. Task Manager's memory fields stay at 0.0 GB: burn's
+  buffers are VidMm allocations, but one 16 MiB heap (see "NPU memory in
+  Task Manager").
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and
