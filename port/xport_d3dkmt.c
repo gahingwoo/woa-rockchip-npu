@@ -73,6 +73,7 @@ struct rkx_kmt {
     volatile UINT64 *pq_fence;
     struct mcdm_heap heap;
     unsigned int status_bo;             /* the status ring's buffer, 0 until the first job */
+    KMT_HANDLE status_alloc;            /* its heap (CHARSIU_MCDM_ALIST=status) */
     volatile unsigned char *status_cpu;
     unsigned int status_npu;
     struct kmt_node node[RKNPU_NUM_CORES];
@@ -83,6 +84,7 @@ struct rkx_kmt {
     unsigned long long renders, render_us, signal_us, waits, wait_us, spun, slept, timeouts, norecord;
     unsigned long long heaps_made, retries;
     unsigned long long signals, swept, swept_failed, deepest;   /* M3 */
+    unsigned long long esc_jobs, esc_sub_us, esc_waits, esc_wait_us, esc_hw_us, esc_busy;    /* M3 escaped jobs */
     struct rkx_mcdm_stages stages;
 };
 
@@ -110,8 +112,9 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void)once;
     (void)param;
     (void)ctx;
-    rkx_mcdm_cfg_of(getenv("CHARSIU_MCDM_FAST"), getenv("CHARSIU_MCDM_QUEUE"), getenv("CHARSIU_MCDM_SIGNAL"),
-                    getenv("CHARSIU_MCDM_SPIN_US"), &cfg);
+    rkx_mcdm_cfg_of2(getenv("CHARSIU_MCDM_FAST"), getenv("CHARSIU_MCDM_QUEUE"), getenv("CHARSIU_MCDM_SIGNAL"),
+                     getenv("CHARSIU_MCDM_SPIN_US"), getenv("CHARSIU_MCDM_ALIST"),
+                     getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
     return TRUE;
 }
 
@@ -285,6 +288,14 @@ static int make_resident(struct rkx_kmt *k, const KMT_HANDLE *h, UINT n)
     return st < 0 ? err_of(st) : 0;
 }
 
+/* Every heap of the device resident again (a Render refused a stream). */
+static int make_resident_all(struct rkx_kmt *k)
+{
+    KMT_HANDLE h[MCDM_HEAPS_MAX];
+
+    return make_resident(k, h, mcdm_heap_list(&k->heap, h, MCDM_HEAPS_MAX));
+}
+
 static int kmt_grow(void *ctx, unsigned long long size, struct mcdm_chunk *out)
 {
     struct rkx_kmt *k = (struct rkx_kmt *)ctx;
@@ -376,6 +387,7 @@ static int status_ensure(struct rkx_kmt *k)
     b = mcdm_find(&k->heap, k->status_bo);
     k->status_cpu = k->heap.heaps[b->chunk].cpu + b->off;
     k->status_npu = k->heap.heaps[b->chunk].npu + (unsigned int)b->off;
+    k->status_alloc = k->heap.heaps[b->chunk].alloc;
     memset((void *)k->status_cpu, 0, MCDM_STATUS_SLOTS * sizeof(rknpu_mcdm_status));
     return 0;
 }
@@ -532,6 +544,56 @@ static int r_bo_io(struct rkx_kmt *k, unsigned int code, const void *in, unsigne
     return r;
 }
 
+/*
+ * M3, CHARSIU_MCDM_ESCAPE_TASKS: a small job by escape, the KMDF driver's
+ * SUBMIT (m3.c, RKNPU_SUBMIT_COPY): its streams and buffers are in this
+ * device's heaps, which the driver's address check finds as this device's.
+ * The driver keeps it and the core's dxgkrnl queue apart (escape.c
+ * NmEscapeSubmitEnter): a core with Render work answers -EBUSY, and the
+ * device layer waits for its own job and asks again.
+ */
+static int esc_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
+                      unsigned int *got)
+{
+    unsigned long long t0 = now_us();
+    int r = kmt_ioctl1(k, IOCTL_RKNPU_SUBMIT, in, inlen, out, outlen, got);
+
+    if (r == -EBUSY)
+        k->esc_busy++;
+    if (r || *got < sizeof(rknpu_submit_out))
+        return r ? r : -EIO;
+    ((rknpu_submit_out *)out)->seqno |= RKX_MCDM_ESC_SEQ;
+    k->esc_jobs++;
+    k->esc_sub_us += now_us() - t0;
+    return 0;
+}
+
+/* Its WAIT, by escape too: the driver's seqno without the bit. */
+static int esc_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
+                    unsigned int *got)
+{
+    rknpu_wait_m7_in w;
+    rknpu_wait_out *o = (rknpu_wait_out *)out;
+    unsigned long long t0 = now_us();
+    int r;
+
+    if (inlen > sizeof(w) || inlen < sizeof(rknpu_wait_in) || outlen < sizeof(*o))
+        return -EINVAL;
+    memset(&w, 0, sizeof(w));
+    memcpy(&w, in, inlen);
+    w.base.seqno &= ~RKX_MCDM_ESC_SEQ;
+    r = kmt_ioctl1(k, IOCTL_RKNPU_WAIT, &w, inlen, out, outlen, got);
+    if (r)
+        return r;
+    o->seqno |= RKX_MCDM_ESC_SEQ;
+    if (o->result != RKNPU_JOB_RUNNING) {
+        k->esc_waits++;
+        k->esc_wait_us += now_us() - t0;
+        k->esc_hw_us += o->hw_us;
+    }
+    return 0;
+}
+
 static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
                     unsigned int *got)
 {
@@ -556,6 +618,8 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     if (s.core >= k->cores || s.task_count == 0 || s.task_count > RKNPU_MAX_TASKS ||
         (s.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
         return -EINVAL;
+    if (rkx_mcdm_by_escape(&cfg, s.task_count))
+        return esc_submit(k, in, inlen, out, outlen, got);
 
     AcquireSRWLockExclusive(&k->lock);
     r = status_ensure(k);
@@ -565,6 +629,12 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         return r;
     }
     nheaps = mcdm_heap_list(&k->heap, heaps, MCDM_HEAPS_MAX);
+    if (cfg.alist_status && k->status_alloc) {
+        /* M3: only the status ring's heap; the rest stay resident by
+         * MakeResident and are found by their fixed NPU addresses */
+        heaps[0] = k->status_alloc;
+        nheaps = 1;
+    }
     if (nheaps > d->alist_size) {
         ReleaseSRWLockExclusive(&k->lock);
         return -E2BIG;
@@ -611,7 +681,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         /* STATUS_INVALID_PARAMETER is also "a stream outside the device's
          * mapped heaps": once, the heaps are made resident again (VidMm
          * may have trimmed one) and the job tried again */
-        if (try == 0 && (unsigned int)st == 0xC000000Du && make_resident(k, heaps, nheaps) == 0) {
+        if (try == 0 && (unsigned int)st == 0xC000000Du && make_resident_all(k) == 0) {
             k->retries++;
             continue;
         }
@@ -734,6 +804,8 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     if (inlen < sizeof(w) || outlen < sizeof(o))
         return -EINVAL;
     memcpy(&w, in, sizeof(w));
+    if (w.seqno & RKX_MCDM_ESC_SEQ)
+        return esc_wait(k, in, inlen, out, outlen, got);
     slot = mcdm_status_slot(w.seqno);
     AcquireSRWLockShared(&k->lock);
     p = k->pend[slot];
@@ -1017,6 +1089,34 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
     memset(&cd, 0, sizeof(cd));
     cd.u.hAdapter = o.hAdapter;
     st = kmt.CreateDevice(&cd);
+    if (rkx_mcdm_other_process((unsigned int)st)) {
+        /* M3: dxgkrnl admits one process at a time to this adapter
+         * (physical addressing). As charsiu's NPU lock on Linux: say so and
+         * wait for it, or with CHARSIU_NPU_WAIT=0 give up at once */
+        static LONG said_busy;
+        const char *e = getenv("CHARSIU_NPU_WAIT");
+        int wait = !(e && !strcmp(e, "0"));
+
+        if (InterlockedIncrement(&said_busy) == 1)
+            fprintf(stderr, "charsiu: the NPU is in use by another process: rknpumcdm (MCDM, physical "
+                    "addressing) lets one process use the NPU at a time%s\n",
+                    wait ? "; waiting for it to finish (Ctrl-C to give up; CHARSIU_NPU_WAIT=0 does not wait)" :
+                           " (CHARSIU_NPU_WAIT=0: not waiting)");
+        while (wait && rkx_mcdm_other_process((unsigned int)st)) {
+            Sleep(250);
+            memset(&cd, 0, sizeof(cd));
+            cd.u.hAdapter = o.hAdapter;
+            st = kmt.CreateDevice(&cd);
+            if (st >= 0 && InterlockedIncrement(&said_busy) == 2)
+                fprintf(stderr, "charsiu: the NPU is free; going on\n");
+        }
+        if (st < 0 && rkx_mcdm_other_process((unsigned int)st)) {
+            ca.hAdapter = o.hAdapter;
+            (void)kmt.CloseAdapter(&ca);
+            *err = -EBUSY;
+            return NULL;
+        }
+    }
     if (st < 0) {
         ca.hAdapter = o.hAdapter;
         (void)kmt.CloseAdapter(&ca);
@@ -1050,7 +1150,9 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
             if (cfg.spin_us != RKX_MCDM_SPIN_AUTO)
                 snprintf(sp, sizeof(sp), "%u us", cfg.spin_us);
             fprintf(stderr, "charsiu: rknpumcdm: jobs go through D3DKMTRender (M1); M3: queue %u a device, "
-                    "signal %s, spin %s\n", cfg.queue, cfg.lazy_signal ? "lazy" : "always", sp);
+                    "signal %s, spin %s, allocation list %s, jobs of at most %u tasks by escape\n", cfg.queue,
+                    cfg.lazy_signal ? "lazy" : "always", sp, cfg.alist_status ? "status heap" : "every heap",
+                    cfg.escape_tasks);
         }
     }
     return k;
@@ -1076,6 +1178,7 @@ void rkx_kmt_close(struct rkx_kmt *k)
         if (stats_on() && k->stages.jobs) {
             const struct rkx_mcdm_stages *s = &k->stages;
             double n = (double)s->jobs, ns = s->staged ? (double)s->staged : 1.0;
+            unsigned int b;
 
             /* M3: where a job's time goes, us a job (xport_d3dkmt.h) */
             fprintf(stderr, "charsiu: rknpumcdm stages: %llu jobs, us a job: Render call %.1f (driver %.1f), "
@@ -1085,7 +1188,25 @@ void rkx_kmt_close(struct rkx_kmt *k)
                     s->jobs, s->render_call / n, s->drv_render / ns, s->sched / ns, s->queue / n, s->hw / n,
                     rkx_mcdm_stage_rest(s), s->total / n, (s->total - s->hw) / n, k->signals, k->swept,
                     k->swept_failed, k->deepest);
+            fprintf(stderr, "charsiu: rknpumcdm stages by tasks a job (jobs, NPU us, overhead us):");
+            for (b = 0; b < RKX_MCDM_BUCKETS; b++) {
+                static const char *const nm[RKX_MCDM_BUCKETS] = { "1", "2-4", "5-16", "17-64" };
+
+                if (s->bjobs[b])
+                    fprintf(stderr, " %s: %llu, %.1f, %.1f;", nm[b], s->bjobs[b], (double)s->bhw[b] / s->bjobs[b],
+                            (double)(s->btotal[b] - s->bhw[b]) / s->bjobs[b]);
+            }
+            fprintf(stderr, "\n");
         }
+        if (stats_on() && k->esc_jobs)
+            fprintf(stderr, "charsiu: rknpumcdm escaped jobs (CHARSIU_MCDM_ESCAPE_TASKS=%u): %llu, SUBMIT %.1f us, "
+                    "WAIT %.1f us, NPU %.1f us, overhead %.1f us a job; %llu busy answers\n", cfg.escape_tasks,
+                    k->esc_jobs, (double)k->esc_sub_us / k->esc_jobs,
+                    k->esc_waits ? (double)k->esc_wait_us / k->esc_waits : 0.0,
+                    k->esc_waits ? (double)k->esc_hw_us / k->esc_waits : 0.0,
+                    k->esc_waits ? ((double)k->esc_sub_us / k->esc_jobs +
+                                    (double)(k->esc_wait_us - k->esc_hw_us) / k->esc_waits) : 0.0,
+                    k->esc_busy);
         for (n = 0; n < RKNPU_NUM_CORES; n++)
             node_free(k, &k->node[n]);
         mcdm_heap_fini(&k->heap);

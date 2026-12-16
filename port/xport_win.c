@@ -100,6 +100,10 @@ struct rkx *rkx_open(const char *path, int *err)
 			x = open_mcdm(err, 1, 1);
 			if (x)
 				return x;
+			/* the MCDM adapter is there and another process has it:
+			 * xport_d3dkmt.c said so; "not installed" would be wrong */
+			if (*err == -EBUSY)
+				return NULL;
 		}
 		*err = errno_of(e);
 		/* once: three devices are opened, and a run without the driver is normal */

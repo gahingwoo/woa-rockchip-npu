@@ -183,6 +183,23 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         sleeps: a number (default 200) or auto (about the
  *                         device's recent job time, RKX_MCDM_SPIN_MIN to
  *                         RKX_MCDM_SPIN_MAX)
+ *   CHARSIU_MCDM_ALIST    all (default): a Render lists every heap of the
+ *                         device; status: only the heap of the status ring,
+ *                         which is all the driver reads from the list (the
+ *                         heaps stay resident by D3DKMTMakeResident and keep
+ *                         their NPU addresses); less for dxgkrnl per job
+ *   CHARSIU_MCDM_ESCAPE_TASKS  0 (default): every job through D3DKMTRender.
+ *                         N (1..RKNPU_MAX_TASKS): a SUBMIT of at most N
+ *                         tasks goes by escape instead, as on rknpu.sys:
+ *                         the driver starts it in the caller's thread, with
+ *                         no Render, scheduler or fence. Decode's small jobs
+ *                         lose most of their MCDM overhead that way, and
+ *                         are not seen by dxgkrnl (Task Manager, per-engine
+ *                         TDR); prompt's large jobs stay on Render. The
+ *                         heaps are the same; a device then queues nothing
+ *                         (queue 1), so its jobs never overtake each other
+ *
+ * CHARSIU_MCDM_FAST sets none of the last two.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -194,7 +211,17 @@ struct rkx_mcdm_cfg {
     unsigned int queue;             /* 1 .. RKX_MCDM_QUEUE_MAX */
     int lazy_signal;
     unsigned int spin_us;           /* or RKX_MCDM_SPIN_AUTO */
+    int alist_status;               /* CHARSIU_MCDM_ALIST=status */
+    unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
 };
+
+/* An escaped job's seqno as the device layer sees it: the driver's, with
+ * this bit, so WAIT knows which path to ask (the driver's never reach it). */
+#define RKX_MCDM_ESC_SEQ    (1ull << 62)
+
+/* The switches above, from their values (rkx_mcdm_cfg_of2 below). */
+static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const char *signal, const char *spin,
+                                   struct rkx_mcdm_cfg *c);
 
 static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const char *signal, const char *spin,
                                    struct rkx_mcdm_cfg *c)
@@ -217,6 +244,50 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
         c->spin_us = RKX_MCDM_SPIN_AUTO;
     else if (spin && *spin)
         c->spin_us = (unsigned int)(atol(spin) < 0 ? 0 : atol(spin) > 100000 ? 100000 : atol(spin));
+    c->alist_status = 0;
+    c->escape_tasks = 0;
+}
+
+/* All five, and the rule between them: escaped jobs mean no queue. */
+static inline void rkx_mcdm_cfg_of2(const char *fast, const char *queue, const char *signal, const char *spin,
+                                    const char *alist, const char *escape, struct rkx_mcdm_cfg *c)
+{
+    long e;
+
+    rkx_mcdm_cfg_of(fast, queue, signal, spin, c);
+    c->alist_status = alist && !strcmp(alist, "status");
+    if (escape && *escape) {
+        e = atol(escape);
+        c->escape_tasks = e < 0 ? 0 : e > RKNPU_MAX_TASKS ? RKNPU_MAX_TASKS : (unsigned int)e;
+    }
+    if (c->escape_tasks)
+        c->queue = 1;
+}
+
+/* M3: does this SUBMIT go by escape (CHARSIU_MCDM_ESCAPE_TASKS)? */
+static inline int rkx_mcdm_by_escape(const struct rkx_mcdm_cfg *c, unsigned int task_count)
+{
+    return c->escape_tasks != 0 && task_count <= c->escape_tasks;
+}
+
+/* The job-size buckets of the stage line: 1, 2..4, 5..16, 17..64 tasks. */
+#define RKX_MCDM_BUCKETS    4
+static inline unsigned int rkx_mcdm_bucket(unsigned int task_count)
+{
+    return task_count <= 1 ? 0 : task_count <= 4 ? 1 : task_count <= 16 ? 2 : 3;
+}
+
+/*
+ * D3DKMTCreateDevice's answer when another process has a device on the
+ * adapter: STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER. dxgkrnl admits one
+ * process at a time to an adapter in physical ("prototype") mode (the M3
+ * board run, 26300). Not the driver's: NmCreateDevice never refuses.
+ */
+#define RKX_ST_NOT_EXCLUSIVE    0xC01E0000u
+
+static inline int rkx_mcdm_other_process(unsigned int st)
+{
+    return st == RKX_ST_NOT_EXCLUSIVE;
 }
 
 /* The spin of one WAIT: the setting, or for auto a quarter more than the
@@ -289,6 +360,8 @@ static inline int rkx_mcdm_sweep(struct rkx_pend *p, const rknpu_mcdm_status *re
 struct rkx_mcdm_stages {
     unsigned long long jobs, staged;    /* jobs, and those with the driver's stage times */
     unsigned long long render_call, total, hw, queue, drv_render, sched;
+    /* by job size (rkx_mcdm_bucket of the status's task_count) */
+    unsigned long long bjobs[RKX_MCDM_BUCKETS], bhw[RKX_MCDM_BUCKETS], btotal[RKX_MCDM_BUCKETS];
 };
 
 static inline void rkx_mcdm_stage_add(struct rkx_mcdm_stages *s, const rknpu_mcdm_status *r,
@@ -299,6 +372,9 @@ static inline void rkx_mcdm_stage_add(struct rkx_mcdm_stages *s, const rknpu_mcd
     s->total += total_us;
     s->hw += r->hw_us;
     s->queue += r->queue_us;
+    s->bjobs[rkx_mcdm_bucket(r->task_count)]++;
+    s->bhw[rkx_mcdm_bucket(r->task_count)] += r->hw_us;
+    s->btotal[rkx_mcdm_bucket(r->task_count)] += total_us;
     if (r->render_us || r->sched_us) {
         s->staged++;
         s->drv_render += r->render_us;

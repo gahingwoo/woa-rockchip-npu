@@ -1175,6 +1175,25 @@ static void test_m3(void)
     CHECK(c.queue == RKX_MCDM_QUEUE_MAX && c.lazy_signal && c.spin_us == RKX_MCDM_SPIN_AUTO);
     rkx_mcdm_cfg_of(NULL, "0", "bogus", "-5", &c);
     CHECK(c.queue == 1 && !c.lazy_signal && c.spin_us == 0);
+    /* ALIST and ESCAPE_TASKS: off by default and under FAST; escaping means no queue */
+    rkx_mcdm_cfg_of2("1", NULL, NULL, NULL, NULL, NULL, &c);
+    CHECK(c.queue == RKX_MCDM_QUEUE_MAX && !c.alist_status && c.escape_tasks == 0);
+    CHECK(!rkx_mcdm_by_escape(&c, 1));
+    rkx_mcdm_cfg_of2("1", "4", NULL, NULL, "status", "16", &c);
+    CHECK(c.queue == 1 && c.alist_status && c.escape_tasks == 16 && c.lazy_signal);
+    CHECK(rkx_mcdm_by_escape(&c, 1) && rkx_mcdm_by_escape(&c, 16) && !rkx_mcdm_by_escape(&c, 17));
+    rkx_mcdm_cfg_of2(NULL, NULL, NULL, NULL, "all", "999", &c);
+    CHECK(!c.alist_status && c.escape_tasks == RKNPU_MAX_TASKS && rkx_mcdm_by_escape(&c, RKNPU_MAX_TASKS));
+    rkx_mcdm_cfg_of2(NULL, "3", NULL, NULL, NULL, "-1", &c);
+    CHECK(c.escape_tasks == 0 && c.queue == 3);
+    CHECK(rkx_mcdm_bucket(1) == 0 && rkx_mcdm_bucket(4) == 1 && rkx_mcdm_bucket(5) == 2 && rkx_mcdm_bucket(16) == 2 &&
+          rkx_mcdm_bucket(17) == 3 && rkx_mcdm_bucket(RKNPU_MAX_TASKS) == 3);
+    /* an escaped seqno is told apart from the transport's, and the driver's
+     * survives the round trip */
+    CHECK(((123456789ull | RKX_MCDM_ESC_SEQ) & ~RKX_MCDM_ESC_SEQ) == 123456789ull);
+    CHECK(RKX_MCDM_ESC_SEQ > (1ull << 40));
+    /* the other process's device, as the board's 26300 said it */
+    CHECK(rkx_mcdm_other_process(0xC01E0000u) && !rkx_mcdm_other_process(0xC0000001u) && !rkx_mcdm_other_process(0));
     /* the queue never outruns the driver's stream slots a context */
     CHECK(RKX_MCDM_QUEUE_MAX <= NM_SLOTS);
 
@@ -1221,6 +1240,7 @@ static void test_m3(void)
     recs[0].sched_us = 50;
     rkx_mcdm_stage_add(&st, &recs[0], 80, 700);
     CHECK(st.jobs == 2 && st.staged == 1 && st.drv_render == 30 && st.sched == 50);
+    CHECK(st.bjobs[0] == 2 && st.bhw[0] == 800 && st.btotal[0] == 1300);   /* task_count 0 counts as 1 */
     /* (1300 - 140 - 800 - 40) / 2 - 50 */
     CHECK(rkx_mcdm_stage_rest(&st) > 109.9 && rkx_mcdm_stage_rest(&st) < 110.1);
     CHECK(offsetof(rknpu_mcdm_status, render_us) == 56 && offsetof(rknpu_mcdm_status, sched_us) == 60);
