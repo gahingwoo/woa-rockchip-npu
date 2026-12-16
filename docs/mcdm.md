@@ -325,6 +325,12 @@ timeout is still logged.
 - dxgkrnl owns the interrupts. The driver checks all three cores on every
   interrupt. If only one line is connected, jobs on cores 1 and 2 time out.
   Step 4's interrupt counts will show it.
+- M2, not yet on the board: whether dxgkrnl resets one engine (expected)
+  or the adapter, whether the `_DSM` reset works through dxgkrnl, how long
+  recovery takes. `FaultReport` 1 has no test: the stream check refuses a
+  bad address, so a fault needs a stream that reads past the end of a
+  heap. `MaxAllocationListSlotId` stays 256: in physical mode the render's
+  patch locations name the slots; 0 belongs with GpuMmu (M3).
 - The `_DSM` core reset goes through `DxgkCbEvalAcpiMethod`. Nothing calls it
   unless a job times out or faults; `npumcdmtest hang` is its first test.
 - The "RK3576 NPU" performance counters register, but their manifest names
