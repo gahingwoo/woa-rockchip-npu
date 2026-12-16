@@ -17,7 +17,9 @@
  *                        Manager. Every round checks the NPU's output
  *                        against the CPU's, bit for bit, and the driver's
  *                        per-core counters (IOCTL_RKNPU_MCDM_INFO) are
- *                        printed after each round and at the end.
+ *                        printed after each round and at the end, with
+ *                        dxgkrnl's own running time per node
+ *                        (D3DKMTQueryStatistics), what Task Manager draws.
  *
  * Exit: 0 the NPU adapter answered the escape round trip (burn: every
  * round exact, every core used ran jobs, none faulted); 1 no rknpumcdm
@@ -261,11 +263,66 @@ static void dxcore_list(void)
 
 /* ------------------------------------------------------------------ burn */
 
+/*
+ * dxgkrnl's own running time per node (D3DKMTQueryStatistics, what the
+ * "GPU Engine" counters and Task Manager's engine graphs come from), for
+ * the whole adapter and for this process, in 100 ns units; -1 if it will
+ * not say. D3DKMT_QUERYSTATISTICS from the WDK 26100 d3dkmthk.h: 0x328
+ * bytes, Type at 0, AdapterLuid at 4, hProcess at 0x10, the result at
+ * 0x18 (RunningTime first in both answers used), QueryNode.NodeId at 0x320.
+ */
+static LUID burn_luid;     /* the adapter burn runs on (open_npu) */
+
+#define KQS_SIZE            0x328
+#define KQS_NODE            5   /* D3DKMT_QUERYSTATISTICS_NODE */
+#define KQS_PROCESS_NODE    6   /* D3DKMT_QUERYSTATISTICS_PROCESS_NODE */
+
+static LONGLONG node_running(LUID luid, HANDLE process, ULONG node)
+{
+    static KMT_FN qs;
+    static int looked;
+    unsigned char b[KQS_SIZE];
+
+    if (!looked) {
+        qs = kmt_resolve("QueryStatistics");
+        looked = 1;
+    }
+    if (!qs)
+        return -1;
+    memset(b, 0, sizeof(b));
+    *(UINT *)(b + 0) = process ? KQS_PROCESS_NODE : KQS_NODE;
+    memcpy(b + 4, &luid, sizeof(luid));
+    *(HANDLE *)(b + 0x10) = process;
+    *(ULONG *)(b + 0x320) = node;
+    if (qs(b) < 0)
+        return -1;
+    return *(LONGLONG *)(b + 0x18);
+}
+
+static void running_print(const char *when, LUID luid, HANDLE self, const LONGLONG *g0, const LONGLONG *p0,
+                          double seconds)
+{
+    ULONG n;
+
+    printf("burn: dxgkrnl running time %s (D3DKMTQueryStatistics; Task Manager's engine graphs):\n", when);
+    for (n = 0; n < 4; n++) {
+        LONGLONG g = node_running(luid, NULL, n), p = self ? node_running(luid, self, n) : -1;
+
+        if (g < 0 || g0[n] < 0)
+            printf("  node %lu: not reported\n", n);
+        else
+            printf("  node %lu: adapter %.1f ms (%.1f%%), this process %.1f ms\n", n, (g - g0[n]) / 1e4,
+                   seconds > 0 ? (g - g0[n]) / 1e5 / seconds : 0.0, (p >= 0 && p0[n] >= 0) ? (p - p0[n]) / 1e4 : -1.0);
+    }
+}
+
 static int burn(KMT_HANDLE adapter, int argc, char **argv)
 {
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
     unsigned int seconds = 30, ncores = 3, round = 0, bad = 0, c;
     rknpu_mcdm_info m0, m1, mp;
+    LONGLONG g0[4], p0[4];
+    HANDLE self;
     ULONGLONG t0, now;
     int i, bargc, rc;
 
@@ -300,6 +357,11 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         _putenv("CHARSIU_NPU_TRANSPORT=mcdm");
     printf("burn: %u s of rk3588_gemm_bench --k %s --n %s --m %s --cores %s --reps %s (transport %s); watch "
            "Task Manager, NPU 0\n", seconds, k, n, m, cores, reps, getenv("CHARSIU_NPU_TRANSPORT"));
+    self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    for (c = 0; c < 4; c++) {
+        g0[c] = node_running(burn_luid, NULL, c);
+        p0[c] = self ? node_running(burn_luid, self, c) : -1;
+    }
     mp = m0;
     t0 = GetTickCount64();
     do {
@@ -334,6 +396,9 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         return 2;
     }
     printf("burn: %u rounds in %.1f s, %u failed\n", round, (GetTickCount64() - t0) / 1000.0, bad);
+    running_print("over the burn", burn_luid, self, g0, p0, (GetTickCount64() - t0) / 1000.0);
+    if (self)
+        CloseHandle(self);
     print_mcdm_info(adapter);
     for (c = 0; c < m1.cores && c < RKNPU_NUM_CORES; c++) {
         unsigned int done = m1.completed[c] - m0.completed[c], flt = m1.faulted[c] - m0.faulted[c];
@@ -374,6 +439,7 @@ static KMT_HANDLE open_npu(void)
         return 0;
     memset(&o, 0, sizeof(o));
     o.AdapterLuid = luid;
+    burn_luid = luid;
     return kmt.OpenAdapterFromLuid(&o) >= 0 ? o.hAdapter : 0;
 }
 

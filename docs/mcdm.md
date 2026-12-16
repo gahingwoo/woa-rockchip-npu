@@ -193,6 +193,11 @@ timeout is still logged.
   interrupt outside a job and stopped (`hw.c`, rknpumcdm only). Fixed.
   "Submissions without a job" counts paging-node submissions too: one per
   heap map or unmap (133 + 127 = 260 in that run).
+- Same run: Task Manager's NPU engine graphs stayed at 0% while burn ran
+  about 284 jobs/s a core. Not explained yet. `burn` now ends with
+  dxgkrnl's own running time per node (D3DKMTQueryStatistics, adapter and
+  this process). If it is above 0, dxgkrnl counts the time and the gap is
+  in what Task Manager draws; at 0, dxgkrnl does not count our packets.
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and
