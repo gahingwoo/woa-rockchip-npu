@@ -198,6 +198,10 @@ timeout is still logged.
   dxgkrnl's own running time per node (D3DKMTQueryStatistics, adapter and
   this process). If it is above 0, dxgkrnl counts the time and the gap is
   in what Task Manager draws; at 0, dxgkrnl does not count our packets.
+  The first readout said "not reported" for every node: the query's buffer
+  was not 8-byte aligned. It now prints each query's status, the adapter
+  query (segments, nodes) and the PDH `GPU Engine` counters Task Manager
+  reads. `npumcdmtest stats` prints the same totals at any time.
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and

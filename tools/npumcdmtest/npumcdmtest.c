@@ -21,6 +21,9 @@
  *                        dxgkrnl's own running time per node
  *                        (D3DKMTQueryStatistics), what Task Manager draws.
  *
+ *   npumcdmtest stats    dxgkrnl's statistics for the NPU adapter now
+ *                        (totals since boot), as burn prints them.
+ *
  * Exit: 0 the NPU adapter answered the escape round trip (burn: every
  * round exact, every core used ran jobs, none faulted); 1 no rknpumcdm
  * adapter; 2 a step failed.
@@ -264,56 +267,176 @@ static void dxcore_list(void)
 /* ------------------------------------------------------------------ burn */
 
 /*
- * dxgkrnl's own running time per node (D3DKMTQueryStatistics, what the
- * "GPU Engine" counters and Task Manager's engine graphs come from), for
- * the whole adapter and for this process, in 100 ns units; -1 if it will
- * not say. D3DKMT_QUERYSTATISTICS from the WDK 26100 d3dkmthk.h: 0x328
- * bytes, Type at 0, AdapterLuid at 4, hProcess at 0x10, the result at
- * 0x18 (RunningTime first in both answers used), QueryNode.NodeId at 0x320.
+ * dxgkrnl's own running time per node, what the "GPU Engine" counters and
+ * Task Manager's engine graphs come from, read two ways:
+ *
+ *   D3DKMTQueryStatistics: ADAPTER (does the call work at all: segments and
+ *   nodes), then per node NODE, NODE2 and PROCESS_NODE (this process).
+ *   D3DKMT_QUERYSTATISTICS from the WDK 26100 d3dkmthk.h: 0x328 bytes, Type
+ *   at 0, AdapterLuid at 4, hProcess at 0x10, the result at 0x18
+ *   (RunningTime first for the node answers; NbSegments, NodeCount for the
+ *   adapter), the query's node at 0x320. The buffer is 8-byte aligned: the
+ *   first burn readout used a byte array and every query came back "not
+ *   reported".
+ *   PDH: "\GPU Engine(*luid_<ours>*)\Running Time", every instance (one per
+ *   process and engine), raw 100 ns counts: exactly Task Manager's source.
  */
+#define KQS_SIZE            0x328
+#define KQS_ADAPTER         0
+#define KQS_NODE            5
+#define KQS_PROCESS_NODE    6
+#define KQS_NODE2           18
+#define KQS_NODES           4
+
 static LUID burn_luid;     /* the adapter burn runs on (open_npu) */
 
-#define KQS_SIZE            0x328
-#define KQS_NODE            5   /* D3DKMT_QUERYSTATISTICS_NODE */
-#define KQS_PROCESS_NODE    6   /* D3DKMT_QUERYSTATISTICS_PROCESS_NODE */
+typedef struct {
+    LONG st_adapter;
+    ULONG segments, nodes;
+    LONG st[3][KQS_NODES];          /* NODE, NODE2, PROCESS_NODE */
+    LONGLONG run[3][KQS_NODES];
+    int pdh_ok;
+    ULONG pdh_instances;
+    LONGLONG pdh_run[KQS_NODES];
+} KQS_SNAP;
 
-static LONGLONG node_running(LUID luid, HANDLE process, ULONG node)
+static LONG kqs(LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res)
 {
     static KMT_FN qs;
     static int looked;
-    unsigned char b[KQS_SIZE];
+    ULONGLONG b[KQS_SIZE / 8];
+    unsigned char *p = (unsigned char *)b;
+    LONG st;
 
     if (!looked) {
         qs = kmt_resolve("QueryStatistics");
         looked = 1;
     }
     if (!qs)
-        return -1;
+        return (LONG)0xC0000002;    /* STATUS_NOT_IMPLEMENTED: no thunk */
     memset(b, 0, sizeof(b));
-    *(UINT *)(b + 0) = process ? KQS_PROCESS_NODE : KQS_NODE;
-    memcpy(b + 4, &luid, sizeof(luid));
-    *(HANDLE *)(b + 0x10) = process;
-    *(ULONG *)(b + 0x320) = node;
-    if (qs(b) < 0)
-        return -1;
-    return *(LONGLONG *)(b + 0x18);
+    *(UINT *)(p + 0) = type;
+    memcpy(p + 4, &luid, sizeof(luid));
+    *(HANDLE *)(p + 0x10) = process;
+    if (type == KQS_NODE2) {
+        *(UINT16 *)(p + 0x320) = 0;             /* PhysicalAdapterIndex */
+        *(UINT16 *)(p + 0x322) = (UINT16)node;  /* NodeOrdinal */
+    } else {
+        *(ULONG *)(p + 0x320) = node;
+    }
+    st = qs(b);
+    memcpy(res, p + 0x18, 16);
+    return st;
 }
 
-static void running_print(const char *when, LUID luid, HANDLE self, const LONGLONG *g0, const LONGLONG *p0,
-                          double seconds)
+/* pdh.dll, loaded when asked: nothing new for npumcdmtest to import */
+typedef LONG (WINAPI *PDH_OPEN)(LPCSTR, DWORD_PTR, HANDLE *);
+typedef LONG (WINAPI *PDH_ADD)(HANDLE, LPCSTR, DWORD_PTR, HANDLE *);
+typedef LONG (WINAPI *PDH_COLLECT)(HANDLE);
+typedef LONG (WINAPI *PDH_RAW)(HANDLE, LPDWORD, void *);
+typedef LONG (WINAPI *PDH_EXPAND)(LPCSTR, LPCSTR, LPSTR, LPDWORD, DWORD);
+typedef LONG (WINAPI *PDH_CLOSE)(HANDLE);
+typedef struct {
+    DWORD CStatus;
+    FILETIME TimeStamp;
+    LONGLONG FirstValue, SecondValue;
+    DWORD MultiCount;
+} PDH_RAW_MIN;
+
+static void pdh_snap(LUID luid, KQS_SNAP *s)
 {
-    ULONG n;
+    HMODULE m = LoadLibraryA("pdh.dll");
+    PDH_OPEN open = m ? (PDH_OPEN)(void *)GetProcAddress(m, "PdhOpenQueryA") : NULL;
+    PDH_ADD add = m ? (PDH_ADD)(void *)GetProcAddress(m, "PdhAddEnglishCounterA") : NULL;
+    PDH_COLLECT collect = m ? (PDH_COLLECT)(void *)GetProcAddress(m, "PdhCollectQueryData") : NULL;
+    PDH_RAW raw = m ? (PDH_RAW)(void *)GetProcAddress(m, "PdhGetRawCounterValue") : NULL;
+    PDH_EXPAND expand = m ? (PDH_EXPAND)(void *)GetProcAddress(m, "PdhExpandWildCardPathA") : NULL;
+    PDH_CLOSE close = m ? (PDH_CLOSE)(void *)GetProcAddress(m, "PdhCloseQuery") : NULL;
+    char wild[160], *list, *e;
+    DWORD len = 0;
+    HANDLE q = NULL;
 
-    printf("burn: dxgkrnl running time %s (D3DKMTQueryStatistics; Task Manager's engine graphs):\n", when);
-    for (n = 0; n < 4; n++) {
-        LONGLONG g = node_running(luid, NULL, n), p = self ? node_running(luid, self, n) : -1;
+    if (!open || !add || !collect || !raw || !expand || !close)
+        return;
+    snprintf(wild, sizeof(wild), "\\GPU Engine(*luid_0x%08lX_0x%08lX*)\\Running Time",
+             (unsigned long)luid.HighPart, luid.LowPart);
+    if (expand(NULL, wild, NULL, &len, 0) != (LONG)0x800007D2 || len == 0)   /* PDH_MORE_DATA */
+        return;
+    list = (char *)calloc(len + 2, 1);
+    if (!list)
+        return;
+    if (expand(NULL, wild, list, &len, 0) == 0 && open(NULL, 0, &q) == 0) {
+        HANDLE c[64];
+        int path_node[64];
+        ULONG nc = 0, i;
 
-        if (g < 0 || g0[n] < 0)
-            printf("  node %lu: not reported\n", n);
-        else
-            printf("  node %lu: adapter %.1f ms (%.1f%%), this process %.1f ms\n", n, (g - g0[n]) / 1e4,
-                   seconds > 0 ? (g - g0[n]) / 1e5 / seconds : 0.0, (p >= 0 && p0[n] >= 0) ? (p - p0[n]) / 1e4 : -1.0);
+        for (e = list; *e && nc < 64; e += strlen(e) + 1) {
+            const char *eng = strstr(e, "_eng_");
+
+            path_node[nc] = eng ? atoi(eng + 5) : -1;
+            if (add(q, e, 0, &c[nc]) == 0)
+                nc++;
+        }
+        if (collect(q) == 0) {
+            s->pdh_ok = 1;
+            s->pdh_instances = nc;
+            for (i = 0; i < nc; i++) {
+                PDH_RAW_MIN v;
+                DWORD type = 0;
+
+                memset(&v, 0, sizeof(v));
+                if (raw(c[i], &type, &v) == 0 && path_node[i] >= 0 && path_node[i] < KQS_NODES)
+                    s->pdh_run[path_node[i]] += v.FirstValue;
+            }
+        }
+        close(q);
     }
+    free(list);
+}
+
+static void kqs_snap(LUID luid, HANDLE self, KQS_SNAP *s)
+{
+    static const UINT types[3] = { KQS_NODE, KQS_NODE2, KQS_PROCESS_NODE };
+    ULONGLONG r[2];
+    ULONG t, n;
+
+    memset(s, 0, sizeof(*s));
+    s->st_adapter = kqs(luid, KQS_ADAPTER, NULL, 0, r);
+    s->segments = (ULONG)r[0];
+    s->nodes = (ULONG)(r[0] >> 32);
+    for (t = 0; t < 3; t++)
+        for (n = 0; n < KQS_NODES; n++) {
+            s->st[t][n] = kqs(luid, types[t], t == 2 ? self : NULL, n, r);
+            s->run[t][n] = (LONGLONG)r[0];
+        }
+    pdh_snap(luid, s);
+}
+
+static void kqs_print(const KQS_SNAP *a, const KQS_SNAP *b, double seconds)
+{
+    static const char *names[3] = { "NODE", "NODE2", "PROCESS_NODE" };
+    ULONG t, n;
+
+    printf("dxgkrnl's running time%s (what Task Manager's engine graphs show):\n",
+           seconds > 0 ? " over the burn" : " since boot");
+    printf("  D3DKMTQueryStatistics ADAPTER: status 0x%08lx, %lu segments, %lu nodes\n",
+           (unsigned long)b->st_adapter, b->segments, b->nodes);
+    for (n = 0; n < KQS_NODES; n++) {
+        printf("  node %lu:", n);
+        for (t = 0; t < 3; t++) {
+            if (a->st[t][n] < 0 || b->st[t][n] < 0)
+                printf(" %s 0x%08lx;", names[t], (unsigned long)b->st[t][n]);
+            else
+                printf(" %s %.1f ms (%.1f%%);", names[t], (b->run[t][n] - a->run[t][n]) / 1e4,
+                       seconds > 0 ? (b->run[t][n] - a->run[t][n]) / 1e5 / seconds : 0.0);
+        }
+        if (b->pdh_ok)
+            printf(" PDH %.1f ms", (b->pdh_run[n] - a->pdh_run[n]) / 1e4);
+        printf("\n");
+    }
+    printf("  PDH \\GPU Engine(*luid_0x%08lX_0x%08lX*): %s, %lu instances at the end\n",
+           (unsigned long)burn_luid.HighPart, burn_luid.LowPart, b->pdh_ok ? "read" : "not readable",
+           b->pdh_instances);
 }
 
 static int burn(KMT_HANDLE adapter, int argc, char **argv)
@@ -321,7 +444,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
     unsigned int seconds = 30, ncores = 3, round = 0, bad = 0, c;
     rknpu_mcdm_info m0, m1, mp;
-    LONGLONG g0[4], p0[4];
+    KQS_SNAP k0, k1;
     HANDLE self;
     ULONGLONG t0, now;
     int i, bargc, rc;
@@ -358,10 +481,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     printf("burn: %u s of rk3588_gemm_bench --k %s --n %s --m %s --cores %s --reps %s (transport %s); watch "
            "Task Manager, NPU 0\n", seconds, k, n, m, cores, reps, getenv("CHARSIU_NPU_TRANSPORT"));
     self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
-    for (c = 0; c < 4; c++) {
-        g0[c] = node_running(burn_luid, NULL, c);
-        p0[c] = self ? node_running(burn_luid, self, c) : -1;
-    }
+    kqs_snap(burn_luid, self, &k0);
     mp = m0;
     t0 = GetTickCount64();
     do {
@@ -396,7 +516,8 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         return 2;
     }
     printf("burn: %u rounds in %.1f s, %u failed\n", round, (GetTickCount64() - t0) / 1000.0, bad);
-    running_print("over the burn", burn_luid, self, g0, p0, (GetTickCount64() - t0) / 1000.0);
+    kqs_snap(burn_luid, self, &k1);
+    kqs_print(&k0, &k1, (GetTickCount64() - t0) / 1000.0);
     if (self)
         CloseHandle(self);
     print_mcdm_info(adapter);
@@ -456,6 +577,24 @@ int main(int argc, char **argv)
     if (!kmt.ok) {
         printf("FAIL: the D3DKMT thunks did not resolve\n");
         return 2;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "stats")) {
+        /* dxgkrnl's counters for the NPU now, from zero (for a run of
+         * charsiu or of another tool in parallel: take two and subtract) */
+        KMT_HANDLE a = open_npu();
+        KMT_CLOSEADAPTER ca;
+        KQS_SNAP z, k;
+
+        if (!a) {
+            printf("RESULT: no rknpumcdm adapter by any method\n");
+            return 1;
+        }
+        memset(&z, 0, sizeof(z));
+        kqs_snap(burn_luid, NULL, &k);
+        kqs_print(&z, &k, 0);
+        ca.hAdapter = a;
+        (void)kmt.CloseAdapter(&ca);
+        return k.st_adapter < 0 ? 2 : 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "burn")) {
         KMT_HANDLE a = open_npu();
