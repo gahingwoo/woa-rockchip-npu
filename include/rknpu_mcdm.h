@@ -54,11 +54,14 @@
 
 /* rknpu_mcdm_info.caps */
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
+#define RKNPU_MCDM_CAP_TDR      0x00000002u /* M2: the reset, preemption and fault counters are there */
 
 /* MCDM_INFO, out (no input). The counters are the driver's since start.
  * The driver answers a buffer of at least RKNPU_MCDM_INFO_V1_SIZE bytes (the
- * structure up to empty_renders) with as much as fits. */
+ * structure up to empty_renders) with as much as fits; an M2 driver fills
+ * RKNPU_MCDM_INFO_V2_SIZE (RKNPU_MCDM_CAP_TDR). */
 #define RKNPU_MCDM_INFO_V1_SIZE 176u
+#define RKNPU_MCDM_INFO_V2_SIZE 384u
 typedef struct rknpu_mcdm_info {
     unsigned int version;               /* RKNPU_MCDM_VERSION */
     unsigned int caps;                  /* RKNPU_MCDM_CAP_* */
@@ -101,6 +104,24 @@ typedef struct rknpu_mcdm_info {
      * 24 and fails with what the driver answered) */
     unsigned int perf_asks[4];
     unsigned int perf_status[4];
+    /* M2 (RKNPU_MCDM_CAP_TDR): timeouts, preemption and faults, per core node */
+    unsigned int preempt_asks[RKNPU_NUM_CORES];    /* DxgkDdiPreemptCommand on the node */
+    unsigned int dropped[RKNPU_NUM_CORES];         /* queued entries handed back (preemption, reset) */
+    unsigned int engine_resets[RKNPU_NUM_CORES];   /* DxgkDdiResetEngine on the node */
+    unsigned int aborted[RKNPU_NUM_CORES];         /* jobs stopped mid-run by a reset */
+    unsigned int fault_notes[RKNPU_NUM_CORES];     /* DXGK_INTERRUPT_DMA_FAULTED sent (FaultReport 1) */
+    unsigned int reset_fails[RKNPU_NUM_CORES];     /* core resets whose _DSM failed */
+    unsigned int last_aborted[RKNPU_NUM_CORES];    /* the last LastAbortedFenceId returned */
+    unsigned int last_completed[RKNPU_NUM_CORES];  /* fences: the last completed ... */
+    unsigned int last_submitted[RKNPU_NUM_CORES];  /* ... and the last submitted */
+    unsigned int last_reset_status[RKNPU_NUM_CORES];   /* NTSTATUS of the last core reset */
+    unsigned int last_reset_us[RKNPU_NUM_CORES];       /* and how long it took */
+    unsigned int adapter_resets;        /* DxgkDdiResetFromTimeout */
+    unsigned int adapter_restarts;      /* DxgkDdiRestartFromTimeout */
+    unsigned int fault_report;          /* FaultReport switch */
+    unsigned int reset_strict;          /* ResetEngineStrict switch */
+    unsigned int cancels;               /* CancelCommand that freed a job's slot */
+    unsigned int paging_preempts;       /* preemption requests on the paging node */
 } rknpu_mcdm_info;
 
 /* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */
@@ -250,7 +271,7 @@ RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wa
     o->fault_status = s->fault_status;
 }
 
-typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == 228 ? 1 : -1];
+typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == RKNPU_MCDM_INFO_V2_SIZE ? 1 : -1];
 typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];

@@ -30,6 +30,10 @@
 #include "rknpu_escape.h"
 #include "rknpu_mcdm.h"
 #include "nmpriv.h"
+/* nmqueue.h's slot generations, with the kernel's interlocked operations */
+#define NM_SLOT_CAS(p, n, o)    InterlockedCompareExchange((p), (n), (o))
+#define NM_SLOT_INC(p)          InterlockedIncrement(p)
+#include "nmqueue.h"
 
 #define NM_TAG                  'MPNR'
 
@@ -62,8 +66,6 @@
 /* A job context's stream slots: each holds one job's checked copies. */
 #define NM_SLOT_BYTES           RKNPU_COPY_ARENA_BYTES
 #define NM_SLOT_WAIT_MS         2000u
-/* Jobs a core node holds between SubmitCommand and their completion. */
-#define NM_QUEUE_DEPTH          16u
 
 /* QAI 47, DXGKQAITYPE_64BITONLYCAPS (maliwddm adapter.c) */
 #define NM_QAI_64BITONLYCAPS    47
@@ -123,50 +125,31 @@ typedef struct _NM_CONTEXT {
     PUCHAR Ring;
     ULONG RingDma;
     PUCHAR Shadow;
-    volatile LONG SlotBusy[NM_SLOTS];
+    volatile LONG SlotBusy[NM_SLOTS];  /* 0 free, else the generation it was taken with */
+    volatile LONG SlotGen;
     ULONG NextSlot;
 } NM_CONTEXT;
 
 /* NM_DMA_PRIV, the job record from Render to SubmitCommand: nmpriv.h */
 
-/* A job between SubmitCommand and its completion. */
-typedef struct _NM_QJOB {
-    ULONG Fence;
-    ULONG TaskCount;
-    ULONG CbufKey;
-    ULONG Slot;
-    NM_CONTEXT *Ctx;
-    PUCHAR StatusKva;       /* NULL: no status to write */
-    ULONGLONG Seq;
-    LONGLONG SubmitQpc;
-    LONGLONG StartQpc;
-    rknpu_task Tasks[RKNPU_MAX_TASKS];
-} NM_QJOB;
+/*
+ * A core node's queue, its fences and what dxgkrnl is told: nmqueue.h,
+ * plain C so the host test runs it. Under the core's interrupt lock
+ * (NpuIntLock), inside NmSync or the ISR.
+ */
+typedef nmq_job NM_QJOB;
+typedef nmq_note NM_NOTE;
+#define NM_NOTES_MAX            NMQ_NOTES_MAX
 
-/* A core node's queue. Only under the core's interrupt lock (NpuIntLock). */
 typedef struct _NM_NODE {
-    NM_QJOB Q[NM_QUEUE_DEPTH];
-    ULONG Head;
-    ULONG Count;
-    BOOLEAN Running;        /* Q[Head] is on the core */
-    BOOLEAN PreemptPending; /* answer PreemptFence when the running job ends */
-    BOOLEAN NeedReset;      /* a job faulted or was stopped: reset before the next start */
-    ULONG PreemptFence;
-    ULONG LastCompleted;
+    nmq_node S;
     LONG EscapeSubmitting;  /* escaped SUBMITs in progress on this core (escape.c) */
-    ULONG QueueMax;
-    volatile LONG Renders, Refused, Started, Completed, Faulted, Preempted, Resets;
+    volatile LONG Renders, Refused, Resets;
     volatile LONG EmptyRenders;     /* renders with no command (no job) */
+    volatile LONG ResetFails;       /* core resets whose _DSM failed */
+    volatile LONG LastResetStatus;  /* NTSTATUS of the last core reset */
+    volatile LONG LastResetUs;      /* and how long it took */
 } NM_NODE;
-
-/* What the interrupt has to tell dxgkrnl once the core's lock is dropped. */
-typedef struct _NM_NOTE {
-    DXGK_INTERRUPT_TYPE Type;
-    ULONG Fence;
-    ULONG LastCompleted;
-    ULONG Node;
-} NM_NOTE;
-#define NM_NOTES_MAX            2u
 
 struct _NM_ADAPTER {
     /* The shared core's device: everything rknpu.sys keeps (rknpu.h). */
@@ -186,6 +169,11 @@ struct _NM_ADAPTER {
     ULONG NpuHz;            /* the NPU clock the firmware left (dsu0), 0 if not known */
     volatile LONG PerfAsks[4];      /* QAI 24 to 27: how often dxgkrnl asked */
     volatile LONG PerfStatus[4];    /* and the last answer */
+    /* M2, engine resets and faults (command.c, docs/mcdm.md) */
+    ULONG FaultReport;      /* FaultReport: 0 a failed job completes with its error (M1), 1 DMA_FAULTED */
+    ULONG ResetStrict;      /* ResetEngineStrict: 1 fails ResetEngine when the _DSM reset fails */
+    nmq_ops QOps;           /* the queue's way back into the driver (command.c NmQueueInit) */
+    volatile LONG AdapterResets, AdapterRestarts, Cancels, PagingPreempts;
 
     /* The paging node completes at once (command.c): its last fence, for
      * preemption and engine reset. The core nodes keep theirs in Node[]. */
@@ -217,6 +205,7 @@ NTSTATUS APIENTRY NmEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE *Esc);
 BOOLEAN NmCallerAdmitted(_In_ NM_ADAPTER *A);
 
 /* command.c */
+VOID NmQueueInit(_In_ NM_ADAPTER *A);
 ULONG NmNodeIsrLocked(_In_ NM_ADAPTER *A, _In_ ULONG N, _Out_writes_(NM_NOTES_MAX) NM_NOTE *Notes);
 VOID NmNotify(_In_ NM_ADAPTER *A, _In_reads_(Count) const NM_NOTE *Notes, _In_ ULONG Count);
 VOID NmNodeKick(_In_ NM_ADAPTER *A, _In_ ULONG N);

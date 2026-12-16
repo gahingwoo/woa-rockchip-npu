@@ -24,8 +24,17 @@
  *   npumcdmtest stats    dxgkrnl's statistics for the NPU adapter now
  *                        (totals since boot), as burn prints them.
  *
+ *   npumcdmtest hang [--core C] [--wait S] [--burn B]
+ *                        M2: one job that never ends on core C (default 0),
+ *                        then what recovered it within S seconds (default
+ *                        30): the job's status, the driver's engine reset,
+ *                        preemption and core reset counters per node, and
+ *                        dxgkrnl's events; then burn B seconds (default 10,
+ *                        0 for none). One run is one TDR.
+ *
  * Exit: 0 the NPU adapter answered the escape round trip (burn: every
- * round exact, every core used ran jobs, none faulted); 1 no rknpumcdm
+ * round exact, every core used ran jobs, none faulted, no reset; hang:
+ * one engine reset on that core only, then the burn passed); 1 no rknpumcdm
  * adapter; 2 a step failed.
  *
  * Only D3DKMT thunks resolved at run time (port/d3dkmt_min.h, maliwddm's
@@ -93,9 +102,10 @@ static int escape_ioctl(KMT_HANDLE adapter, KMT_HANDLE device, unsigned int code
     return r;
 }
 
-/* M1's counters (IOCTL_RKNPU_MCDM_INFO) on a device of its own; 0 if the
- * driver is M0 or the device would not open. */
-static int mcdm_info(KMT_HANDLE adapter, rknpu_mcdm_info *mi)
+/* M1's counters (IOCTL_RKNPU_MCDM_INFO) on a device of its own: the bytes
+ * the driver filled (RKNPU_MCDM_INFO_V2_SIZE from M2), 0 if the driver is
+ * M0 or the device would not open. */
+static unsigned int mcdm_info(KMT_HANDLE adapter, rknpu_mcdm_info *mi)
 {
     KMT_CREATEDEVICE cd;
     KMT_DESTROYDEVICE dd;
@@ -111,15 +121,21 @@ static int mcdm_info(KMT_HANDLE adapter, rknpu_mcdm_info *mi)
     r = escape_ioctl(adapter, cd.hDevice, IOCTL_RKNPU_MCDM_INFO, NULL, 0, mi, sizeof(*mi), &got, &st);
     dd.hDevice = cd.hDevice;
     (void)kmt.DestroyDevice(&dd);
-    return !r && got >= sizeof(*mi);
+    return !r && got >= RKNPU_MCDM_INFO_V1_SIZE ? got : 0;
+}
+
+/* The M2 counters are there. */
+static int mcdm_m2(const rknpu_mcdm_info *mi, unsigned int got)
+{
+    return got >= RKNPU_MCDM_INFO_V2_SIZE && (mi->caps & RKNPU_MCDM_CAP_TDR);
 }
 
 static void print_mcdm_info(KMT_HANDLE adapter)
 {
     rknpu_mcdm_info mi;
-    unsigned int i;
+    unsigned int i, got = mcdm_info(adapter, &mi);
 
-    if (!mcdm_info(adapter, &mi)) {
+    if (!got) {
         printf("  MCDM_INFO: none (an M0 driver: jobs go by escape only)\n");
         return;
     }
@@ -139,6 +155,20 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     printf("  dxgkrnl's perf queries: NODEPERFDATA %u asks (last 0x%08x), ADAPTERPERFDATA %u (0x%08x), "
            "CAPS %u (0x%08x), GPUVERSION %u (0x%08x)\n", mi.perf_asks[0], mi.perf_status[0], mi.perf_asks[1],
            mi.perf_status[1], mi.perf_asks[2], mi.perf_status[2], mi.perf_asks[3], mi.perf_status[3]);
+    if (!mcdm_m2(&mi, got)) {
+        printf("  M2 counters: none (a driver before M2)\n");
+        return;
+    }
+    for (i = 0; i < mi.cores && i < RKNPU_NUM_CORES; i++)
+        printf("  node %u TDR: engine resets %u, jobs aborted %u, entries handed back %u, preemption asked %u "
+               "answered %u, faults reported %u, core resets %u (_DSM failed %u, last 0x%08x in %u us), fences "
+               "completed %u submitted %u last aborted %u\n", i, mi.engine_resets[i], mi.aborted[i], mi.dropped[i],
+               mi.preempt_asks[i], mi.preempted[i], mi.fault_notes[i], mi.resets[i], mi.reset_fails[i],
+               mi.last_reset_status[i], mi.last_reset_us[i], mi.last_completed[i], mi.last_submitted[i],
+               mi.last_aborted[i]);
+    printf("  adapter: ResetFromTimeout %u, RestartFromTimeout %u, cancels %u, paging-node preemptions %u; "
+           "switches FaultReport %u, ResetEngineStrict %u\n", mi.adapter_resets, mi.adapter_restarts, mi.cancels,
+           mi.paging_preempts, mi.fault_report, mi.reset_strict);
 }
 
 /* the NPU adapter: identity, a device, GET_INFO */
@@ -633,6 +663,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
     unsigned int seconds = 30, ncores = 3, round = 0, bad = 0, c;
     rknpu_mcdm_info m0, m1, mp;
+    unsigned int got0, got1;
     static KQS_SNAP ks;
     KQS_THREAD kt;
     HANDLE self, sampler;
@@ -658,7 +689,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         printf("burn: seconds 1..3600, --cores 1..3\n");
         return 2;
     }
-    if (!mcdm_info(adapter, &m0)) {
+    if (!(got0 = mcdm_info(adapter, &m0))) {
         printf("FAIL: burn needs an M1 rknpumcdm (no MCDM_INFO)\n");
         return 2;
     }
@@ -716,7 +747,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         CloseHandle(kt.stop);
     kqs_sample(burn_luid, &ks);
     keeper_close(&keep);
-    if (!mcdm_info(adapter, &m1)) {
+    if (!(got1 = mcdm_info(adapter, &m1))) {
         printf("FAIL: MCDM_INFO after the burn\n");
         return 2;
     }
@@ -735,9 +766,185 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
                done / ((GetTickCount64() - t0) / 1000.0));
         if (flt || (c < ncores && done == 0))
             bad++;
+        if (mcdm_m2(&m0, got0) && mcdm_m2(&m1, got1) && m1.engine_resets[c] != m0.engine_resets[c]) {
+            printf("  core %u: %u engine resets during the burn (a job timed out)\n", c,
+                   m1.engine_resets[c] - m0.engine_resets[c]);
+            bad++;
+        }
+    }
+    if (mcdm_m2(&m0, got0) && mcdm_m2(&m1, got1) && m1.adapter_resets != m0.adapter_resets) {
+        printf("  %u adapter resets during the burn\n", m1.adapter_resets - m0.adapter_resets);
+        bad++;
     }
     printf("RESULT: burn %s\n", bad ? "FAILED" : "PASS (every round exact, every core ran jobs)");
     return bad ? 2 : 0;
+}
+
+/* ---------------------------------------------------------------- hang */
+
+/* HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\<name>, or `def`. */
+static DWORD tdr_setting(const char *name, DWORD def)
+{
+    DWORD v = 0, size = sizeof(v);
+
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", name,
+                     RRF_RT_REG_DWORD, NULL, &v, &size) != ERROR_SUCCESS)
+        return def;
+    return v;
+}
+
+/*
+ * M2: one job that never ends on one core, and how dxgkrnl and the driver
+ * get the core back (docs/mcdm.md). The job's stream is two zero entries:
+ * the stream check passes them (nothing is written, no address), the PC
+ * fetches them and no unit ever raises the DPU interrupt that ends a task.
+ * dxgkrnl asks for a preemption, gets no answer within TdrDelay and resets
+ * that engine; the driver stops the core, writes the job's status
+ * (RKNPU_JOB_TIMEOUT) and resets the core. Then a short burn shows every
+ * core runs exact jobs again. One hang is one TDR: Windows bugchecks after
+ * TdrLimitCount (5) of them within TdrLimitTime (60 s).
+ */
+static int burn(KMT_HANDLE adapter, int argc, char **argv);
+
+static int hang(KMT_HANDLE adapter, int argc, char **argv)
+{
+    unsigned int core = 0, wait_s = 30, burn_s = 10, got0, got1, gotp, i, got;
+    rknpu_mcdm_info m0, m1, mp;
+    rknpu_create_bo bo;
+    rknpu_submit_in s;
+    rknpu_submit_out so;
+    rknpu_wait_in w;
+    rknpu_wait_out wo;
+    struct rkx_kmt *k;
+    ULONGLONG t0, seen = 0;
+    int err = 0, r, bad = 0, ended = 0;
+    char secs[16];
+
+    for (i = 0; i + 1 < (unsigned int)argc; i += 2) {
+        unsigned int *dst = !strcmp(argv[i], "--core") ? &core : !strcmp(argv[i], "--wait") ? &wait_s :
+                            !strcmp(argv[i], "--burn") ? &burn_s : NULL;
+
+        if (!dst) {
+            printf("hang: unknown option %s\n", argv[i]);
+            return 2;
+        }
+        *dst = (unsigned int)atoi(argv[i + 1]);
+    }
+    if (core >= RKNPU_NUM_CORES || wait_s < 5 || wait_s > 600) {
+        printf("hang: --core 0..2, --wait 5..600\n");
+        return 2;
+    }
+    got0 = mcdm_info(adapter, &m0);
+    if (!mcdm_m2(&m0, got0) || !(m0.caps & RKNPU_MCDM_CAP_RENDER)) {
+        printf("FAIL: hang needs an M2 rknpumcdm with the Render path on\n");
+        return 2;
+    }
+    printf("hang: TdrLevel %lu (3 = recover), TdrDelay %lu s, TdrLimitCount %lu in TdrLimitTime %lu s\n",
+           tdr_setting("TdrLevel", 3), tdr_setting("TdrDelay", 2), tdr_setting("TdrLimitCount", 5),
+           tdr_setting("TdrLimitTime", 60));
+    if (tdr_setting("TdrLevel", 3) == 0)
+        printf("hang: WARNING: TdrLevel 0 turns detection off: the core will stay hung\n");
+
+    k = rkx_kmt_open(&err, 0, 1);
+    if (!k || !rkx_kmt_render(k)) {
+        printf("FAIL: no Render-path device on the NPU (errno %d)\n", -err);
+        if (k)
+            rkx_kmt_close(k);
+        return 2;
+    }
+    memset(&bo, 0, sizeof(bo));
+    bo.size = 4096;
+    r = rkx_kmt_ioctl(k, IOCTL_RKNPU_CREATE_BO, &bo, sizeof(bo), &bo, sizeof(bo), &got);
+    if (r) {
+        printf("FAIL: CREATE_BO %d\n", r);
+        rkx_kmt_close(k);
+        return 2;
+    }
+    /* a new buffer reads as zeros: the stream is there already */
+    memset(&s, 0, sizeof(s));
+    s.core = core;
+    s.flags = RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_NO_CRUMBS;
+    s.task_count = 1;
+    s.tasks[0].regcmd = bo.dma_address;
+    s.tasks[0].regcmd_count = 2;
+    r = rkx_kmt_ioctl(k, IOCTL_RKNPU_SUBMIT, &s, sizeof(s), &so, sizeof(so), &got);
+    if (r) {
+        printf("FAIL: the stalling job was refused (%d)\n", r);
+        rkx_kmt_close(k);
+        return 2;
+    }
+    t0 = GetTickCount64();
+    printf("hang: job %llu on core %u at NPU 0x%08x (two zero entries); waiting up to %u s for the reset\n",
+           so.seqno, core, bo.dma_address, wait_s);
+    mp = m0;
+    gotp = got0;
+    memset(&wo, 0, sizeof(wo));
+    while (GetTickCount64() - t0 < (ULONGLONG)wait_s * 1000) {
+        Sleep(250);
+        memset(&w, 0, sizeof(w));
+        w.seqno = so.seqno;
+        w.flags = RKNPU_WAIT_POLL;
+        if (rkx_kmt_ioctl(k, IOCTL_RKNPU_WAIT, &w, sizeof(w), &wo, sizeof(wo), &got) == 0 &&
+            wo.result != RKNPU_JOB_RUNNING) {
+            ended = 1;
+            break;
+        }
+        if (GetTickCount64() - seen >= 1000 && (gotp = mcdm_info(adapter, &mp)) != 0 && mcdm_m2(&mp, gotp)) {
+            seen = GetTickCount64();
+            printf("hang: %4.1f s: core %u preemption asked +%u, engine resets +%u, adapter resets +%u\n",
+                   (seen - t0) / 1000.0, core, mp.preempt_asks[core] - m0.preempt_asks[core],
+                   mp.engine_resets[core] - m0.engine_resets[core], mp.adapter_resets - m0.adapter_resets);
+        }
+    }
+    printf("hang: after %.1f s: %s, result %u (%s), tasks %u/%u, raw status 0x%08x, task status 0x%08x, "
+           "%u us on the core\n", (GetTickCount64() - t0) / 1000.0, ended ? "the job's status is back" :
+           "NO status", wo.result, wo.result == RKNPU_JOB_TIMEOUT ? "stopped by the reset" :
+           wo.result == RKNPU_JOB_DONE ? "done (it did not stall)" : "other", wo.tasks_done, wo.task_count,
+           wo.raw_status, wo.task_status, wo.hw_us);
+    if (!ended || wo.result != RKNPU_JOB_TIMEOUT)
+        bad++;
+    if (!ended)
+        printf("hang: the core is still hung; closing the device may not return: then restart Windows\n");
+    rkx_kmt_close(k);
+
+    got1 = mcdm_info(adapter, &m1);
+    if (!mcdm_m2(&m1, got1)) {
+        printf("FAIL: MCDM_INFO after the hang\n");
+        return 2;
+    }
+    for (i = 0; i < m1.cores && i < RKNPU_NUM_CORES; i++) {
+        unsigned int er = m1.engine_resets[i] - m0.engine_resets[i];
+
+        printf("  core %u: engine resets +%u, aborted +%u, handed back +%u, preemption asked +%u answered +%u, "
+               "core resets +%u (_DSM failed +%u, last 0x%08x in %u us), last aborted fence %u\n", i, er,
+               m1.aborted[i] - m0.aborted[i], m1.dropped[i] - m0.dropped[i],
+               m1.preempt_asks[i] - m0.preempt_asks[i], m1.preempted[i] - m0.preempted[i],
+               m1.resets[i] - m0.resets[i], m1.reset_fails[i] - m0.reset_fails[i], m1.last_reset_status[i],
+               m1.last_reset_us[i], m1.last_aborted[i]);
+        if (i == core ? (er == 0 || m1.aborted[i] - m0.aborted[i] != 1) : er != 0)
+            bad++;
+    }
+    printf("  adapter: ResetFromTimeout +%u, RestartFromTimeout +%u\n", m1.adapter_resets - m0.adapter_resets,
+           m1.adapter_restarts - m0.adapter_restarts);
+    if (m1.adapter_resets != m0.adapter_resets)
+        bad++;
+    printf("hang: dxgkrnl's events of the last 5 minutes (System log, Display and DxgKrnl):\n");
+    fflush(stdout);
+    (void)system("wevtutil qe System /rd:true /c:8 /f:text /q:\"*[System[(Provider[@Name='Display'] or "
+                 "Provider[@Name='Microsoft-Windows-DxgKrnl']) and TimeCreated[timediff(@SystemTime) <= 300000]]]\"");
+    printf("RESULT: hang %s\n", bad ? "FAILED (see above: no engine reset, the wrong core, or an adapter reset)" :
+           "recovered by one engine reset on that core only");
+    if (burn_s == 0)
+        return bad ? 2 : 0;
+    snprintf(secs, sizeof(secs), "%u", burn_s);
+    {
+        char *bargv[1];
+
+        bargv[0] = secs;
+        printf("hang: now burn %s s on every core\n", secs);
+        r = burn(adapter, 1, bargv);
+    }
+    return bad || r ? 2 : 0;
 }
 
 /* The adapter that answers the ping, opened (by the first method that finds it). */
@@ -802,6 +1009,20 @@ int main(int argc, char **argv)
         ca.hAdapter = a;
         (void)kmt.CloseAdapter(&ca);
         return k.st_adapter < 0 ? 2 : 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "hang")) {
+        KMT_HANDLE a = open_npu();
+        KMT_CLOSEADAPTER ca;
+
+        setvbuf(stdout, NULL, _IONBF, 0);
+        if (!a) {
+            printf("RESULT: no rknpumcdm adapter by any method\n");
+            return 1;
+        }
+        rc = hang(a, argc - 2, argv + 2);
+        ca.hAdapter = a;
+        (void)kmt.CloseAdapter(&ca);
+        return rc;
     }
     if (argc >= 2 && !strcmp(argv[1], "burn")) {
         KMT_HANDLE a = open_npu();

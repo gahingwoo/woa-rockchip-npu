@@ -117,7 +117,7 @@ NmEscapeSubmitEnter(
     BOOLEAN ok;
 
     NpuIntLock(core);
-    ok = !q->Running && q->Count == 0;
+    ok = !q->S.Running && q->S.Count == 0 && !q->S.Resetting;
     if (ok)
         q->EscapeSubmitting++;
     NpuIntUnlock(core);

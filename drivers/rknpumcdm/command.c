@@ -1,6 +1,6 @@
 /*
  * command.c - rknpumcdm: devices, contexts, heaps, paging, and the
- *             scheduler DDIs, at M1
+ *             scheduler DDIs, at M2
  *
  * M1 (include/rknpu_mcdm.h): an NPU job is one D3DKMTRender on the context
  * of a core's node. DxgkDdiRender copies the job's streams out of the
@@ -18,12 +18,13 @@
  * holds stays right across eviction.
  *
  * The paging node completes everything at once, as at M0 (maliwddm
- * wddm2x.c MwCopyNodeSubmit; same author, GPL-2.0). A preemption is
- * answered at the DMA buffer boundary: the running job finishes, the queued
- * ones go back to dxgkrnl. An engine reset stops the core's job and resets
- * the core through _DSM (m3.c).
+ * wddm2x.c MwCopyNodeSubmit; same author, GPL-2.0). The core nodes' queues
+ * and fences are nmqueue.h (host-tested). M2: a preemption is answered at
+ * the DMA buffer boundary (the running job finishes, the queued ones go
+ * back to dxgkrnl); a timeout is recovered per engine (the TDR section
+ * below).
  *
- * Not board-tested.
+ * M2 is not board-tested.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -147,31 +148,32 @@ NmCtxRingEnsure(
 }
 
 /*
- * A free slot, taken. A slot frees when its job completes, so a caller
- * that runs more than NM_SLOTS jobs ahead on one context waits here, in
- * its own thread, for the oldest; after NM_SLOT_WAIT_MS it gets
+ * A free slot, taken with a new generation (nmqueue.h). A slot frees when
+ * its job completes or is aborted, or when dxgkrnl cancels its buffer, so a
+ * caller that runs more than NM_SLOTS jobs ahead on one context waits here,
+ * in its own thread, for the oldest; after NM_SLOT_WAIT_MS it gets
  * STATUS_DEVICE_BUSY (a hung core is the TDR's business).
  */
 static NTSTATUS
 NmCtxSlotTake(
     _Inout_ NM_CONTEXT *Ctx,
-    _Out_ ULONG *Slot
+    _Out_ ULONG *Slot,
+    _Out_ ULONG *Gen
     )
 {
     LONGLONG start = (LONGLONG)KeQueryInterruptTime();
     LARGE_INTEGER pause;
-    ULONG i;
+    unsigned int gen = 0;
+    int s;
 
     pause.QuadPart = -1000;     /* 100 us */
     for (;;) {
-        for (i = 0; i < NM_SLOTS; i++) {
-            ULONG s = (Ctx->NextSlot + i) % NM_SLOTS;
-
-            if (InterlockedCompareExchange(&Ctx->SlotBusy[s], 1, 0) == 0) {
-                Ctx->NextSlot = s + 1;
-                *Slot = s;
-                return STATUS_SUCCESS;
-            }
+        s = nm_slot_try(Ctx->SlotBusy, NM_SLOTS, &Ctx->SlotGen, Ctx->NextSlot, &gen);
+        if (s >= 0) {
+            Ctx->NextSlot = (ULONG)s + 1;
+            *Slot = (ULONG)s;
+            *Gen = gen;
+            return STATUS_SUCCESS;
         }
         if ((LONGLONG)KeQueryInterruptTime() - start > (LONGLONG)NM_SLOT_WAIT_MS * 10000)
             return STATUS_DEVICE_BUSY;
@@ -179,14 +181,15 @@ NmCtxSlotTake(
     }
 }
 
-static __forceinline VOID
+/* Only if the slot still holds this generation: TRUE if it was freed. */
+static __forceinline BOOLEAN
 NmCtxSlotFree(
     _In_opt_ NM_CONTEXT *Ctx,
-    _In_ ULONG Slot
+    _In_ ULONG Slot,
+    _In_ ULONG Gen
     )
 {
-    if (Ctx && Slot < NM_SLOTS)
-        InterlockedExchange(&Ctx->SlotBusy[Slot], 0);
+    return Ctx != NULL && nm_slot_free(Ctx->SlotBusy, NM_SLOTS, Slot, Gen);
 }
 
 NTSTATUS APIENTRY
@@ -670,8 +673,12 @@ NmMarkDmaBuffer(
     Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + sizeof(ULONG);
 }
 
-/* A core reset owed since a job faulted or was stopped, done while the
- * core is idle, before the next job's streams are checked. PASSIVE_LEVEL. */
+static NTSTATUS NmNodeReset(_In_ NM_ADAPTER *A, _In_ ULONG N);
+static VOID NmNodeResetDone(_In_ NM_ADAPTER *A, _In_ ULONG N);
+
+/* A core reset owed since a job faulted (FaultReport 0), done while the
+ * core is idle, before the next job's streams are checked. The queue starts
+ * nothing meanwhile (Resetting). PASSIVE_LEVEL. */
 static VOID
 NmNodeResetIfOwed(
     _In_ NM_ADAPTER *A,
@@ -682,16 +689,17 @@ NmNodeResetIfOwed(
     CORE_STATE *core = &A->Npu.Core[N];
     BOOLEAN idle;
 
-    if (!q->NeedReset)
+    if (!q->S.NeedReset)
         return;
     NpuIntLock(core);
-    idle = !q->Running && q->Count == 0 && !core->Job.InFlight && !core->Job.CompletePending;
+    idle = q->S.NeedReset && !q->S.Running && q->S.Count == 0 && !q->S.Resetting && q->EscapeSubmitting == 0 &&
+           !core->Job.InFlight && !core->Job.CompletePending;
     if (idle)
-        q->NeedReset = FALSE;
+        q->S.Resetting = 1;
     NpuIntUnlock(core);
     if (idle) {
-        (VOID)NpuMcdmResetCore(&A->Npu, N);
-        InterlockedIncrement(&q->Resets);
+        (VOID)NmNodeReset(A, N);
+        NmNodeResetDone(A, N);
     }
 }
 
@@ -717,7 +725,7 @@ NmRender(
     NM_DMA_PRIV rec;
     NM_ALLOCATION *sal = NULL;
     rknpu_mcdm_job job;
-    ULONG len, slot = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
+    ULONG len, slot = 0, gen = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
     NM_NODE *q;
     NTSTATUS status;
     int why;
@@ -767,7 +775,7 @@ NmRender(
     status = NmCtxRingEnsure(a, ctx);
     if (!NT_SUCCESS(status))
         return status;
-    status = NmCtxSlotTake(ctx, &slot);
+    status = NmCtxSlotTake(ctx, &slot, &gen);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -800,7 +808,7 @@ NmRender(
     }
     NpuLockRelease(a->Npu.BoLock);
     if (!NT_SUCCESS(status)) {
-        NmCtxSlotFree(ctx, slot);
+        (VOID)NmCtxSlotFree(ctx, slot, gen);
         InterlockedIncrement(&q->Refused);
         return status;
     }
@@ -810,6 +818,7 @@ NmRender(
     rec.Node = ctx->Node;
     rec.TaskCount = job.task_count;
     rec.Slot = slot;
+    rec.SlotGen = gen;
     rec.CbufKey = key;
     rec.StatusOff = soff;
     rec.Seq = job.seq;
@@ -889,75 +898,85 @@ NmWriteStatus(
     RknpuDcClean(Qj->StatusKva, sizeof(s));
 }
 
-/* A note for dxgkrnl; a later DMA_COMPLETED replaces an earlier one (a
- * fence says every earlier one on the node is done too). */
-static VOID
-NmNoteAdd(
-    _Inout_updates_(NM_NOTES_MAX) NM_NOTE *Notes,
-    _Inout_ ULONG *Count,
-    _In_ DXGK_INTERRUPT_TYPE Type,
-    _In_ ULONG Node,
-    _In_ ULONG Fence,
-    _In_ ULONG LastCompleted
+/* ---- the queue's way back into the driver (nmqueue.h nmq_ops) ---- */
+
+/* An escaped SUBMIT holds the core, or is about to start it. */
+static int
+NmQCoreBusy(
+    void *Drv,
+    unsigned int N
     )
 {
-    if (Type == DXGK_INTERRUPT_DMA_COMPLETED && *Count > 0 && Notes[*Count - 1].Type == Type) {
-        Notes[*Count - 1].Fence = Fence;
-        return;
-    }
-    if (*Count >= NM_NOTES_MAX)
-        return;
-    Notes[*Count].Type = Type;
-    Notes[*Count].Node = Node;
-    Notes[*Count].Fence = Fence;
-    Notes[*Count].LastCompleted = LastCompleted;
-    (*Count)++;
+    NM_ADAPTER *a = (NM_ADAPTER *)Drv;
+    CORE_STATE *core = &a->Npu.Core[N];
+
+    return a->Node[N].EscapeSubmitting != 0 || core->Job.InFlight || core->Job.CompletePending;
 }
 
-/*
- * The head of core N's queue to the core, if the core is free: entries
- * with no job complete in their turn, so fences complete in order. The
- * core's interrupt lock held, inside NmSync or the ISR.
- */
-static VOID
-NmNodeAdvanceLocked(
-    _In_ NM_ADAPTER *A,
-    _In_ ULONG N,
-    _Inout_updates_(NM_NOTES_MAX) NM_NOTE *Notes,
-    _Inout_ ULONG *Count
+static void
+NmQStart(
+    void *Drv,
+    unsigned int N,
+    nmq_job *H
     )
 {
-    NM_NODE *q = &A->Node[N];
-    CORE_STATE *core = &A->Npu.Core[N];
+    NM_ADAPTER *a = (NM_ADAPTER *)Drv;
 
-    while (!q->Running && q->Count != 0) {
-        NM_QJOB *h = &q->Q[q->Head];
-
-        if (h->TaskCount == 0) {
-            q->LastCompleted = h->Fence;
-            NmNoteAdd(Notes, Count, DXGK_INTERRUPT_DMA_COMPLETED, N, h->Fence, 0);
-            q->Head = (q->Head + 1) % NM_QUEUE_DEPTH;
-            q->Count--;
-            continue;
-        }
-        /* an escaped SUBMIT holds the core, or is about to start it */
-        if (q->EscapeSubmitting != 0 || core->Job.InFlight || core->Job.CompletePending)
-            break;
-        h->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-        NpuMcdmJobStartLocked(&A->Npu, N, h->Tasks, h->TaskCount, (NPU_OWNER)h->Ctx->Device, h->CbufKey,
-                              (ULONGLONG)InterlockedIncrement64(&A->DxgSeq), h->SubmitQpc);
-        q->Running = TRUE;
-        InterlockedIncrement(&q->Started);
-        break;
-    }
+    H->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
+                          H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc);
 }
 
+static void
+NmQSlotFree(
+    void *Drv,
+    void *Ctx,
+    unsigned int Slot,
+    unsigned int Gen
+    )
+{
+    UNREFERENCED_PARAMETER(Drv);
+    (VOID)NmCtxSlotFree((NM_CONTEXT *)Ctx, Slot, Gen);
+}
+
+/* From NmAddDevice, before dxgkrnl can call anything. */
+VOID
+NmQueueInit(
+    _In_ NM_ADAPTER *A
+    )
+{
+    ULONG n;
+
+    A->QOps.Drv = A;
+    A->QOps.CoreBusy = NmQCoreBusy;
+    A->QOps.Start = NmQStart;
+    A->QOps.SlotFree = NmQSlotFree;
+    for (n = 0; n < NM_CORE_NODES; n++)
+        nmq_init(&A->Node[n].S, n);
+}
+
+/* What a failed job tells dxgkrnl with DMA_FAULTED (FaultReport 1). */
+static NTSTATUS
+NmFaultStatus(
+    _In_ const CORE_JOB *J
+    )
+{
+    switch (J->Result) {
+    case RKNPU_JOB_MMU_FAULT:
+        return STATUS_ACCESS_VIOLATION;
+    case RKNPU_JOB_DMA_ERROR:
+        return STATUS_DEVICE_DATA_ERROR;
+    default:
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+}
 
 /*
  * From the ISR, the core's interrupt lock held, after the core's own
  * interrupt work (hw.c NpuIsrCore): the running job of core N's queue, if
- * it has ended, is written back and completed, and the next one started.
- * Returns how many notes there are for NmNotify, once the lock is dropped.
+ * it has ended, is written back and completed (or, failed with
+ * FaultReport 1, held and reported), and the next one started. Returns how
+ * many notes there are for NmNotify, once the lock is dropped.
  */
 ULONG
 NmNodeIsrLocked(
@@ -969,37 +988,19 @@ NmNodeIsrLocked(
     NM_NODE *q = &A->Node[N];
     CORE_STATE *core = &A->Npu.Core[N];
     CORE_JOB *j = &core->Job;
-    ULONG count = 0;
+    unsigned int count = 0;
 
-    if (q->Running && !j->InFlight && j->CompletePending) {
-        NM_QJOB *h = &q->Q[q->Head];
-
-        NmWriteStatus(A, N, h, j);
+    if (q->S.Running && !q->S.FaultHeld && !j->InFlight && j->CompletePending) {
+        NmWriteStatus(A, N, nmq_head(&q->S), j);
         j->CompletePending = FALSE;     /* ours: the escape's DPC work does not apply */
         j->T2 = KeQueryPerformanceCounter(NULL);
         NpuPerfJobDoneLocked(&A->Npu, N);
         InterlockedIncrement(&core->JobsCompleted);
-        if (j->Result != RKNPU_JOB_DONE) {
-            InterlockedIncrement(&q->Faulted);
-            q->NeedReset = TRUE;
-        }
-        NmCtxSlotFree(h->Ctx, h->Slot);
-        q->LastCompleted = h->Fence;
-        InterlockedIncrement(&q->Completed);
-        q->Head = (q->Head + 1) % NM_QUEUE_DEPTH;
-        q->Count--;
-        q->Running = FALSE;
-        NmNoteAdd(Notes, &count, DXGK_INTERRUPT_DMA_COMPLETED, N, q->LastCompleted, 0);
-        if (q->PreemptPending) {
-            /* the boundary is here: what is queued goes back to dxgkrnl */
-            q->Count = 0;
-            q->PreemptPending = FALSE;
-            InterlockedIncrement(&q->Preempted);
-            NmNoteAdd(Notes, &count, DXGK_INTERRUPT_DMA_PREEMPTED, N, q->PreemptFence, q->LastCompleted);
-            return count;
-        }
+        nmq_complete(&q->S, j->Result == RKNPU_JOB_DONE, A->FaultReport != 0, (int)NmFaultStatus(j), &A->QOps,
+                     Notes, &count);
+        return count;
     }
-    NmNodeAdvanceLocked(A, N, Notes, &count);
+    nmq_advance(&q->S, &A->QOps, Notes, &count);
     return count;
 }
 
@@ -1017,16 +1018,29 @@ NmNotify(
         DXGKARGCB_NOTIFY_INTERRUPT_DATA n;
 
         RtlZeroMemory(&n, sizeof(n));
-        n.InterruptType = Notes[i].Type;
-        if (Notes[i].Type == DXGK_INTERRUPT_DMA_COMPLETED) {
+        switch (Notes[i].Type) {
+        case NMQ_NOTE_COMPLETED:
+            n.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
             n.DmaCompleted.SubmissionFenceId = Notes[i].Fence;
             n.DmaCompleted.NodeOrdinal = Notes[i].Node;
             n.DmaCompleted.EngineOrdinal = 0;
-        } else {
+            break;
+        case NMQ_NOTE_PREEMPTED:
+            n.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
             n.DmaPreempted.PreemptionFenceId = Notes[i].Fence;
             n.DmaPreempted.LastCompletedFenceId = Notes[i].LastCompleted;
             n.DmaPreempted.NodeOrdinal = Notes[i].Node;
             n.DmaPreempted.EngineOrdinal = 0;
+            break;
+        case NMQ_NOTE_FAULTED:
+            n.InterruptType = DXGK_INTERRUPT_DMA_FAULTED;
+            n.DmaFaulted.FaultedFenceId = Notes[i].Fence;
+            n.DmaFaulted.Status = (NTSTATUS)Notes[i].Status;
+            n.DmaFaulted.NodeOrdinal = Notes[i].Node;
+            n.DmaFaulted.EngineOrdinal = 0;
+            break;
+        default:
+            continue;
         }
         A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
     }
@@ -1045,10 +1059,10 @@ NmSyncKick(
     NM_KICK *k = (NM_KICK *)Context;
     CORE_STATE *core = &k->A->Npu.Core[k->Node];
     NM_NOTE notes[NM_NOTES_MAX];
-    ULONG count = 0;
+    unsigned int count = 0;
 
     NpuIntLock(core);
-    NmNodeAdvanceLocked(k->A, k->Node, notes, &count);
+    nmq_advance(&k->A->Node[k->Node].S, &k->A->QOps, notes, &count);
     NpuIntUnlock(core);
     if (count) {
         NmNotify(k->A, notes, count);
@@ -1070,7 +1084,7 @@ NmNodeKick(
 {
     NM_KICK k;
 
-    if (N >= NM_CORE_NODES || A->Node[N].Running || A->Node[N].Count == 0)
+    if (N >= NM_CORE_NODES || A->Node[N].S.Running || A->Node[N].S.Count == 0)
         return;
     k.A = A;
     k.Node = N;
@@ -1092,10 +1106,10 @@ NmSyncDone(
     NM_DONE *d = (NM_DONE *)Context;
     NM_NOTE note;
 
-    note.Type = DXGK_INTERRUPT_DMA_COMPLETED;
+    RtlZeroMemory(&note, sizeof(note));
+    note.Type = NMQ_NOTE_COMPLETED;
     note.Node = d->Node;
     note.Fence = d->Fence;
-    note.LastCompleted = 0;
     NmNotify(d->A, &note, 1);
     InterlockedExchange(&d->A->LastFence[d->Node], (LONG)d->Fence);
     d->A->Dxgk.DxgkCbQueueDpc(d->A->Dxgk.DeviceHandle);
@@ -1116,22 +1130,13 @@ NmSyncQueue(
     )
 {
     NM_QSUBMIT *s = (NM_QSUBMIT *)Context;
-    NM_NODE *q = &s->A->Node[s->Node];
     CORE_STATE *core = &s->A->Npu.Core[s->Node];
     NM_NOTE notes[NM_NOTES_MAX];
-    ULONG count = 0;
+    unsigned int count = 0;
 
     NpuIntLock(core);
-    if (q->Count == NM_QUEUE_DEPTH) {
-        s->Status = STATUS_INSUFFICIENT_RESOURCES;
-    } else {
-        q->Q[(q->Head + q->Count) % NM_QUEUE_DEPTH] = *s->Job;
-        q->Count++;
-        if (q->Count > q->QueueMax)
-            q->QueueMax = q->Count;
-        NmNodeAdvanceLocked(s->A, s->Node, notes, &count);
-        s->Status = STATUS_SUCCESS;
-    }
+    s->Status = nmq_push(&s->A->Node[s->Node].S, s->Job, &s->A->QOps, notes, &count) == 0 ?
+                STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     NpuIntUnlock(core);
     if (count) {
         NmNotify(s->A, notes, count);
@@ -1143,7 +1148,9 @@ NmSyncQueue(
 /*
  * A job goes on its core's queue; a submission with no job on a core node
  * goes there too, as an empty entry, so the node's fences complete in
- * order. The paging node completes at once (M0). DISPATCH_LEVEL.
+ * order. The paging node completes at once (M0). A buffer dxgkrnl
+ * resubmits after a preemption or a reset comes here again with a new
+ * fence and the same record, slot and generation. DISPATCH_LEVEL.
  */
 NTSTATUS APIENTRY
 NmSubmitCommand(
@@ -1190,7 +1197,8 @@ NmSubmitCommand(
         qj.TaskCount = priv->TaskCount;
         qj.CbufKey = priv->CbufKey;
         qj.Slot = priv->Slot;
-        qj.Ctx = (NM_CONTEXT *)priv->Ctx;
+        qj.SlotGen = priv->SlotGen;
+        qj.Ctx = priv->Ctx;
         qj.Seq = priv->Seq;
         /* the heap is in this DMA buffer's list, so VidMm has it mapped now
          * and until the completion: its view stands still meanwhile */
@@ -1198,8 +1206,8 @@ NmSubmitCommand(
             qj.StatusKva = (PUCHAR)((NM_ALLOCATION *)priv->StatusAlloc)->Bo.Kva + priv->StatusOff;
         RtlCopyMemory(qj.Tasks, priv->Tasks, priv->TaskCount * sizeof(rknpu_task));
     } else {
-        if (priv != NULL)
-            NmCtxSlotFree((NM_CONTEXT *)priv->Ctx, priv->Slot);     /* a job for another node: dropped */
+        if (priv != NULL)       /* a job for another node: dropped */
+            (VOID)NmCtxSlotFree((NM_CONTEXT *)priv->Ctx, priv->Slot, priv->SlotGen);
         InterlockedIncrement(&a->OtherSubmits);
     }
     s.A = a;
@@ -1225,21 +1233,24 @@ NmSyncPreemptPaging(
     NM_PREEMPT *p = (NM_PREEMPT *)Context;
     NM_NOTE note;
 
-    note.Type = DXGK_INTERRUPT_DMA_PREEMPTED;
+    RtlZeroMemory(&note, sizeof(note));
+    note.Type = NMQ_NOTE_PREEMPTED;
     note.Node = p->Node;
     note.Fence = p->Fence;
     note.LastCompleted = (UINT)p->A->LastFence[p->Node];
+    InterlockedIncrement(&p->A->PagingPreempts);
     NmNotify(p->A, &note, 1);
     p->A->Dxgk.DxgkCbQueueDpc(p->A->Dxgk.DeviceHandle);
     return TRUE;
 }
 
 /*
- * A core node at the DMA buffer boundary: an RKNPU job cannot be stopped
- * and resumed, so the running one finishes (the ISR then answers) and what
- * is queued behind it goes back at once; with nothing running the answer
- * is immediate. Left unanswered, VidSch waits on the node for ever
- * (maliwddm wddm2x.c MwCopyNodePreempt).
+ * A core node at the DMA buffer boundary (nmqueue.h nmq_preempt): an RKNPU
+ * job cannot be stopped and resumed, so the running one finishes (the ISR
+ * then answers DMA_PREEMPTED with the completion) and what is queued behind
+ * it goes back to dxgkrnl at once; with nothing running the answer is
+ * immediate. Every request is answered: left unanswered, VidSch waits on
+ * the node until the TDR (maliwddm wddm2x.c MwCopyNodePreempt).
  */
 static BOOLEAN
 NmSyncPreemptCore(
@@ -1247,30 +1258,15 @@ NmSyncPreemptCore(
     )
 {
     NM_PREEMPT *p = (NM_PREEMPT *)Context;
-    NM_NODE *q = &p->A->Node[p->Node];
     CORE_STATE *core = &p->A->Npu.Core[p->Node];
-    NM_NOTE note;
-    BOOLEAN now = FALSE;
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
 
-    RtlZeroMemory(&note, sizeof(note));
     NpuIntLock(core);
-    if (q->Running) {
-        q->Count = 1;
-        q->PreemptPending = TRUE;
-        q->PreemptFence = p->Fence;
-    } else {
-        q->Count = 0;
-        q->PreemptPending = FALSE;
-        InterlockedIncrement(&q->Preempted);
-        note.Type = DXGK_INTERRUPT_DMA_PREEMPTED;
-        note.Node = p->Node;
-        note.Fence = p->Fence;
-        note.LastCompleted = q->LastCompleted;
-        now = TRUE;
-    }
+    nmq_preempt(&p->A->Node[p->Node].S, p->Fence, notes, &count);
     NpuIntUnlock(core);
-    if (now) {
-        NmNotify(p->A, &note, 1);
+    if (count) {
+        NmNotify(p->A, notes, count);
         p->A->Dxgk.DxgkCbQueueDpc(p->A->Dxgk.DeviceHandle);
     }
     return TRUE;
@@ -1294,20 +1290,22 @@ NmPreemptCommand(
     return NmSync(a, Arg->NodeOrdinal >= NM_CORE_NODES ? NmSyncPreemptPaging : NmSyncPreemptCore, &p);
 }
 
-/* A DMA buffer that will never run (again): its slot frees. */
+/* A DMA buffer that will never run (again): its slot frees, unless a reset
+ * already freed it and a new render took it (the generation differs). */
 NTSTATUS APIENTRY
 NmCancelCommand(
     IN_CONST_HANDLE hAdapter,
     const DXGKARG_CANCELCOMMAND *Arg
     )
 {
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
     NM_DMA_PRIV *priv = nm_priv_find(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
                                      Arg->DmaBufferPrivateDataSubmissionStartOffset,
                                      Arg->DmaBufferPrivateDataSubmissionEndOffset, NM_CORE_NODES);
 
-    UNREFERENCED_PARAMETER(hAdapter);
     if (priv != NULL) {
-        NmCtxSlotFree((NM_CONTEXT *)priv->Ctx, priv->Slot);
+        if (NmCtxSlotFree((NM_CONTEXT *)priv->Ctx, priv->Slot, priv->SlotGen))
+            InterlockedIncrement(&a->Cancels);
         priv->Magic = 0;
     }
     return STATUS_SUCCESS;
@@ -1315,18 +1313,31 @@ NmCancelCommand(
 
 /* --------------------------------------------------------------- TDR */
 
+/*
+ * How a timeout is recovered (docs/mcdm.md, M2). dxgkrnl asks the running
+ * job to stop at its boundary (PreemptCommand); a stalled core never gets
+ * there, so after TdrDelay it resets the engine: QueryDependentEngineGroup,
+ * QueryEngineStatus, then ResetEngine on that node only (SupportPerEngineTDR).
+ * ResetEngine stops the job where it is (OPERATION_ENABLE 0), writes its
+ * status (RKNPU_JOB_TIMEOUT), empties the queue (nmqueue.h nmq_abort),
+ * resets the core through the _DSM (m3.c), turns its IOMMU paging back on
+ * for the buffers dxgkrnl resubmits, and returns the aborted job's fence.
+ * The other cores run on. If ResetEngine fails dxgkrnl resets the adapter
+ * (ResetFromTimeout, every core); it fails only with ResetEngineStrict 1
+ * when the _DSM reset fails: by default a stopped core is taken as ready,
+ * so recovery stays per engine. With FaultReport 1 a job that faults is
+ * held on the core and reported (DMA_FAULTED); dxgkrnl then resets the
+ * engine the same way.
+ */
 typedef struct _NM_ABORT {
     NM_ADAPTER *A;
     ULONG Node;
-    BOOLEAN Aborted;
-    ULONG Fence;
+    BOOLEAN Adapter;        /* ResetFromTimeout, not ResetEngine */
+    BOOLEAN ResetCore;      /* out: the core was ours (or owed a reset) and is idle */
+    ULONG Fence;            /* out: LastAbortedFenceId */
 } NM_ABORT;
 
-/*
- * Stop core Node's running job and empty its queue. The running job's
- * status says RKNPU_JOB_TIMEOUT; its slot stays taken until dxgkrnl
- * cancels or reruns the buffer. dxgkrnl's interrupt lock held.
- */
+/* dxgkrnl's interrupt lock held. */
 static BOOLEAN
 NmSyncAbort(
     _In_ PVOID Context
@@ -1335,62 +1346,128 @@ NmSyncAbort(
     NM_ABORT *x = (NM_ABORT *)Context;
     NM_NODE *q = &x->A->Node[x->Node];
     CORE_STATE *core = &x->A->Npu.Core[x->Node];
+    int was = 0;
 
     NpuIntLock(core);
-    x->Aborted = FALSE;
-    x->Fence = q->LastCompleted;
-    if (q->Running) {
-        NM_QJOB *h = &q->Q[q->Head];
-
-        (VOID)NpuMcdmJobStopLocked(&x->A->Npu, x->Node);
+    if (q->S.Running && !q->S.FaultHeld) {
+        /* still running: stopped and written as RKNPU_JOB_TIMEOUT; ended
+         * since dxgkrnl looked: written with what it did. Either way it
+         * is the aborted one (TDR in Windows 8, the special case). */
+        if (NpuMcdmJobStopLocked(&x->A->Npu, x->Node) || core->Job.CompletePending)
+            NmWriteStatus(x->A, x->Node, nmq_head(&q->S), &core->Job);
         core->Job.CompletePending = FALSE;
-        NmWriteStatus(x->A, x->Node, h, &core->Job);
-        x->Aborted = TRUE;
-        x->Fence = h->Fence;
     }
-    q->Running = FALSE;
-    q->Count = 0;
-    q->PreemptPending = FALSE;
-    q->NeedReset = TRUE;
+    x->Fence = nmq_abort(&q->S, x->Adapter, &x->A->QOps, &was);
+    /* an escaped job on the core is not ours to reset */
+    x->ResetCore = ((was || q->S.NeedReset) && q->EscapeSubmitting == 0 && !core->Job.InFlight &&
+                    !core->Job.CompletePending) ? TRUE : FALSE;
     NpuIntUnlock(core);
     return TRUE;
 }
 
-/* The core after an abort: _DSM reset (m3.c), the IOMMU back on at the next
- * render. PASSIVE_LEVEL. */
-static VOID
+/*
+ * The core's _DSM reset (m3.c), then paging on again with the driver's
+ * table, so a buffer dxgkrnl resubmits runs on the IOMMU without a new
+ * render. The queue starts nothing meanwhile (Resetting). PASSIVE_LEVEL.
+ */
+static NTSTATUS
 NmNodeReset(
     _In_ NM_ADAPTER *A,
     _In_ ULONG N
     )
 {
     NM_NODE *q = &A->Node[N];
-    CORE_STATE *core = &A->Npu.Core[N];
+    LARGE_INTEGER t0 = KeQueryPerformanceCounter(NULL), t1;
+    NTSTATUS status, mmu = STATUS_SUCCESS;
 
-    NpuIntLock(core);
-    q->NeedReset = FALSE;
-    NpuIntUnlock(core);
-    (VOID)NpuMcdmResetCore(&A->Npu, N);
+    status = NpuMcdmResetCore(&A->Npu, N);
+    if (A->Npu.Mmu.On && NpuSafeToRead(&A->Npu)) {
+        NpuLockAcquire(A->Npu.BoLock);
+        mmu = NpuMmuEnsureLocked(&A->Npu, N);
+        NpuLockRelease(A->Npu.BoLock);
+    }
+    t1 = KeQueryPerformanceCounter(NULL);
     InterlockedIncrement(&q->Resets);
+    if (!NT_SUCCESS(status))
+        InterlockedIncrement(&q->ResetFails);
+    InterlockedExchange(&q->LastResetStatus, (LONG)(NT_SUCCESS(status) ? mmu : status));
+    InterlockedExchange(&q->LastResetUs, (LONG)NmQpcToUs(A, t1.QuadPart - t0.QuadPart));
+    NmLog(A, L"CoreReset", (ULONG)status);
+    return NT_SUCCESS(status) ? mmu : status;
 }
 
+/* The reset is over: the node takes jobs again (and starts any that came). */
+static BOOLEAN
+NmSyncResetDone(
+    _In_ PVOID Context
+    )
+{
+    NM_KICK *k = (NM_KICK *)Context;
+    CORE_STATE *core = &k->A->Npu.Core[k->Node];
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
+
+    NpuIntLock(core);
+    nmq_reset_done(&k->A->Node[k->Node].S, &k->A->QOps, notes, &count);
+    NpuIntUnlock(core);
+    if (count) {
+        NmNotify(k->A, notes, count);
+        k->A->Dxgk.DxgkCbQueueDpc(k->A->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+static VOID
+NmNodeResetDone(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    NM_KICK k;
+
+    k.A = A;
+    k.Node = N;
+    (VOID)NmSync(A, NmSyncResetDone, &k);
+}
+
+/* One core node's abort and reset; the reset's status. PASSIVE_LEVEL. */
+static NTSTATUS
+NmNodeRecover(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _In_ BOOLEAN Adapter,
+    _Out_ ULONG *Fence
+    )
+{
+    NM_ABORT x;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    RtlZeroMemory(&x, sizeof(x));
+    x.A = A;
+    x.Node = N;
+    x.Adapter = Adapter;
+    (VOID)NmSync(A, NmSyncAbort, &x);
+    if (x.ResetCore && A->Started)
+        status = NmNodeReset(A, N);
+    NmNodeResetDone(A, N);
+    *Fence = x.Fence;
+    return status;
+}
+
+/* Adapter-wide: every core stopped and reset; every node's last completed
+ * fence becomes its last submitted one (nmq_abort). Must succeed. */
 NTSTATUS APIENTRY
 NmResetFromTimeout(
     IN_CONST_HANDLE hAdapter
     )
 {
     NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
-    NM_ABORT x;
-    ULONG n;
+    ULONG n, fence;
 
     InterlockedIncrement(&a->Resets);
-    for (n = 0; n < NM_CORE_NODES; n++) {
-        x.A = a;
-        x.Node = n;
-        (VOID)NmSync(a, NmSyncAbort, &x);
-        if (a->Started)
-            NmNodeReset(a, n);
-    }
+    InterlockedIncrement(&a->AdapterResets);
+    for (n = 0; n < NM_CORE_NODES; n++)
+        (VOID)NmNodeRecover(a, n, TRUE, &fence);
     return STATUS_SUCCESS;
 }
 
@@ -1399,12 +1476,16 @@ NmRestartFromTimeout(
     IN_CONST_HANDLE hAdapter
     )
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+    ULONG n;
+
+    InterlockedIncrement(&a->AdapterRestarts);
+    for (n = 0; n < NM_CORE_NODES; n++)
+        NmNodeKick(a, n);
     return STATUS_SUCCESS;
 }
 
-/* Per-engine TDR: the core's job stops, its queue empties, the core is
- * reset. The paging node runs nothing. PASSIVE_LEVEL. */
+/* Per-engine TDR on one core node (see above). PASSIVE_LEVEL. */
 NTSTATUS APIENTRY
 NmResetEngine(
     IN_CONST_HANDLE hAdapter,
@@ -1412,21 +1493,22 @@ NmResetEngine(
     )
 {
     NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
-    NM_ABORT x;
+    ULONG fence = 0;
+    NTSTATUS status;
 
     if (Arg->NodeOrdinal >= NM_NODES)
         return STATUS_INVALID_PARAMETER;
     InterlockedIncrement(&a->Resets);
     if (Arg->NodeOrdinal >= NM_CORE_NODES) {
+        /* the paging node completes everything at once: nothing to abort */
         Arg->LastAbortedFenceId = (UINT)a->LastFence[Arg->NodeOrdinal];
         return STATUS_SUCCESS;
     }
-    x.A = a;
-    x.Node = Arg->NodeOrdinal;
-    (VOID)NmSync(a, NmSyncAbort, &x);
-    Arg->LastAbortedFenceId = x.Fence;
-    if (a->Started)
-        NmNodeReset(a, Arg->NodeOrdinal);
+    status = NmNodeRecover(a, Arg->NodeOrdinal, FALSE, &fence);
+    Arg->LastAbortedFenceId = fence;
+    NmLog(a, L"ResetEngineFence", fence);
+    if (!NT_SUCCESS(status) && a->ResetStrict)
+        return status;      /* dxgkrnl then resets the adapter */
     return STATUS_SUCCESS;
 }
 
@@ -1465,7 +1547,8 @@ NmMcdmInfo(
 
     RtlZeroMemory(Info, sizeof(*Info));
     Info->version = RKNPU_MCDM_VERSION;
-    Info->caps = (A->Npu.Mmu.On && !A->Npu.Soc->Rules->shared_cbuf) ? RKNPU_MCDM_CAP_RENDER : 0;
+    Info->caps = ((A->Npu.Mmu.On && !A->Npu.Soc->Rules->shared_cbuf) ? RKNPU_MCDM_CAP_RENDER : 0) |
+                 RKNPU_MCDM_CAP_TDR;
     Info->cores = NM_CORE_NODES;
     Info->paging_node = NM_NODE_PAGING;
     Info->job_size = (unsigned int)sizeof(rknpu_mcdm_job);
@@ -1477,13 +1560,31 @@ NmMcdmInfo(
 
         Info->renders[n] = (unsigned int)q->Renders;
         Info->refused[n] = (unsigned int)q->Refused;
-        Info->started[n] = (unsigned int)q->Started;
-        Info->completed[n] = (unsigned int)q->Completed;
-        Info->faulted[n] = (unsigned int)q->Faulted;
-        Info->preempted[n] = (unsigned int)q->Preempted;
+        Info->started[n] = q->S.Started;
+        Info->completed[n] = q->S.Completed;
+        Info->faulted[n] = q->S.Faulted;
+        Info->preempted[n] = q->S.Preempted;
         Info->resets[n] = (unsigned int)q->Resets;
-        Info->queue_max[n] = q->QueueMax;
+        Info->queue_max[n] = q->S.QueueMax;
+        /* M2 */
+        Info->preempt_asks[n] = q->S.PreemptAsks;
+        Info->dropped[n] = q->S.Dropped;
+        Info->engine_resets[n] = q->S.EngineResets;
+        Info->aborted[n] = q->S.Aborted;
+        Info->fault_notes[n] = q->S.FaultNotes;
+        Info->reset_fails[n] = (unsigned int)q->ResetFails;
+        Info->last_aborted[n] = q->S.LastAborted;
+        Info->last_completed[n] = q->S.LastCompleted;
+        Info->last_submitted[n] = q->S.LastSubmitted;
+        Info->last_reset_status[n] = (unsigned int)q->LastResetStatus;
+        Info->last_reset_us[n] = (unsigned int)q->LastResetUs;
     }
+    Info->adapter_resets = (unsigned int)A->AdapterResets;
+    Info->adapter_restarts = (unsigned int)A->AdapterRestarts;
+    Info->fault_report = A->FaultReport;
+    Info->reset_strict = A->ResetStrict;
+    Info->cancels = (unsigned int)A->Cancels;
+    Info->paging_preempts = (unsigned int)A->PagingPreempts;
     Info->heaps = (unsigned int)A->Heaps;
     Info->heap_kib = (unsigned int)A->HeapKib;
     Info->maps = (unsigned int)A->Maps;
@@ -1515,16 +1616,21 @@ NmCollectDbgInfo(
 
     if (Arg->pBuffer != NULL && Arg->BufferSize > 0)
         (VOID)RtlStringCbPrintfA((NTSTRSAFE_PSTR)Arg->pBuffer, Arg->BufferSize,
-                                 "rknpumcdm M1: submits %d/%d/%d/%d jobs %d/%d/%d done %d/%d/%d faulted %d/%d/%d "
-                                 "queued %u/%u/%u preempts %d resets %d escapes %d refused %d devices %d heaps %d "
-                                 "isr %d dpc %d",
+                                 "rknpumcdm M2: submits %d/%d/%d/%d jobs %u/%u/%u done %u/%u/%u faulted %u/%u/%u "
+                                 "queued %u/%u/%u fences %u/%u/%u of %u/%u/%u engine resets %u/%u/%u aborted "
+                                 "%u/%u/%u preempts %d resets %d adapter %d escapes %d refused %d devices %d "
+                                 "heaps %d isr %d dpc %d",
                                  a->Submits[0], a->Submits[1], a->Submits[2], a->Submits[3],
-                                 a->Node[0].Started, a->Node[1].Started, a->Node[2].Started,
-                                 a->Node[0].Completed, a->Node[1].Completed, a->Node[2].Completed,
-                                 a->Node[0].Faulted, a->Node[1].Faulted, a->Node[2].Faulted,
-                                 a->Node[0].Count, a->Node[1].Count, a->Node[2].Count, a->Preempts,
-                                 a->Resets, a->Escapes, a->EscapesRefused, a->Devices, a->Heaps, a->IsrCalls,
-                                 a->DpcCalls);
+                                 a->Node[0].S.Started, a->Node[1].S.Started, a->Node[2].S.Started,
+                                 a->Node[0].S.Completed, a->Node[1].S.Completed, a->Node[2].S.Completed,
+                                 a->Node[0].S.Faulted, a->Node[1].S.Faulted, a->Node[2].S.Faulted,
+                                 a->Node[0].S.Count, a->Node[1].S.Count, a->Node[2].S.Count,
+                                 a->Node[0].S.LastCompleted, a->Node[1].S.LastCompleted, a->Node[2].S.LastCompleted,
+                                 a->Node[0].S.LastSubmitted, a->Node[1].S.LastSubmitted, a->Node[2].S.LastSubmitted,
+                                 a->Node[0].S.EngineResets, a->Node[1].S.EngineResets, a->Node[2].S.EngineResets,
+                                 a->Node[0].S.Aborted, a->Node[1].S.Aborted, a->Node[2].S.Aborted, a->Preempts,
+                                 a->Resets, a->AdapterResets, a->Escapes, a->EscapesRefused, a->Devices, a->Heaps,
+                                 a->IsrCalls, a->DpcCalls);
     return STATUS_SUCCESS;
 }
 

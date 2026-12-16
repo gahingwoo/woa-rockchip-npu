@@ -1,7 +1,8 @@
-# MCDM driver for the RK3588 NPU (M1)
+# MCDM driver for the RK3588 NPU (M2)
 
-Status: M1. Built by CI, **not board-tested**. M0 (the adapter, the escape
-tunnel) passed on the TaishanPi 4M on 2026-12-16.
+Status: M0 and M1 passed on the TaishanPi 4M on 2026-12-16 (burn 60 exact
+on 3 cores, Task Manager NPU 0 graphs move). M2 (timeout recovery per
+engine) is built by CI and **not board-tested**.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only
 (MCDM) adapter. That is what Task Manager and DXCore list. It replaces
@@ -32,13 +33,26 @@ What it does:
   With `CHARSIU_RKNPU_STATS=1` the transport says which path it took and,
   at exit, the average `D3DKMTRender` and wait times.
 
-M1 limits: an NPU fault or a hang ends the job with an error; the core is
-reset before the next job, or by dxgkrnl's engine reset (TDR). Preemption
-is at the job boundary. One process at a time, as before.
+M2: a job that hangs is recovered per engine. dxgkrnl asks for a
+preemption, gets none within TdrDelay (2 s) and calls ResetEngine on that
+core's node only. The driver stops the core, writes the job's status
+(`RKNPU_JOB_TIMEOUT`), hands the queued jobs back to dxgkrnl, resets the
+core through the `_DSM`, turns its IOMMU paging back on and returns the
+aborted job's fence. The process that owned the job gets a device in error
+(charsiu's next round opens a new one); the other cores keep running.
+Preemption is answered at the job boundary. A job that faults ends with
+its error, as at M1, unless `FaultReport` is 1. One process at a time.
+
+| Device Parameters value | Default | Meaning |
+|---|---|---|
+| `FaultReport` | 0 | 1: a faulting job is reported as `DXGK_INTERRUPT_DMA_FAULTED` and dxgkrnl resets the engine |
+| `ResetEngineStrict` | 0 | 1: ResetEngine fails when the `_DSM` reset fails, so dxgkrnl resets the whole adapter |
+
+Both are read when the device starts.
 
 ## What you need
 
-From one CI run of this repository's `mcdm-m1` branch (`mcdm` for M0):
+From one CI run of this repository's `mcdm-m2` branch (or `main` for M1):
 
 - `rknpumcdm-arm64`: the driver, `signer.cer`, this file.
 - `charsiu-m7-arm64`: `npumcdmtest.exe`, `rk3588_gemm_test.exe`, `day-one.ps1`.
@@ -137,6 +151,38 @@ driver, then Browse, then Let me pick, then "Rockchip RK3588 NPU (MCDM)".
 If step 1 shows Code 43, collect the `rknpumcdm` registry key: the first
 `QAI_*` with a non-zero value is the refusal. Also collect
 `Get-WinEvent -LogName System -MaxEvents 50 | ? ProviderName -match 'Dxg|Display'`.
+
+## Test M2: a hang recovers per engine
+
+As administrator, with Task Manager open on the NPU 0 page:
+
+```
+C:\mcdm\npumcdmtest.exe hang --core 1
+C:\mcdm\npumcdmtest.exe hang --core 0 --burn 30
+```
+
+Each run submits one job that never ends (a stream of two zero entries)
+on the given core, waits up to 30 s, prints what recovered it, the System
+log's Display and DxgKrnl events, then runs `burn` (10 s by default).
+
+PASS looks like:
+
+- `the job's status is back, result 1 (stopped by the reset)` after about
+  2 to 4 s;
+- on the hung core `engine resets +1, aborted +1`, on the other two cores
+  `engine resets +0`, and `ResetFromTimeout +0`;
+- a Display event 4101 ("Display driver rknpumcdm stopped responding and
+  has successfully recovered") or none, but no bugcheck;
+- `RESULT: hang recovered by one engine reset on that core only`, then
+  `RESULT: burn PASS`, and the engine graphs move again.
+
+Note `_DSM failed` and the last reset status: the `_DSM` reset runs here
+for the first time through dxgkrnl. Do not run `hang` more than 4 times a
+minute: Windows bugchecks (0x117) after 5 TDRs in 60 s. `npumcdmtest` and
+`npumcdmtest stats` print the same counters at any time.
+
+If the core stays hung (`NO status` after 30 s), restart Windows and send
+the output.
 
 ## Back out to rknpu.sys
 
@@ -239,7 +285,7 @@ timeout is still logged.
   interrupt. If only one line is connected, jobs on cores 1 and 2 time out.
   Step 4's interrupt counts will show it.
 - The `_DSM` core reset goes through `DxgkCbEvalAcpiMethod`. Nothing calls it
-  unless a job times out.
+  unless a job times out or faults; `npumcdmtest hang` is its first test.
 - The "RK3576 NPU" performance counters register, but their manifest names
   `rknpu.sys`.
 

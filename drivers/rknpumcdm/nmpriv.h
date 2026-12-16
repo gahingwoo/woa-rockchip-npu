@@ -40,6 +40,8 @@ typedef struct _NM_DMA_PRIV {
     unsigned int Slot;
     unsigned int CbufKey;
     unsigned int StatusOff;     /* into StatusAlloc */
+    unsigned int SlotGen;       /* the slot's generation (nmqueue.h nm_slot_free) */
+    unsigned int Reserved;
     unsigned long long Seq;     /* the caller's */
     void *Ctx;                  /* NM_CONTEXT */
     void *StatusAlloc;          /* NM_ALLOCATION: a heap of this DMA buffer's allocation list */

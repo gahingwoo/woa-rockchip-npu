@@ -10,6 +10,11 @@
  * device_rknpu.c reads, and the heaps never hand out overlapping or
  * misaligned buffers whatever the order of allocations and frees.
  *
+ * M2: a core node's queue (drivers/rknpumcdm/nmqueue.h) against a stand-in
+ * for the core and for dxgkrnl's fence rules: completions in order,
+ * preemption answered, LastAbortedFenceId in range after an engine reset,
+ * slots freed once.
+ *
  * And the driver's job record from DxgkDdiRender to DxgkDdiSubmitCommand
  * (drivers/rknpumcdm/nmpriv.h) through a stand-in for dxgkrnl that hands
  * SubmitCommand the extent the render advanced the private-data cursor by,
@@ -31,6 +36,7 @@
 #include "xport_d3dkmt.h"
 #include "mcdm_heap.h"
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
+#include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
 
 static int fails;
 
@@ -497,16 +503,328 @@ static void test_priv(void)
     }
 }
 
+/* ---- a core node's queue: fences, preemption, resets (nmqueue.h) ---------- */
+
+/*
+ * A stand-in for the driver and the core under nmqueue.h: the core runs
+ * one job at a time, the test ends it; the stream slots are a context's;
+ * every note is checked against what dxgkrnl requires (TDR in Windows 8:
+ * LastAbortedFenceId between the last completed and the last submitted
+ * fence, completions in order, every preemption answered once).
+ */
+struct fake_core {
+    int busy;                   /* an escaped job holds the core */
+    nmq_job *running;
+    unsigned int starts;
+    volatile long slots[NM_SLOTS];
+    volatile long gen;
+    unsigned int frees;
+};
+
+static int fq_busy(void *drv, unsigned int node)
+{
+    (void)node;
+    return ((struct fake_core *)drv)->busy;
+}
+
+static void fq_start(void *drv, unsigned int node, nmq_job *job)
+{
+    struct fake_core *c = (struct fake_core *)drv;
+
+    (void)node;
+    CHECK(c->running == NULL);
+    c->running = job;
+    c->starts++;
+}
+
+static void fq_free(void *drv, void *ctx, unsigned int slot, unsigned int gen)
+{
+    struct fake_core *c = (struct fake_core *)drv;
+
+    CHECK(ctx == (void *)c);
+    if (nm_slot_free(c->slots, NM_SLOTS, slot, gen))
+        c->frees++;
+}
+
+/* dxgkrnl's view: the last fence it was told completed */
+struct fake_vidsch {
+    unsigned int completed, preempt_answers, faults;
+    unsigned int last_preempt_fence, last_preempt_completed;
+};
+
+static void fq_notes(struct fake_vidsch *v, const nmq_note *n, unsigned int count)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++) {
+        if (n[i].Type == NMQ_NOTE_COMPLETED) {
+            CHECK(n[i].Fence >= v->completed);
+            v->completed = n[i].Fence;
+        } else if (n[i].Type == NMQ_NOTE_PREEMPTED) {
+            v->preempt_answers++;
+            v->last_preempt_fence = n[i].Fence;
+            v->last_preempt_completed = n[i].LastCompleted;
+            CHECK(n[i].LastCompleted >= v->completed);
+            v->completed = n[i].LastCompleted;
+        } else if (n[i].Type == NMQ_NOTE_FAULTED) {
+            v->faults++;
+        }
+    }
+}
+
+/* A rendered job: a slot of the context taken, as NmRender does. */
+static nmq_job fq_job(struct fake_core *c, unsigned int fence)
+{
+    nmq_job j;
+    unsigned int gen = 0;
+    int s = nm_slot_try(c->slots, NM_SLOTS, &c->gen, 0, &gen);
+
+    memset(&j, 0, sizeof(j));
+    CHECK(s >= 0);
+    j.Fence = fence;
+    j.TaskCount = 1;
+    j.Slot = (unsigned int)(s < 0 ? 0 : s);
+    j.SlotGen = gen;
+    j.Ctx = c;
+    return j;
+}
+
+static unsigned int fq_slots_busy(const struct fake_core *c)
+{
+    unsigned int i, n = 0;
+
+    for (i = 0; i < NM_SLOTS; i++)
+        n += c->slots[i] != 0;
+    return n;
+}
+
+static void fq_push(nmq_node *q, const nmq_ops *ops, struct fake_vidsch *v, const nmq_job *j)
+{
+    nmq_note n[NMQ_NOTES_MAX];
+    unsigned int count = 0;
+
+    CHECK(nmq_push(q, j, ops, n, &count) == 0);
+    fq_notes(v, n, count);
+}
+
+/* the running job ends (the ISR) */
+static void fq_end(nmq_node *q, struct fake_core *c, const nmq_ops *ops, struct fake_vidsch *v, int ok,
+                   int fault_report)
+{
+    nmq_note n[NMQ_NOTES_MAX];
+    unsigned int count = 0;
+
+    CHECK(c->running != NULL);
+    c->running = NULL;
+    nmq_complete(q, ok, fault_report, 0x7, ops, n, &count);
+    fq_notes(v, n, count);
+    if (q->FaultHeld)
+        c->running = nmq_head(q);   /* held on the core until the reset */
+}
+
+/* ResetEngine: the driver stops the core, then the queue's abort */
+static unsigned int fq_reset(nmq_node *q, struct fake_core *c, const nmq_ops *ops, struct fake_vidsch *v,
+                             int adapter)
+{
+    nmq_note n[NMQ_NOTES_MAX];
+    unsigned int count = 0, fence;
+    int was;
+
+    c->running = NULL;
+    fence = nmq_abort(q, adapter, ops, &was);
+    CHECK(fence >= v->completed && fence <= q->LastSubmitted);
+    nmq_reset_done(q, ops, n, &count);
+    fq_notes(v, n, count);
+    v->completed = q->LastCompleted;    /* dxgkrnl takes the returned fence as done or aborted */
+    return fence;
+}
+
+static void test_queue(void)
+{
+    struct fake_core c;
+    struct fake_vidsch v;
+    nmq_node q;
+    nmq_ops ops;
+    nmq_note n[NMQ_NOTES_MAX];
+    nmq_job a, b, d, empty;
+    unsigned int count, fence, gen;
+
+    memset(&c, 0, sizeof(c));
+    memset(&v, 0, sizeof(v));
+    ops.Drv = &c;
+    ops.CoreBusy = fq_busy;
+    ops.Start = fq_start;
+    ops.SlotFree = fq_free;
+    nmq_init(&q, 1);
+
+    /* in order: two jobs and an empty entry between them */
+    a = fq_job(&c, 1);
+    fq_push(&q, &ops, &v, &a);
+    memset(&empty, 0, sizeof(empty));
+    empty.Fence = 2;
+    fq_push(&q, &ops, &v, &empty);
+    b = fq_job(&c, 3);
+    fq_push(&q, &ops, &v, &b);
+    CHECK(c.starts == 1 && q.Running && v.completed == 0);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 2 && c.starts == 2);      /* 1, then the empty 2 in its turn */
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 3 && !q.Running && q.Count == 0 && fq_slots_busy(&c) == 0);
+
+    /* preemption with nothing running: answered at once */
+    count = 0;
+    nmq_preempt(&q, 100, n, &count);
+    fq_notes(&v, n, count);
+    CHECK(v.preempt_answers == 1 && v.last_preempt_fence == 100 && v.last_preempt_completed == 3);
+
+    /* preemption while a job runs: answered when it ends, the queued one
+     * handed back with its slot kept for the resubmission */
+    a = fq_job(&c, 4);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 5);
+    fq_push(&q, &ops, &v, &b);
+    count = 0;
+    nmq_preempt(&q, 101, n, &count);
+    CHECK(count == 0 && q.PreemptPending && q.Count == 1);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.preempt_answers == 2 && v.last_preempt_fence == 101 && v.last_preempt_completed == 4);
+    CHECK(!q.Running && q.Count == 0 && fq_slots_busy(&c) == 1);   /* b's */
+    b.Fence = 6;                                    /* resubmitted with a new fence */
+    fq_push(&q, &ops, &v, &b);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 6 && fq_slots_busy(&c) == 0);
+
+    /* an escaped job holds the core: nothing starts, a preemption is answered */
+    c.busy = 1;
+    a = fq_job(&c, 7);
+    fq_push(&q, &ops, &v, &a);
+    CHECK(!q.Running && q.Count == 1);
+    count = 0;
+    nmq_preempt(&q, 102, n, &count);
+    fq_notes(&v, n, count);
+    CHECK(v.preempt_answers == 3 && v.last_preempt_completed == 6 && q.Count == 0);
+    c.busy = 0;
+    a.Fence = 8;
+    fq_push(&q, &ops, &v, &a);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 8 && fq_slots_busy(&c) == 0);
+
+    /* a hang: the running job never ends, a preemption goes unanswered,
+     * the engine is reset. LastAbortedFenceId is the hung job's; the queued
+     * one is handed back and resubmitted; the aborted slot is free, and a
+     * late CancelCommand of the aborted buffer does not free the slot a new
+     * render took since */
+    a = fq_job(&c, 9);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 10);
+    fq_push(&q, &ops, &v, &b);
+    count = 0;
+    nmq_preempt(&q, 103, n, &count);
+    CHECK(count == 0);
+    fence = fq_reset(&q, &c, &ops, &v, 0);
+    CHECK(fence == 9 && q.LastCompleted == 9 && q.LastAborted == 9 && q.EngineResets == 1 && q.Aborted == 1);
+    CHECK(!q.PreemptPending && v.preempt_answers == 3 && fq_slots_busy(&c) == 1);
+    d = fq_job(&c, 0);                              /* a new render takes a's slot */
+    CHECK(d.Slot == a.Slot && d.SlotGen != a.SlotGen);
+    CHECK(!nm_slot_free(c.slots, NM_SLOTS, a.Slot, a.SlotGen));   /* the late cancel */
+    CHECK(fq_slots_busy(&c) == 2);
+    b.Fence = 11;
+    fq_push(&q, &ops, &v, &b);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 11);
+    d.Fence = 12;
+    fq_push(&q, &ops, &v, &d);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 12 && fq_slots_busy(&c) == 0);
+
+    /* a reset with nothing running (the job ended between dxgkrnl's look
+     * and the reset): LastAbortedFenceId is the last completed one */
+    fence = fq_reset(&q, &c, &ops, &v, 0);
+    CHECK(fence == 12 && q.Aborted == 1);
+
+    /* nothing starts while a reset is under way */
+    q.Resetting = 1;
+    gen = c.starts;
+    a = fq_job(&c, 13);
+    fq_push(&q, &ops, &v, &a);
+    CHECK(!q.Running && c.starts == gen);
+    count = 0;
+    nmq_reset_done(&q, &ops, n, &count);
+    CHECK(q.Running);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+
+    /* a fault with FaultReport 0 (M1): completes, the core is owed a reset,
+     * the next job runs */
+    a = fq_job(&c, 14);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 15);
+    fq_push(&q, &ops, &v, &b);
+    fq_end(&q, &c, &ops, &v, 0, 0);
+    CHECK(v.completed == 14 && q.NeedReset && q.Faulted == 1 && q.Running);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 15 && fq_slots_busy(&c) == 0);
+    q.NeedReset = 0;
+
+    /* a fault with FaultReport 1: DMA_FAULTED, the job held, nothing behind
+     * it starts, the reset aborts it */
+    a = fq_job(&c, 16);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 17);
+    fq_push(&q, &ops, &v, &b);
+    gen = c.starts;
+    fq_end(&q, &c, &ops, &v, 0, 1);
+    CHECK(v.faults == 1 && q.FaultHeld && q.Running && v.completed == 15 && c.starts == gen);
+    count = 0;
+    nmq_advance(&q, &ops, n, &count);
+    CHECK(c.starts == gen);
+    fence = fq_reset(&q, &c, &ops, &v, 0);
+    CHECK(fence == 16 && !q.FaultHeld && fq_slots_busy(&c) == 1);
+    b.Fence = 18;
+    fq_push(&q, &ops, &v, &b);
+    fq_end(&q, &c, &ops, &v, 1, 1);
+    CHECK(v.completed == 18 && fq_slots_busy(&c) == 0);
+
+    /* an adapter-wide reset: every submitted fence counts as done */
+    a = fq_job(&c, 19);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 20);
+    fq_push(&q, &ops, &v, &b);
+    (void)fq_reset(&q, &c, &ops, &v, 1);
+    CHECK(q.LastCompleted == 20 && q.AdapterResets == 1 && q.Count == 0 && !q.Running);
+    /* b was never resubmitted: dxgkrnl cancels it */
+    CHECK(nm_slot_free(c.slots, NM_SLOTS, b.Slot, b.SlotGen));
+    CHECK(fq_slots_busy(&c) == 0);
+
+    /* a full queue refuses */
+    for (fence = 0; fence < NMQ_DEPTH; fence++) {
+        memset(&empty, 0, sizeof(empty));
+        empty.TaskCount = 1;
+        empty.Ctx = &c;
+        empty.Fence = 30 + fence;
+        count = 0;
+        CHECK(nmq_push(&q, &empty, &ops, n, &count) == 0);
+    }
+    count = 0;
+    CHECK(nmq_push(&q, &empty, &ops, n, &count) == -1);
+
+    /* generations are never 0 and a slot frees once */
+    memset(&c, 0, sizeof(c));
+    c.gen = 0x7FFFFFFF;
+    CHECK(nm_slot_try(c.slots, NM_SLOTS, &c.gen, 0, &gen) == 0 && gen != 0);
+    CHECK(nm_slot_free(c.slots, NM_SLOTS, 0, gen) && !nm_slot_free(c.slots, NM_SLOTS, 0, gen));
+}
+
 int main(void)
 {
     test_job();
     test_priv();
     test_status();
     test_heap();
+    test_queue();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;
     }
-    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome and heaps OK\n");
+    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps and the M2 queue OK\n");
     return 0;
 }

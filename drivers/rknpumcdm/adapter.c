@@ -247,6 +247,11 @@ NmReadKnobs(
         A->CoreEngineType[n] = t < DXGK_ENGINE_TYPE_MAX ? t : DXGK_ENGINE_TYPE_OTHER;
     }
     A->NodePerfData = NmQueryParam(A, L"NodePerfData", 1) != 0;
+    /* M2 (command.c, the TDR section) */
+    A->FaultReport = NmQueryParam(A, L"FaultReport", 0) != 0;
+    A->ResetStrict = NmQueryParam(A, L"ResetEngineStrict", 0) != 0;
+    NmLog(A, L"KnobFaultReport", A->FaultReport);
+    NmLog(A, L"KnobResetEngineStrict", A->ResetStrict);
     NmLog(A, L"KnobEngineTypes", A->CoreEngineType[0] | A->CoreEngineType[1] << 8 | A->CoreEngineType[2] << 16);
     NmLog(A, L"KnobNodePerfData", A->NodePerfData);
 }
@@ -289,6 +294,7 @@ NmAddDevice(
     a->Npu.Soc = &NpuSocRk3588;
     for (n = 0; n < RKNPU_NUM_CORES; n++)
         KeInitializeSpinLock(&a->Npu.Core[n].IntLock);
+    NmQueueInit(a);
 
     /* Locks, Device Parameters, the IOMMU page directory: rknpu.sys's
      * device add, the same code */
@@ -586,7 +592,7 @@ NmCollectDiagnosticInfo(
         return STATUS_INVALID_PARAMETER;
     (VOID)RtlStringCbPrintfA(Arg->BucketingString, sizeof(Arg->BucketingString), "rknpumcdm_%u", (ULONG)NM_BUILD);
     (VOID)RtlStringCbPrintfA(Arg->DescriptionString, sizeof(Arg->DescriptionString),
-                             "rknpumcdm build %u, M1, WDDM 0x%x, type %u",
+                             "rknpumcdm build %u, M2, WDDM 0x%x, type %u",
                              (ULONG)NM_BUILD, (ULONG)NM_WDDM_VERSION, (ULONG)Arg->Type);
     Arg->BufferSizeOut = 0;
     return STATUS_SUCCESS;

@@ -850,7 +850,7 @@ static const char *render_init(struct rkx_kmt *k)
 
     if (!kmt.render_ok)
         return "this Windows lacks a D3DKMT thunk the Render path needs";
-    if (kmt_ioctl1(k, IOCTL_RKNPU_MCDM_INFO, NULL, 0, &mi, sizeof(mi), &got) || got < sizeof(mi))
+    if (kmt_ioctl1(k, IOCTL_RKNPU_MCDM_INFO, NULL, 0, &mi, sizeof(mi), &got) || got < RKNPU_MCDM_INFO_V1_SIZE)
         return "the driver is M0 (no MCDM_INFO)";
     if (mi.version < RKNPU_MCDM_VERSION || !(mi.caps & RKNPU_MCDM_CAP_RENDER))
         return "the driver offers no Render path (bypass mode, M6Iommu = 0?)";
