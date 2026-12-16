@@ -118,6 +118,8 @@ jobs:
           CHARSIU_RKNPU_M7SUBMIT=1 port/build/host/devtest
           RKNPU_FAKE_M7=1 CHARSIU_RKNPU_M7SUBMIT=1 port/build/host/devtest
           CHARSIU_RKNPU_FUSE=0 port/build/host/devtest
+          # one buffer: an older driver's 64 MiB in IOMMU mode is refused up front
+          RKNPU_FAKE_BO64=1 port/build/host/devtest
           CHARSIU_RKNPU_ASYNC=1 port/build/host/devtest
           CHARSIU_RKNPU_ASYNC=1 RKNPU_FAKE_M6=1 port/build/host/devtest
           # user-mode cache maintenance is the default where the probe allows it

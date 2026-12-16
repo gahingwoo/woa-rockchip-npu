@@ -402,7 +402,7 @@ NpuM2DeviceControl(
         o->bo_kib = (ULONG)(ctx->BoBytes / 1024);
         o->m4_version = RKNPU_M4_VERSION;
         o->copy_arena_bytes = RKNPU_COPY_ARENA_BYTES;
-        o->bo_max_kib = RKNPU_BO_MAX_SIZE / 1024;
+        o->bo_max_kib = (ULONG)(ctx->BoMaxSize / 1024);
         o->bo_max_total_kib = (ULONG)(ctx->BoMaxTotal / 1024);
         o->m6_version = RKNPU_M6_VERSION;
         o->mem_mode = ctx->Mmu.On ? RKNPU_MEM_IOMMU : RKNPU_MEM_BYPASS;

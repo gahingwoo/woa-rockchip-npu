@@ -275,8 +275,19 @@ NpuM3DeviceInit(
         Ctx->Mmu.On = FALSE;
     }
     Ctx->BoMaxTotal = Ctx->Mmu.On ? Ctx->Soc->BoMaxTotalIommu : RKNPU_BO_MAX_TOTAL;
-    RKNPU_LOG("memory: %s, %s buffers, at most %Iu MiB", Ctx->Mmu.On ? "IOMMU" : "bypass (M4)",
-              Ctx->CachedBos ? "cached" : "write-combined", Ctx->BoMaxTotal >> 20);
+    /*
+     * One buffer. Bypass mode needs it physically contiguous below 4 GiB,
+     * which is what the 64 MiB keeps findable. IOMMU mode maps pages from
+     * anywhere (MmAllocatePagesForMdlEx) through the NPU's own tables, so
+     * the only limits are the device total and the 32-bit IOVA window
+     * (NPU_IOVA_CHUNKS, 4 GiB less 1 MiB and the top chunk), which every
+     * BoMaxTotalIommu (1.5 GiB RK3576, 3 GiB RK3588) is well inside. A
+     * request the window cannot place contiguously fails in
+     * NpuMmuMapLocked with STATUS_INSUFFICIENT_RESOURCES.
+     */
+    Ctx->BoMaxSize = Ctx->Mmu.On ? Ctx->BoMaxTotal : RKNPU_BO_MAX_SIZE;
+    RKNPU_LOG("memory: %s, %s buffers, at most %Iu MiB, %Iu MiB in one", Ctx->Mmu.On ? "IOMMU" : "bypass (M4)",
+              Ctx->CachedBos ? "cached" : "write-combined", Ctx->BoMaxTotal >> 20, Ctx->BoMaxSize >> 20);
     return STATUS_SUCCESS;
 }
 
@@ -1098,7 +1109,7 @@ NpuBoCreate(
     status = NpuReqOut(Request, sizeof(*io), (PVOID *)&io, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    if (req.flags != 0 || req.size == 0 || req.size > RKNPU_BO_MAX_SIZE)
+    if (req.flags != 0 || req.size == 0 || req.size > Ctx->BoMaxSize)
         return STATUS_INVALID_PARAMETER;
     size = ((SIZE_T)req.size + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
 

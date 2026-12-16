@@ -781,6 +781,10 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
         /* the heaps are write-combined: device_rknpu.c then does no PREP/FINI */
         if (!r && *got >= offsetof(rknpu_info, bo_cached) + sizeof(unsigned int))
             ((rknpu_info *)out)->bo_cached = 0;
+        /* buffers come from the heaps here, at most RKNPU_BO_MAX_SIZE (r_create_bo) */
+        if (!r && *got >= offsetof(rknpu_info, bo_max_kib) + sizeof(unsigned int) &&
+            ((rknpu_info *)out)->bo_max_kib > (RKNPU_BO_MAX_SIZE >> 10))
+            ((rknpu_info *)out)->bo_max_kib = RKNPU_BO_MAX_SIZE >> 10;
         return r;
     case IOCTL_RKNPU_CREATE_BO:
         return r_create_bo(k, in, inlen, out, outlen, got);

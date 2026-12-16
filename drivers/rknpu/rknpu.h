@@ -344,6 +344,7 @@ typedef struct _DEVICE_CONTEXT {
     NPU_MMU         Mmu;
     BOOLEAN         CachedBos;      /* Device Parameters\M6CachedBos */
     SIZE_T          BoMaxTotal;     /* RKNPU_BO_MAX_TOTAL, or _IOMMU */
+    SIZE_T          BoMaxSize;      /* one buffer: RKNPU_BO_MAX_SIZE, or BoMaxTotal (IOMMU) */
     LIST_ENTRY      BoHash[RKNPU_BO_HASH];
 
     /* M7 */

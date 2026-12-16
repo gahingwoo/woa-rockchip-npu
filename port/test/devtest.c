@@ -14,6 +14,10 @@
  *     writes the PC block and one that writes a register charsiu never
  *     writes are each refused, and the device keeps working afterwards;
  *   - a buffer of another device is outside this one's buffers;
+ *   - one buffer above 64 MiB (Qwen3-0.6B's int8 output.weight on one core,
+ *     148 MiB) is made in IOMMU mode and refused, before any IOCTL, in
+ *     bypass mode (RKNPU_FAKE_M4=1) and by an older driver
+ *     (RKNPU_FAKE_BO64=1);
  *   - M7: FINI_BO rides on the next SUBMIT and PREP_BO on the WAIT (the
  *     model refuses a stream whose clean never arrived), or, with
  *     RKNPU_FAKE_UCACHE=1 (the probe allows it, and CHARSIU_RKNPU_UCACHE
@@ -157,6 +161,29 @@ int main(void)
 	CHECK(d0 && d1 && d2, "three devices open");
 	if (!d0 || !d1 || !d2)
 		return 1;
+	/* one buffer above 64 MiB: GET_INFO's bo_max_kib, not a fixed limit */
+	{
+		struct charsiu_bo w;
+		size_t sz = (size_t)151936 * 1024;     /* Qwen3-0.6B output.weight, int8 */
+		int small = getenv("RKNPU_FAKE_M4") || getenv("RKNPU_FAKE_BO64");
+
+		memset(&w, 0, sizeof(w));
+		r = charsiu_bo_alloc(d0, sz, &w);
+		if (small) {
+			CHECK(r == -E2BIG, "a 148 MiB buffer refused by a 64 MiB driver: %d", r);
+			CHECK(charsiu_bo_alloc(d0, (size_t)RKNPU_BO_MAX_SIZE, &w) == 0, "a 64 MiB buffer still");
+			charsiu_bo_free(d0, &w);
+		} else {
+			CHECK(r == 0 && w.map && w.size == sz, "a 148 MiB buffer: %d", r);
+			if (!r) {
+				((volatile unsigned char *)w.map)[sz - 1] = 0x5a;
+				CHECK(w.dma_address + sz <= 0x100000000ull, "inside the 32-bit NPU window");
+				charsiu_bo_free(d0, &w);
+			}
+		}
+		CHECK(charsiu_bo_alloc(d0, (size_t)4 << 30, &w) == -E2BIG, "a 4 GiB buffer refused");
+	}
+
 	CHECK(!mm_init(d0, &a, CHARSIU_INT8, CHARSIU_INT8, 4), "int8 matmul on device 0");
 	CHECK(!mm_init(d1, &b, CHARSIU_INT4, CHARSIU_FP16, 4), "w4a16 matmul on device 1");
 	CHECK(!mm_init(d2, &c, CHARSIU_FP16, CHARSIU_FP16, 4), "fp16 matmul on device 2");
