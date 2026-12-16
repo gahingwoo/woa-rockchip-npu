@@ -1,26 +1,44 @@
-# MCDM driver for the RK3588 NPU (M0)
+# MCDM driver for the RK3588 NPU (M1)
 
-Status: M0. Built by CI, **not board-tested**.
+Status: M1. Built by CI, **not board-tested**. M0 (the adapter, the escape
+tunnel) passed on the TaishanPi 4M on 2026-12-16.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only
 (MCDM) adapter. That is what Task Manager and DXCore list. It replaces
 `rknpu.sys` on `ACPI\RKCP3588` on build 26100 and later. The RK3576 boards
 and 23H2 keep `rknpu.sys`.
 
-What M0 does:
+What it does:
 
 - dxgkrnl starts the adapter: WDDM 2.6, `ComputeOnly`, physical addressing.
   It has three engines, `RK3588 NPU core 0..2`, plus a paging node.
 - The INF marks it as an NPU (`DXCoreAttributes` = the NPU hardware type).
-- charsiu runs unchanged. Every `rknpu.sys` IOCTL travels in one
-  `D3DKMTEscape`. charsiu picks the transport with
-  `CHARSIU_NPU_TRANSPORT=kmdf|mcdm|auto`, default `auto`.
-- Jobs do not go through dxgkrnl yet, so the Task Manager graph stays at 0%.
-  That comes in M1.
+- M1: NPU jobs go through the dxgkrnl scheduler, so the Task Manager NPU
+  graph moves. One job is one `D3DKMTRender` on the chosen core's node.
+  charsiu's buffers are pieces of heaps, VidMm allocations that the driver
+  maps into the NPU at fixed addresses. The job's result comes back
+  through a monitored fence and a status record. The layout is in
+  `include/rknpu_mcdm.h`.
+- Everything else (GET_INFO, RESET, the M0 path) still travels in
+  `D3DKMTEscape`. `CHARSIU_NPU_TRANSPORT` picks the path:
+
+  | Value | Path |
+  |---|---|
+  | `auto` (default) | `rknpu.sys` if it is there, otherwise as `mcdm` |
+  | `mcdm` | jobs through `D3DKMTRender`; an M0 driver keeps the escape |
+  | `mcdm-escape` | M0: everything through the escape, for A/B |
+  | `kmdf` | `rknpu.sys` only |
+
+  With `CHARSIU_RKNPU_STATS=1` the transport says which path it took and,
+  at exit, the average `D3DKMTRender` and wait times.
+
+M1 limits: an NPU fault or a hang ends the job with an error; the core is
+reset before the next job, or by dxgkrnl's engine reset (TDR). Preemption
+is at the job boundary. One process at a time, as before.
 
 ## What you need
 
-From one CI run of this repository's `mcdm` branch:
+From one CI run of this repository's `mcdm-m1` branch (`mcdm` for M0):
 
 - `rknpumcdm-arm64`: the driver, `signer.cer`, this file.
 - `charsiu-m7-arm64`: `npumcdmtest.exe`, `rk3588_gemm_test.exe`, `day-one.ps1`.
@@ -78,20 +96,43 @@ driver, then Browse, then Let me pick, then "Rockchip RK3588 NPU (MCDM)".
    The DXCore line says which hardware type Windows gave the adapter.
 
 3. Task Manager, Performance tab. Write down the label exactly: "NPU 0",
-   "GPU 1", or nothing. Also note the engine names and whether the graph is
-   flat. It should be flat at M0.
+   "GPU 1", or nothing. Also note the engine names. The graph is flat while
+   nothing runs.
 
-4. charsiu over the escape (the functional check):
+4. charsiu over the escape (the M0 check, still there for A/B):
 
    ```
-   set CHARSIU_NPU_TRANSPORT=mcdm
+   set CHARSIU_NPU_TRANSPORT=mcdm-escape
    C:\mcdm\rk3588_gemm_test.exe
    ```
 
-   Expect the control PASS and `18 of 18 shapes pass`. Then run `day-one.ps1`
-   as in [rk3588.md](rk3588.md), with `-Cores 3`. It uses `auto`, which finds
-   the MCDM adapter. Run `npumcdmtest.exe` again afterwards: each of the three
-   cores should show interrupts and completed jobs.
+   Expect the control PASS and `18 of 18 shapes pass`. The graph stays flat:
+   escaped jobs do not pass through dxgkrnl.
+
+5. M1, the Render path. `npumcdmtest.exe` should now also print
+   `MCDM_INFO: M1, Render path on`. Then, as administrator, with Task
+   Manager open on the NPU 0 page:
+
+   ```
+   C:\mcdm\npumcdmtest.exe burn 30
+   ```
+
+   Expect every round's bench line, `core 0/1/2 +N jobs` after each round,
+   and `RESULT: burn PASS`. Write down whether each engine graph
+   (`RK3588 NPU core 0/1/2`) moves while it runs. Then:
+
+   ```
+   set CHARSIU_NPU_TRANSPORT=mcdm
+   set CHARSIU_RKNPU_STATS=1
+   C:\mcdm\rk3588_gemm_test.exe
+   ```
+
+   Expect `jobs go through D3DKMTRender (M1)`, `18 of 18 shapes pass`, and a
+   last `rknpumcdm render:` line with the Render and wait times. Then the
+   same with `CHARSIU_NPU_TRANSPORT=mcdm-escape` for the escape times.
+   Then `day-one.ps1 -Cores 3` (it uses `auto`, so the Render path): the
+   logits fnv64 must be `9363d6e93c06e3ac` on the CPU and on the NPU.
+   `npumcdmtest.exe` afterwards shows the per-core counts.
 
 If step 1 shows Code 43, collect the `rknpumcdm` registry key: the first
 `QAI_*` with a non-zero value is the refusal. Also collect
@@ -120,8 +161,31 @@ reg add HKLM\OFF\ControlSet001\Services\rknpumcdm /v Start /t REG_DWORD /d 4 /f
 reg unload HKLM\OFF
 ```
 
+## Why the M0 SUBMIT took 2.4 ms
+
+The M0 board run showed SUBMIT at 2.43 ms, 2.06 ms of it in the `book`
+phase. That phase is the job record, a barrier, and the SUBMIT
+breadcrumb: six registry values under `Device Parameters`, then
+`ZwFlushKey`. The flush writes the SYSTEM hive to the eMMC. It is the only
+I/O in the phase. charsiu writes breadcrumbs for a device's first 16
+SUBMITs (`CHARSIU_RKNPU_CRUMBS`). `rk3588_gemm_test` opens one device and
+submits about 20 jobs in all, so most of its SUBMITs pay for the flush.
+A long run such as a Llama decode leaves the breadcrumbs off after 16, and
+there SUBMIT is about 0.1 ms. `rknpu.sys` runs the same code, so it pays
+the same on this test. To check, run `rk3588_gemm_test` over `mcdm-escape`
+with `set CHARSIU_RKNPU_CRUMBS=off`: `book` should drop to a few
+microseconds.
+
+The Render path writes no breadcrumbs. A refused stream, a fault or a
+timeout is still logged.
+
 ## Known open points
 
+- M1 on the board: whether VidMm maps the heaps the way maliwddm's
+  allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
+  `D3DKMTLock2` and the monitored fence signal work in physical mode, and
+  what a Render costs. If a heap cannot be made, the transport says so once
+  and stays on the escape path.
 - Microsoft's guidelines say MCDM needs virtual addressing. They also allow a
   "prototype" adapter with neither GpuMmu nor IoMmu. If 26300 refuses physical
   mode, step 1 shows it, and GpuMmu moves into M0.
@@ -133,8 +197,12 @@ reg unload HKLM\OFF
 - The "RK3576 NPU" performance counters register, but their manifest names
   `rknpu.sys`.
 
-How it is built: `drivers/rknpumcdm` holds the DDI shell. It follows
+How it is built: `drivers/rknpumcdm` holds the DDI shell and, from M1,
+the job queues (`command.c`). It follows
 maliwddm's (wddm-mali). The NPU core is `rknpu.sys`'s own `hw.c`, `m3.c`,
 `iommu.c` and `perf.c`, built a second time with `RKNPU_MCDM`
-(`drivers/rknpu/rknpu_os.h`). The escape layout is in
-`include/rknpu_escape.h`.
+(`drivers/rknpu/rknpu_os.h`). M1 adds pieces to those files that only the
+`RKNPU_MCDM` build compiles, so `rknpu.sys` is unchanged. The escape
+layout is in `include/rknpu_escape.h`, the Render path's in
+`include/rknpu_mcdm.h`, and the transport's heaps in `port/mcdm_heap.h`.
+`make -C port check` tests the parts that need no Windows.

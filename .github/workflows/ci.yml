@@ -356,7 +356,7 @@ jobs:
       - name: Build rknpu.sys, rknpumcdm.sys and rknputest.exe
         shell: pwsh
         run: |
-          # rknpumcdm (MCDM, M0) compiles rknpu.sys's core (hw.c, m3.c,
+          # rknpumcdm (MCDM, M1) compiles rknpu.sys's core (hw.c, m3.c,
           # iommu.c, perf.c) a second time with RKNPU_MCDM
           foreach ($proj in 'drivers/rknpu/rknpu.vcxproj', 'drivers/rknpumcdm/rknpumcdm.vcxproj', 'tools/rknputest/rknputest.vcxproj') {
             Write-Host "== $proj"
@@ -410,7 +410,7 @@ jobs:
           $files = @((Join-Path $drv 'rknpu.cat'), (Join-Path $out 'rknputest.exe'))
           & $st sign /fd sha256 /f $pfx /p $pfxPw $files
           if ($LASTEXITCODE) { throw "signtool failed: $LASTEXITCODE" }
-          # rknpumcdm (MCDM, M0, docs/mcdm.md): its own package, the same
+          # rknpumcdm (MCDM, M1, docs/mcdm.md): its own package, the same
           # throwaway certificate
           $mout = Join-Path $env:RUNNER_TEMP 'rknpumcdm'
           $mdrv = Join-Path $mout 'rknpumcdm'
@@ -483,7 +483,7 @@ jobs:
           path: ${{ env.STAGE }}
           if-no-files-found: error
 
-      - name: Upload the MCDM driver (M0, not board-tested)
+      - name: Upload the MCDM driver (M1, not board-tested)
         uses: actions/upload-artifact@v4
         with:
           name: rknpumcdm-arm64
