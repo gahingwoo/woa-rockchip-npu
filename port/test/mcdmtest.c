@@ -293,6 +293,14 @@ static void test_heap(void)
     CHECK(f.dropped == 1);
     CHECK(mcdm_free(&h, h2) == -ENOENT);
 
+    /* Qwen3-0.6B's int8 output.weight on one core (151936 x 1024): one heap
+     * of its own, within what the driver takes as one heap */
+    CHECK(mcdm_alloc(&h, 151936ull * 1024, &h2) == 0);
+    b = mcdm_find(&h, h2);
+    CHECK(b && h.heaps[b->chunk].own && h.heaps[b->chunk].size <= RKNPU_MCDM_HEAP_MAX);
+    CHECK(mcdm_free(&h, h2) == 0);
+    CHECK(f.dropped == 2);
+
     /* freed neighbours merge back into one range */
     CHECK(mcdm_alloc(&h, 8192, &h2) == 0 && mcdm_alloc(&h, 8192, &h3) == 0);
     used = h.heaps[0].used;

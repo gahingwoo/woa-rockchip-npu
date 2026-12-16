@@ -42,6 +42,9 @@
 
 #define ST_PENDING          0x00000103L
 
+/* One buffer on the Render path: one heap, the most the driver accepts. */
+#define RKX_MCDM_BO_MAX     ((unsigned int)RKNPU_MCDM_HEAP_MAX)
+
 /* One core's context: its node, command buffer and lists, and its fence. */
 struct kmt_node {
     KMT_HANDLE ctx;                     /* 0: not made yet */
@@ -458,7 +461,7 @@ static int r_create_bo(struct rkx_kmt *k, const void *in, unsigned int inlen, vo
     if (inlen < sizeof(c) || outlen < sizeof(c))
         return -EINVAL;
     memcpy(&c, in, sizeof(c));
-    if (c.size == 0 || c.size > RKNPU_BO_MAX_SIZE || c.flags != 0)
+    if (c.size == 0 || c.size > RKX_MCDM_BO_MAX || c.flags != 0)
         return -EINVAL;
     AcquireSRWLockExclusive(&k->lock);
     r = status_ensure(k);
@@ -781,6 +784,11 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
         /* the heaps are write-combined: device_rknpu.c then does no PREP/FINI */
         if (!r && *got >= offsetof(rknpu_info, bo_cached) + sizeof(unsigned int))
             ((rknpu_info *)out)->bo_cached = 0;
+        /* buffers come from the heaps here, at most RKX_MCDM_BO_MAX (r_create_bo):
+         * a buffer over MCDM_HEAP_CHUNK is a heap of its own, as large as the
+         * driver takes one (Qwen3-0.6B's int8 output.weight is 148 MiB) */
+        if (!r && *got >= offsetof(rknpu_info, bo_max_kib) + sizeof(unsigned int))
+            ((rknpu_info *)out)->bo_max_kib = RKX_MCDM_BO_MAX >> 10;
         return r;
     case IOCTL_RKNPU_CREATE_BO:
         return r_create_bo(k, in, inlen, out, outlen, got);

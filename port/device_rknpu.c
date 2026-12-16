@@ -150,6 +150,7 @@ struct charsiu_device {
 	/* M6 */
 	int cached;                     /* the driver's buffers are cached: PREP/FINI do work */
 	unsigned mem_mode;              /* RKNPU_MEM_*, from GET_INFO */
+	size_t bo_max;                  /* one buffer, bytes: GET_INFO's bo_max_kib */
 	unsigned long preps, finis;
 	unsigned long long sync_us;
 
@@ -612,6 +613,9 @@ static struct charsiu_device *open_dev(const char *path)
 	/* M6: an M4 driver leaves these 0, which is M4's model */
 	dev->mem_mode = info.m6_version ? info.mem_mode : RKNPU_MEM_BYPASS;
 	dev->cached = info.m6_version && info.bo_cached;
+	/* M4 on: 64 MiB in bypass mode and from drivers before rknpu-bigbuf,
+	 * the device total in IOMMU mode from then on (rknpu_ioctl.h) */
+	dev->bo_max = info.bo_max_kib ? (size_t)info.bo_max_kib << 10 : RKNPU_BO_MAX_SIZE;
 	/* M7: an M6 driver leaves m7_version 0 and refuses the new flags */
 	dev->m7 = info.m6_version && info.m7_version >= RKNPU_M7_VERSION;
 	/* M8: an M7 driver leaves m8_version 0 and would refuse the flag */
@@ -717,9 +721,9 @@ int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo 
 
 	if (!dev || !bo || !size)
 		return -EINVAL;
-	if (size > RKNPU_BO_MAX_SIZE) {
-		fprintf(stderr, "charsiu: a %.1f MiB buffer is over rknpu.sys's %u MiB limit\n",
-			size / 1048576.0, RKNPU_BO_MAX_SIZE >> 20);
+	if (size > dev->bo_max || size > 0xFFFFFFFFu) {
+		fprintf(stderr, "charsiu: a %.1f MiB buffer is over rknpu.sys's %zu MiB limit\n",
+			size / 1048576.0, dev->bo_max >> 20);
 		return -E2BIG;
 	}
 	memset(&cb, 0, sizeof(cb));
