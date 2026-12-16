@@ -204,7 +204,7 @@ jobs:
           chmod +x "$out"/linux/*
           cp port/build/win/*.exe "$out/"
           cp docs/use.md docs/dev/testing.md docs/dev/performance.md tools/m4/*.ps1 tools/m4/*.sh tools/m6/*.ps1 external/charsiu/tests/corpus/long.txt "$out/"
-          cp tools/m7/m7-bench.ps1 tools/charsiu-perf/cp-bench.ps1 tools/rk3588/day-one.ps1 docs/rk3588.md "$out/"
+          cp tools/m7/m7-bench.ps1 tools/charsiu-perf/cp-bench.ps1 tools/rk3588/day-one.ps1 docs/rk3588.md docs/mcdm.md "$out/"
           cp LICENSE "$out/LICENSE.txt"
           cp port/libm/LICENSE.optimized-routines "$out/"
           git -C external/charsiu rev-parse HEAD > "$out/charsiu-commit.txt"
@@ -340,6 +340,8 @@ jobs:
             "$kits\Include\$ver\km\wdm.h",
             "$kits\Include\wdf\kmdf\1.31\wdf.h",
             "$kits\Lib\$ver\km\arm64\ntoskrnl.lib",
+            "$kits\Lib\$ver\km\arm64\displib.lib",
+            "$kits\Include\$ver\km\dispmprt.h",
             "$kits\bin\$ver\x86\inf2cat.exe",
             "$kits\bin\$ver\x86\signtool.exe",
             "$kits\bin\$ver\x64\ctrpp.exe"
@@ -351,10 +353,12 @@ jobs:
           }
           Write-Host "Using WDK $ver."
 
-      - name: Build rknpu.sys and rknputest.exe
+      - name: Build rknpu.sys, rknpumcdm.sys and rknputest.exe
         shell: pwsh
         run: |
-          foreach ($proj in 'drivers/rknpu/rknpu.vcxproj', 'tools/rknputest/rknputest.vcxproj') {
+          # rknpumcdm (MCDM, M0) compiles rknpu.sys's core (hw.c, m3.c,
+          # iommu.c, perf.c) a second time with RKNPU_MCDM
+          foreach ($proj in 'drivers/rknpu/rknpu.vcxproj', 'drivers/rknpumcdm/rknpumcdm.vcxproj', 'tools/rknputest/rknputest.vcxproj') {
             Write-Host "== $proj"
             msbuild $proj /p:Configuration=Release /p:Platform=ARM64 `
                     /p:WindowsTargetPlatformVersion=$env:WDK_VERSION `
@@ -406,6 +410,42 @@ jobs:
           $files = @((Join-Path $drv 'rknpu.cat'), (Join-Path $out 'rknputest.exe'))
           & $st sign /fd sha256 /f $pfx /p $pfxPw $files
           if ($LASTEXITCODE) { throw "signtool failed: $LASTEXITCODE" }
+          # rknpumcdm (MCDM, M0, docs/mcdm.md): its own package, the same
+          # throwaway certificate
+          $mout = Join-Path $env:RUNNER_TEMP 'rknpumcdm'
+          $mdrv = Join-Path $mout 'rknpumcdm'
+          New-Item -ItemType Directory -Force -Path $mdrv | Out-Null
+          $mpkg = 'drivers\rknpumcdm\ARM64\Release\rknpumcdm'
+          foreach ($f in 'rknpumcdm.sys', 'rknpumcdm.inf') {
+            $p = Join-Path $mpkg $f
+            if (-not (Test-Path $p)) { throw "missing $p" }
+            Copy-Item $p $mdrv -Force
+          }
+          Copy-Item drivers\rknpumcdm\ARM64\Release\rknpumcdm.pdb $mdrv -ErrorAction SilentlyContinue
+          # the INF's models are 10.0...26100 only: 10_GE (24H2) is the catalog's OS
+          & $st sign /fd sha256 /f $pfx /p $pfxPw (Join-Path $mdrv 'rknpumcdm.sys')
+          if ($LASTEXITCODE) { throw "signtool failed for rknpumcdm.sys" }
+          & $i2c /driver:"$mdrv" /os:10_GE_ARM64 /verbose
+          if ($LASTEXITCODE) { & $i2c /? | Select-String -Pattern 'ARM64'; throw "inf2cat failed for rknpumcdm: $LASTEXITCODE" }
+          & $st sign /fd sha256 /f $pfx /p $pfxPw (Join-Path $mdrv 'rknpumcdm.cat')
+          if ($LASTEXITCODE) { throw "signtool failed for rknpumcdm.cat" }
+          foreach ($sig in Get-AuthenticodeSignature -FilePath @((Join-Path $mdrv 'rknpumcdm.sys'), (Join-Path $mdrv 'rknpumcdm.cat'))) {
+            Write-Host ("   {0,-14} {1}" -f $sig.Status, (Split-Path $sig.Path -Leaf))
+            if ($sig.Status -eq 'NotSigned') { throw "$($sig.Path) came out unsigned" }
+          }
+          # a WDDM miniport reaches dxgkrnl through displib (\Device\DxgKrnl)
+          # and must not link KMDF: the shared core is plain WDM there
+          $msys = [System.IO.File]::ReadAllBytes((Join-Path $mdrv 'rknpumcdm.sys'))
+          $mtxt = [System.Text.Encoding]::ASCII.GetString($msys)
+          $mwtxt = [System.Text.Encoding]::Unicode.GetString($msys)
+          if (-not $mwtxt.Contains('\Device\DxgKrnl')) { Write-Host '::warning::no \Device\DxgKrnl string in rknpumcdm.sys (displib)' }
+          if ($mtxt.Contains('WDFLDR.SYS') -or $mtxt.Contains('Wdf01000')) { throw 'rknpumcdm.sys links KMDF' }
+          Export-Certificate -Cert $cert -FilePath (Join-Path $mout 'signer.cer') | Out-Null
+          Copy-Item docs\mcdm.md $mout -Force
+          $mdv = Select-String -Path (Join-Path $mdrv 'rknpumcdm.inf') -Pattern '^DriverVer' | Select-Object -First 1
+          Write-Host "::notice::rknpumcdm $($mdv.Line)"
+          "MSTAGE=$mout" >> $env:GITHUB_ENV
+
           Remove-Item $pfx -Force
 
           # A signature is present; whether it chains to a root is the
@@ -441,6 +481,13 @@ jobs:
         with:
           name: rknpu-m7-arm64
           path: ${{ env.STAGE }}
+          if-no-files-found: error
+
+      - name: Upload the MCDM driver (M0, not board-tested)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rknpumcdm-arm64
+          path: ${{ env.MSTAGE }}
           if-no-files-found: error
 
       - name: Upload the driver package
