@@ -158,9 +158,18 @@ NpuReadClocks(
 }
 
 /*
- * FALSE only when the PMU and CRU were read and say the NPU is not powered
- * or not clocked: then no NPU register may be read. Without the PMU and CRU
- * the driver relies on _STA, which reported the device only when it was.
+ * FALSE when the registers are not mapped, or when the PMU and CRU were
+ * read and say the NPU is not powered or not clocked: then no NPU register
+ * may be read. Without the PMU and CRU the driver relies on _STA, which
+ * reported the device only when it was.
+ *
+ * Not mapped: after EvtReleaseHardware (rknpumcdm: its stop) the window,
+ * the PMU and the CRU are all unmapped, and device cleanup still frees the
+ * copy arenas and any buffers, each through NpuMmuUnmapLocked and its
+ * ZapLines. With the PMU gone this used to answer TRUE and ZapLines read
+ * MMU STATUS through a NULL window: 0x7E in rknpu.sys on every remove,
+ * restart or driver switch after a job had run (M6 on). Nothing needs
+ * zapping then; the next start turns paging on, which zaps the whole TLB.
  */
 BOOLEAN
 NpuSafeToRead(
@@ -169,6 +178,8 @@ NpuSafeToRead(
 {
     rknpu_clock_info c;
 
+    if (!Ctx->Regs)
+        return FALSE;
     if (!NpuReadClocks(Ctx, &c))
         return TRUE;
     return NpuDomainsOn(Ctx->Soc, &c);
@@ -188,6 +199,8 @@ NpuSafeToReadFast(
     rknpu_clock_info c;
     ULONG i;
 
+    if (!Ctx->Regs)
+        return FALSE;           /* unmapped: NpuSafeToRead */
     if (!Ctx->Pmu || !Ctx->Cru)
         return TRUE;
     RtlZeroMemory(&c, sizeof(c));
