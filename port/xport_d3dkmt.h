@@ -163,6 +163,162 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
     return RKX_WAIT_TIMEOUT;
 }
 
+/* ---- M3: the Render path's switches, the queue sweep, the stage times */
+
+#include <stdlib.h>
+
+/*
+ * The environment, read once a process:
+ *
+ *   CHARSIU_MCDM_FAST     1: the three below at their M3 values (queue 4,
+ *                         lazy signal, auto spin); each still overrides
+ *   CHARSIU_MCDM_QUEUE    1..RKX_MCDM_QUEUE_MAX SUBMITs outstanding a device
+ *                         (rkx_queue_depth); default 1, the M2 behaviour
+ *   CHARSIU_MCDM_SIGNAL   always (default): the fence signal follows every
+ *                         Render; lazy: only when a WAIT has to sleep (one
+ *                         D3DKMT call less a job whose status is seen on the
+ *                         spin; the signal still follows the job, since a
+ *                         context runs in order)
+ *   CHARSIU_MCDM_SPIN_US  how long WAIT spins on the status before it
+ *                         sleeps: a number (default 200) or auto (about the
+ *                         device's recent job time, RKX_MCDM_SPIN_MIN to
+ *                         RKX_MCDM_SPIN_MAX)
+ */
+#define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
+#define RKX_MCDM_SPIN_DEF   200u
+#define RKX_MCDM_SPIN_MIN   200u
+#define RKX_MCDM_SPIN_MAX   3000u
+#define RKX_MCDM_SPIN_AUTO  0xFFFFFFFFu
+
+struct rkx_mcdm_cfg {
+    unsigned int queue;             /* 1 .. RKX_MCDM_QUEUE_MAX */
+    int lazy_signal;
+    unsigned int spin_us;           /* or RKX_MCDM_SPIN_AUTO */
+};
+
+static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const char *signal, const char *spin,
+                                   struct rkx_mcdm_cfg *c)
+{
+    int f = fast && *fast && strcmp(fast, "0") != 0;
+    long q;
+
+    c->queue = f ? RKX_MCDM_QUEUE_MAX : 1;
+    c->lazy_signal = f;
+    c->spin_us = f ? RKX_MCDM_SPIN_AUTO : RKX_MCDM_SPIN_DEF;
+    if (queue && *queue) {
+        q = atol(queue);
+        c->queue = q < 1 ? 1 : q > (long)RKX_MCDM_QUEUE_MAX ? RKX_MCDM_QUEUE_MAX : (unsigned int)q;
+    }
+    if (signal && !strcmp(signal, "lazy"))
+        c->lazy_signal = 1;
+    else if (signal && !strcmp(signal, "always"))
+        c->lazy_signal = 0;
+    if (spin && !strcmp(spin, "auto"))
+        c->spin_us = RKX_MCDM_SPIN_AUTO;
+    else if (spin && *spin)
+        c->spin_us = (unsigned int)(atol(spin) < 0 ? 0 : atol(spin) > 100000 ? 100000 : atol(spin));
+}
+
+/* The spin of one WAIT: the setting, or for auto a quarter more than the
+ * device's recent job time (submit to seen), within the bounds. */
+static inline unsigned int rkx_mcdm_spin(unsigned int setting, unsigned long long recent_us)
+{
+    unsigned long long s;
+
+    if (setting != RKX_MCDM_SPIN_AUTO)
+        return setting;
+    s = recent_us + recent_us / 4 + 50;
+    return s < RKX_MCDM_SPIN_MIN ? RKX_MCDM_SPIN_MIN : s > RKX_MCDM_SPIN_MAX ? RKX_MCDM_SPIN_MAX : (unsigned int)s;
+}
+
+/* An exponential average over about 8 jobs; 0 is no sample yet. */
+static inline unsigned long long rkx_mcdm_ewma(unsigned long long avg, unsigned long long x)
+{
+    return avg ? (avg * 7 + x) / 8 : x;
+}
+
+/* A job between its Render and its WAIT, by status slot. */
+struct rkx_pend {
+    unsigned long long seq;         /* 0: free */
+    unsigned int core;
+    unsigned int render_us;         /* the D3DKMTRender call */
+    unsigned long long fence;       /* the fence value that follows it; 0: not signalled yet */
+    unsigned long long t0;          /* when the Render call began (us) */
+};
+
+/*
+ * Job `seq` of core `core` is done, so every older job of that core is too:
+ * one context a core, and dxgkrnl runs a context's jobs in order. Those
+ * that were never waited for (CHARSIU_MCDM_QUEUE) are released here, and
+ * their status read, so a failure among them is not lost: the index of the
+ * first slot whose job failed, or -1. *norecord counts those whose status
+ * is not there (the job ran; the driver could not write it).
+ */
+static inline int rkx_mcdm_sweep(struct rkx_pend *p, const rknpu_mcdm_status *recs, unsigned int n,
+                                 unsigned int core, unsigned long long seq, unsigned int *swept,
+                                 unsigned int *norecord)
+{
+    unsigned long long first = 0;
+    unsigned int i;
+    int bad = -1;
+
+    for (i = 0; i < n; i++) {
+        if (p[i].seq == 0 || p[i].seq >= seq || p[i].core != core)
+            continue;
+        if (recs[i].seq != p[i].seq)
+            (*norecord)++;
+        else if (recs[i].result != RKNPU_JOB_DONE && (bad < 0 || p[i].seq < first)) {
+            bad = (int)i;
+            first = p[i].seq;
+        }
+        (*swept)++;
+        p[i].seq = 0;
+    }
+    return bad;
+}
+
+/*
+ * Where a job's time went, summed over jobs (CHARSIU_RKNPU_STATS). From
+ * the caller: the D3DKMTRender call, and from its start to the status seen.
+ * From the driver's status (RKNPU_MCDM_CAP_STAGES): its Render work, its
+ * Render's return to SubmitCommand (dxgkrnl's scheduler), SubmitCommand to
+ * the start, and the NPU itself. What is left of the total is the end of
+ * the job to this thread seeing it, plus the fence signal and the
+ * runtime's own part of the Render call.
+ */
+struct rkx_mcdm_stages {
+    unsigned long long jobs, staged;    /* jobs, and those with the driver's stage times */
+    unsigned long long render_call, total, hw, queue, drv_render, sched;
+};
+
+static inline void rkx_mcdm_stage_add(struct rkx_mcdm_stages *s, const rknpu_mcdm_status *r,
+                                      unsigned int render_call_us, unsigned long long total_us)
+{
+    s->jobs++;
+    s->render_call += render_call_us;
+    s->total += total_us;
+    s->hw += r->hw_us;
+    s->queue += r->queue_us;
+    if (r->render_us || r->sched_us) {
+        s->staged++;
+        s->drv_render += r->render_us;
+        s->sched += r->sched_us;
+    }
+}
+
+/* What is not accounted for, in us a job (0 if nothing is). */
+static inline double rkx_mcdm_stage_rest(const struct rkx_mcdm_stages *s)
+{
+    double rest;
+
+    if (!s->jobs)
+        return 0.0;
+    rest = ((double)s->total - (double)s->render_call - (double)s->hw - (double)s->queue) / (double)s->jobs;
+    if (s->staged)
+        rest -= (double)s->sched / (double)s->staged;
+    return rest;
+}
+
 #ifdef _WIN32
 struct rkx_kmt;
 
@@ -172,6 +328,8 @@ struct rkx_kmt;
 struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render);
 /* 1 if jobs on this handle go through D3DKMTRender */
 int rkx_kmt_render(const struct rkx_kmt *k);
+/* rknpu_xport.h rkx_queue_depth: CHARSIU_MCDM_QUEUE on the Render path, else 1 */
+unsigned int rkx_kmt_queue_depth(const struct rkx_kmt *k);
 void rkx_kmt_close(struct rkx_kmt *k);
 int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
                   void *out, unsigned int outlen, unsigned int *got);

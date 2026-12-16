@@ -152,6 +152,11 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 	return 0;
 }
 
+unsigned int rkx_queue_depth(struct rkx *x)
+{
+	return x && x->k ? rkx_kmt_queue_depth(x->k) : 1;
+}
+
 void rkx_pause(unsigned int us)
 {
 	if (us < 1000)

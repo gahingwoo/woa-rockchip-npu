@@ -124,6 +124,11 @@ jobs:
           RKNPU_FAKE_UCACHE=1 port/build/host/devtest
           RKNPU_FAKE_UCACHE=1 CHARSIU_RKNPU_UCACHE=0 port/build/host/devtest
           CHARSIU_RKNPU_ASYNC=1 RKNPU_FAKE_UCACHE=1 port/build/host/devtest
+          # MCDM M3: a device's SUBMITs queued in order (CHARSIU_MCDM_QUEUE),
+          # alone and with the SUBMIT threads; cached buffers never queue
+          RKNPU_FAKE_M4=1 RKNPU_FAKE_QUEUE=4 port/build/host/devtest
+          RKNPU_FAKE_M4=1 RKNPU_FAKE_QUEUE=4 CHARSIU_RKNPU_ASYNC=1 port/build/host/devtest
+          RKNPU_FAKE_QUEUE=4 port/build/host/devtest
       - name: Wording
         run: |
           # No en or em dashes, and the project's wording rule for public files.

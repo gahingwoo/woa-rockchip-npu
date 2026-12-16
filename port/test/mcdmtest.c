@@ -1151,6 +1151,81 @@ static void test_temp(void)
     CHECK(nm_temp_deci_c(1, 125000) == 1250);
 }
 
+/* ---- M3: the Render path's switches, the queue sweep, the stage times */
+
+static void test_m3(void)
+{
+    struct rkx_mcdm_cfg c;
+    struct rkx_pend p[MCDM_STATUS_SLOTS];
+    static rknpu_mcdm_status recs[MCDM_STATUS_SLOTS];
+    struct rkx_mcdm_stages st;
+    unsigned int swept = 0, norec = 0, i;
+    int bad;
+
+    /* defaults are M2's; FAST turns all three on; each overrides */
+    rkx_mcdm_cfg_of(NULL, NULL, NULL, NULL, &c);
+    CHECK(c.queue == 1 && !c.lazy_signal && c.spin_us == RKX_MCDM_SPIN_DEF);
+    rkx_mcdm_cfg_of("0", "", "", "", &c);
+    CHECK(c.queue == 1 && !c.lazy_signal && c.spin_us == RKX_MCDM_SPIN_DEF);
+    rkx_mcdm_cfg_of("1", NULL, NULL, NULL, &c);
+    CHECK(c.queue == RKX_MCDM_QUEUE_MAX && c.lazy_signal && c.spin_us == RKX_MCDM_SPIN_AUTO);
+    rkx_mcdm_cfg_of("1", "2", "always", "500", &c);
+    CHECK(c.queue == 2 && !c.lazy_signal && c.spin_us == 500);
+    rkx_mcdm_cfg_of(NULL, "99", "lazy", "auto", &c);
+    CHECK(c.queue == RKX_MCDM_QUEUE_MAX && c.lazy_signal && c.spin_us == RKX_MCDM_SPIN_AUTO);
+    rkx_mcdm_cfg_of(NULL, "0", "bogus", "-5", &c);
+    CHECK(c.queue == 1 && !c.lazy_signal && c.spin_us == 0);
+    /* the queue never outruns the driver's stream slots a context */
+    CHECK(RKX_MCDM_QUEUE_MAX <= NM_SLOTS);
+
+    /* auto spin: bounded, about the recent job time */
+    CHECK(rkx_mcdm_spin(300, 5000) == 300);
+    CHECK(rkx_mcdm_spin(RKX_MCDM_SPIN_AUTO, 0) == RKX_MCDM_SPIN_MIN);
+    CHECK(rkx_mcdm_spin(RKX_MCDM_SPIN_AUTO, 800) == 1050);
+    CHECK(rkx_mcdm_spin(RKX_MCDM_SPIN_AUTO, 100000) == RKX_MCDM_SPIN_MAX);
+    CHECK(rkx_mcdm_ewma(0, 640) == 640 && rkx_mcdm_ewma(640, 1440) == 740);
+
+    /* the sweep: jobs 10..13 on core 1 and 11 on core 2; WAIT for 13 */
+    memset(p, 0, sizeof(p));
+    memset(recs, 0, sizeof(recs));
+    for (i = 10; i <= 13; i++) {
+        unsigned int s = mcdm_status_slot(i);
+
+        p[s].seq = i;
+        p[s].core = 1;
+        recs[s].seq = i;
+        recs[s].result = RKNPU_JOB_DONE;
+    }
+    p[mcdm_status_slot(20)].seq = 20;           /* a later job of core 1: not swept */
+    p[mcdm_status_slot(20)].core = 1;
+    p[mcdm_status_slot(9)].seq = 9;             /* an older job of core 2: not swept */
+    p[mcdm_status_slot(9)].core = 2;
+    recs[mcdm_status_slot(11)].result = RKNPU_JOB_MMU_FAULT;
+    recs[mcdm_status_slot(12)].result = RKNPU_JOB_DMA_ERROR;
+    recs[mcdm_status_slot(10)].seq = 0;         /* never written */
+    bad = rkx_mcdm_sweep(p, recs, MCDM_STATUS_SLOTS, 1, 13, &swept, &norec);
+    CHECK(bad == (int)mcdm_status_slot(11));    /* the first failure, not the last */
+    CHECK(swept == 3 && norec == 1);
+    CHECK(p[mcdm_status_slot(10)].seq == 0 && p[mcdm_status_slot(12)].seq == 0);
+    CHECK(p[mcdm_status_slot(13)].seq == 13 && p[mcdm_status_slot(20)].seq == 20 && p[mcdm_status_slot(9)].seq == 9);
+    swept = norec = 0;
+    CHECK(rkx_mcdm_sweep(p, recs, MCDM_STATUS_SLOTS, 1, 13, &swept, &norec) == -1 && swept == 0);
+
+    /* the stage times */
+    memset(&st, 0, sizeof(st));
+    memset(&recs[0], 0, sizeof(recs[0]));
+    recs[0].hw_us = 400;
+    recs[0].queue_us = 20;
+    rkx_mcdm_stage_add(&st, &recs[0], 60, 600);        /* an older driver: no stage times */
+    recs[0].render_us = 30;
+    recs[0].sched_us = 50;
+    rkx_mcdm_stage_add(&st, &recs[0], 80, 700);
+    CHECK(st.jobs == 2 && st.staged == 1 && st.drv_render == 30 && st.sched == 50);
+    /* (1300 - 140 - 800 - 40) / 2 - 50 */
+    CHECK(rkx_mcdm_stage_rest(&st) > 109.9 && rkx_mcdm_stage_rest(&st) < 110.1);
+    CHECK(offsetof(rknpu_mcdm_status, render_us) == 56 && offsetof(rknpu_mcdm_status, sched_us) == 60);
+}
+
 int main(void)
 {
     test_job();
@@ -1160,10 +1235,11 @@ int main(void)
     test_queue();
     test_paging();
     test_temp();
+    test_m3();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;
     }
-    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue, the paging node and the temperature OK\n");
+    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue, the paging node, the temperature and M3's queue and stages OK\n");
     return 0;
 }

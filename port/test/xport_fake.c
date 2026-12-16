@@ -32,6 +32,10 @@
  *                        IOMMU mode with cached buffers
  *   RKNPU_FAKE_M6        1: answer as the M6 driver (no RKNPU_SUBMIT_CLEAN,
  *                        RKNPU_WAIT_PREP or RKNPU_WAIT_LEAN)
+ *   RKNPU_FAKE_QUEUE     N > 1: rkx_queue_depth says N, and a SUBMIT behind the
+ *                        same handle's running job is taken, in order (the
+ *                        earlier one ends first), as rknpumcdm's Render path
+ *                        queues a context's jobs (MCDM M3); default 1
  *
  * M6: a cached buffer counts the PREP_BO and FINI_BO it gets, and SUBMIT
  * refuses (-EIO, logged) a job whose stream buffer was written through its
@@ -100,6 +104,8 @@ static unsigned long long n_prep, n_fini, n_unfini, n_overlap, n_cbuf_wait;
 static unsigned long long n_clean, n_wprep;     /* M7: FINIs a SUBMIT did, PREPs a WAIT did */
 static unsigned long long n_ufini, n_uprep;     /* M7: the same done by the caller (UCACHE) */
 static int m4, m6, m7;          /* m7: answer as the M7 driver (no M8) */
+static unsigned fake_queue = 1;  /* RKNPU_FAKE_QUEUE */
+static unsigned long long n_queued;
 static unsigned soc = 0x3576u, ncores = 2;      /* RKNPU_FAKE_SOC */
 static const rknpu_rc_rules *rules = &rknpu_rc_rules_rk3576;
 static unsigned dst_reg = RKNPU_RC_DPU_DST_ADDR;
@@ -131,6 +137,8 @@ static void init(void)
 	m4 = getenv("RKNPU_FAKE_M4") != NULL;
 	m6 = m4 || getenv("RKNPU_FAKE_M6") != NULL;
 	m7 = m6 || getenv("RKNPU_FAKE_M7") != NULL;
+	e = getenv("RKNPU_FAKE_QUEUE");
+	fake_queue = e && atoi(e) > 1 ? (unsigned)atoi(e) : 1;
 	e = getenv("RKNPU_FAKE_SOC");
 	if (e && !strcmp(e, "3588")) {
 		soc = RKNPU_SOC_RK3588;
@@ -247,7 +255,10 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 		    in->tasks[i].regcmd_count > RKNPU_MAX_REGCMD)
 			return -EINVAL;
 	j = &core_job[in->core];
-	if (j->active) {
+	if (j->active && fake_queue > 1 && j->owner == x) {
+		n_queued++;             /* M3: behind its own job, which ends first */
+		j->active = 0;
+	} else if (j->active) {
 		n_busy++;
 		return -EBUSY;
 	}
@@ -629,6 +640,22 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 	}
 	pthread_mutex_unlock(&lk);
 	return r;
+}
+
+unsigned int rkx_queue_depth(struct rkx *x)
+{
+	(void)x;
+	pthread_mutex_lock(&lk);
+	init();
+	pthread_mutex_unlock(&lk);
+	return fake_queue;
+}
+
+/* M3: WAIT IOCTLs so far, and SUBMITs taken behind the same handle's job */
+void rkx_fake_queue_counts(unsigned long long *waits, unsigned long long *queued)
+{
+	*waits = n_wait;
+	*queued = n_queued;
 }
 
 void rkx_pause(unsigned int us)

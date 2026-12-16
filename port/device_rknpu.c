@@ -83,6 +83,15 @@
  *                         in the write-combined arena): the control for
  *                         what M8 changed. With CHARSIU_RKNPU_STATS=1 the
  *                         close prints the driver's split of a SUBMIT
+ *   CHARSIU_MCDM_QUEUE    MCDM M3, default 1 (CHARSIU_MCDM_FAST=1: 4): on
+ *                         the Render path, up to this many SUBMITs of a
+ *                         device go before it waits for the last one. A
+ *                         device's jobs all go to its core's context,
+ *                         which dxgkrnl runs in order, so a job of more
+ *                         than RKNPU_MAX_TASKS tasks is queued whole and
+ *                         the last WAIT covers every chunk (the transport
+ *                         reports a failure among them). rknpu.sys and
+ *                         the escape path stay at 1 (rkx_queue_depth)
  *   CHARSIU_RKNPU_ASYNC   M7, default 0: 1 makes each device's SUBMIT IOCTL on
  *                         a thread of its own, so a call's two SUBMITs
  *                         overlap (see async_main)
@@ -134,6 +143,9 @@ struct charsiu_device {
 	pthread_mutex_t lock;
 
 	int pending;                    /* a SUBMIT not yet waited for */
+	unsigned inflight;              /* MCDM M3: SUBMITs since the last WAIT (seq is the last) */
+	unsigned qmax;                  /* rkx_queue_depth: at most this many before a WAIT */
+	unsigned long queued, inflight_peak;
 	unsigned long long seq;
 	unsigned core;
 	int last_err;                   /* the last job's failure, reported once */
@@ -333,6 +345,7 @@ static int dev_wait_prep(struct charsiu_device *dev, unsigned ms, unsigned prep,
 	}
 done:
 	dev->pending = 0;
+	dev->inflight = 0;
 	if (r) {
 		fprintf(stderr, "charsiu: rknpu WAIT failed (%d) for job %llu on core %u\n",
 			r, dev->seq, dev->core);
@@ -623,6 +636,11 @@ static struct charsiu_device *open_dev(const char *path)
 	dev->m7path = dev->m8 && env_long("CHARSIU_RKNPU_M7SUBMIT", 0) != 0;
 	dev->fuse = dev->m7 && dev->cached && env_long("CHARSIU_RKNPU_FUSE", 1) != 0;
 	dev->ucache = dev->cached && env_long("CHARSIU_RKNPU_UCACHE", 1) != 0 && rkx_dc_usable();
+	/* MCDM M3: the Render path may queue a device's jobs (CHARSIU_MCDM_QUEUE);
+	 * cached buffers would need a FINI per job that a queue cannot defer */
+	dev->qmax = dev->cached ? 1 : rkx_queue_depth(x);
+	if (dev->qmax < 1)
+		dev->qmax = 1;
 	pthread_mutex_init(&dev->lock, NULL);
 	pthread_mutex_lock(&open_lock);
 	dev->index = dev_count++;
@@ -684,6 +702,10 @@ void charsiu_close(struct charsiu_device *dev)
 				(double)dev->late_us / (dev->wait_timed - dev->wait_slept) : 0.0,
 			dev->deferred, dev->cleaned_by_submit, dev->defer_full, dev->prepped_by_wait,
 			dev->uc_ops, dev->uc_us / 1e3, dev->async_n);
+	if (env_long("CHARSIU_RKNPU_STATS", 0) && dev->qmax > 1)
+		fprintf(stderr, "charsiu rknpu dev %u queue: up to %u SUBMITs before a WAIT (CHARSIU_MCDM_QUEUE), "
+			"%lu went behind one still running, %lu at most at once\n", dev->index, dev->qmax,
+			dev->queued, dev->inflight_peak);
 	if (env_long("CHARSIU_RKNPU_STATS", 0))
 		fprintf(stderr, "charsiu rknpu dev %u buffers: %lu allocated, CREATE_BO %.1f ms "
 			"(%.0f us each), MAP_BO %.1f ms (%.0f us each)\n", dev->index, dev->allocs,
@@ -991,6 +1013,14 @@ static int submit_chunk(struct charsiu_device *dev, rknpu_submit_m7_in *m7)
 		}
 		if (r != -EBUSY)
 			break;
+		/* M3: with this device's jobs queued, the next one must go behind
+		 * them on the same core, so a busy answer means wait for them */
+		if (dev->pending && dev->qmax > 1) {
+			r = dev_wait(dev, DEV_WAIT_MS);
+			if (r)
+				break;
+			continue;
+		}
 		/* another handle's job on that core; try the other cores, then wait */
 		dev->busy++;
 		if (++try % dev->ncores)
@@ -1028,7 +1058,11 @@ static int submit_chunk(struct charsiu_device *dev, rknpu_submit_m7_in *m7)
 			r == -EBUSY ? ", every core stayed busy" : "");
 		return r;
 	}
+	if (dev->pending)
+		dev->queued++;
 	dev->pending = 1;
+	if (++dev->inflight > dev->inflight_peak)
+		dev->inflight_peak = dev->inflight;
 	dev->seq = outp->seqno;
 	dev->core = outp->core;
 	dev->chunks++;
@@ -1192,10 +1226,13 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 	if (r)
 		goto out;
 	dev->submits++;
-	/* rocket would queue behind the entity's last job; here it runs after it */
-	r = dev_wait(dev, DEV_WAIT_MS);
-	if (r)
-		goto out;
+	/* rocket would queue behind the entity's last job; here it runs after
+	 * it, unless the transport queues it in order (M3, rkx_queue_depth) */
+	if (dev->inflight >= dev->qmax) {
+		r = dev_wait(dev, DEV_WAIT_MS);
+		if (r)
+			goto out;
+	}
 	memset(&m7, 0, sizeof(m7));
 	take_defer(dev, &m7);
 	for (i = 0; i < job_count; i++) {
@@ -1213,7 +1250,7 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 			}
 			if (inp->task_count == RKNPU_MAX_TASKS || bytes + b > RKNPU_COPY_ARENA_BYTES) {
 				r = submit_chunk(dev, &m7);
-				if (!r)
+				if (!r && dev->inflight >= dev->qmax)
 					r = dev_wait(dev, DEV_WAIT_MS);
 				if (r)
 					goto out;

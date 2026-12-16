@@ -62,13 +62,6 @@ struct kmt_node {
     HANDLE event;
 };
 
-/* A job in flight, by status slot. */
-struct kmt_pending {
-    unsigned long long seq;             /* 0: free */
-    unsigned int core;
-    UINT64 fence;
-};
-
 struct rkx_kmt {
     KMT_HANDLE adapter;
     KMT_HANDLE device;
@@ -84,10 +77,13 @@ struct rkx_kmt {
     unsigned int status_npu;
     struct kmt_node node[RKNPU_NUM_CORES];
     unsigned long long seq;
-    struct kmt_pending pend[MCDM_STATUS_SLOTS];
+    struct rkx_pend pend[MCDM_STATUS_SLOTS];
+    unsigned long long recent_us;       /* M3: the jobs' Render to status seen, averaged (spin auto) */
     /* CHARSIU_RKNPU_STATS */
     unsigned long long renders, render_us, signal_us, waits, wait_us, spun, slept, timeouts, norecord;
     unsigned long long heaps_made, retries;
+    unsigned long long signals, swept, swept_failed, deepest;   /* M3 */
+    struct rkx_mcdm_stages stages;
 };
 
 static KMT_THUNKS kmt;
@@ -102,6 +98,20 @@ static BOOL CALLBACK kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void)param;
     (void)ctx;
     kmt_resolve_all(&kmt);
+    return TRUE;
+}
+
+/* M3: CHARSIU_MCDM_FAST, _QUEUE, _SIGNAL, _SPIN_US (xport_d3dkmt.h), read once */
+static struct rkx_mcdm_cfg cfg;
+static INIT_ONCE cfg_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once;
+    (void)param;
+    (void)ctx;
+    rkx_mcdm_cfg_of(getenv("CHARSIU_MCDM_FAST"), getenv("CHARSIU_MCDM_QUEUE"), getenv("CHARSIU_MCDM_SIGNAL"),
+                    getenv("CHARSIU_MCDM_SPIN_US"), &cfg);
     return TRUE;
 }
 
@@ -533,7 +543,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     KMT_SIGNALFROMGPU sg;
     KMT_HANDLE heaps[MCDM_HEAPS_MAX];
     unsigned int nheaps, i, slot, try, len;
-    unsigned long long seq, t0 = 0, t1 = 0;
+    unsigned long long seq, t0 = 0, t1 = 0, nout;
     UINT64 val;
     LONG st = 0;
     int r = 0;
@@ -614,7 +624,9 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     k->renders++;
     k->render_us += t1 - t0;
     val = 0;
-    if (!d->no_signal) {
+    /* lazy (M3): no signal now; a WAIT that has to sleep asks for one, and
+     * it still comes after this job (r_wait, signal_now) */
+    if (!d->no_signal && !cfg.lazy_signal) {
         val = d->fence_value + 1;
         memset(&sg, 0, sizeof(sg));
         sg.hContext = d->ctx;
@@ -631,10 +643,17 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
             d->fence_value = val;
         }
         k->signal_us += now_us() - t1;
+        k->signals++;
     }
     k->pend[slot].seq = seq;
     k->pend[slot].core = s.core;
     k->pend[slot].fence = val;
+    k->pend[slot].t0 = t0;
+    k->pend[slot].render_us = (unsigned int)(t1 - t0);
+    for (i = 0, nout = 0; i < MCDM_STATUS_SLOTS; i++)
+        nout += k->pend[i].seq != 0;
+    if (nout > k->deepest)
+        k->deepest = nout;
     ReleaseSRWLockExclusive(&k->lock);
 
     memset(&o, 0, sizeof(o));
@@ -651,27 +670,70 @@ static int status_ready(struct rkx_kmt *k, unsigned int slot, unsigned long long
     return *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) == seq;
 }
 
+/*
+ * M3, CHARSIU_MCDM_SIGNAL=lazy: the fence signal for a job that went
+ * without one, at the WAIT that has to sleep for it. The signal is queued
+ * on the job's context behind everything rendered there, so it passes once
+ * the job is done. Its value, or 0 if there is none (WAIT then polls).
+ */
+static UINT64 signal_now(struct rkx_kmt *k, unsigned int slot, unsigned long long seq)
+{
+    struct kmt_node *d;
+    KMT_SIGNALFROMGPU sg;
+    UINT64 val = 0;
+    unsigned long long t = now_us();
+    LONG st;
+
+    AcquireSRWLockExclusive(&k->lock);
+    if (k->pend[slot].seq != seq) {
+        ReleaseSRWLockExclusive(&k->lock);
+        return 0;
+    }
+    if (k->pend[slot].fence) {
+        val = k->pend[slot].fence;      /* another WAIT asked first */
+        ReleaseSRWLockExclusive(&k->lock);
+        return val;
+    }
+    d = &k->node[k->pend[slot].core];
+    if (d->ctx && !d->no_signal && d->fence) {
+        val = d->fence_value + 1;
+        memset(&sg, 0, sizeof(sg));
+        sg.hContext = d->ctx;
+        sg.ObjectCount = 1;
+        sg.ObjectHandleArray = &d->fence;
+        sg.u.MonitoredFenceValueArray = &val;
+        st = kmt.SignalSynchronizationObjectFromGpu(&sg);
+        if (st < 0) {
+            fprintf(stderr, "charsiu: rknpumcdm: D3DKMTSignalSynchronizationObjectFromGpu 0x%08lx: WAIT polls\n",
+                    (unsigned long)st);
+            d->no_signal = 1;
+            val = 0;
+        } else {
+            d->fence_value = val;
+            k->pend[slot].fence = val;
+            k->signals++;
+            k->signal_us += now_us() - t;
+        }
+    }
+    ReleaseSRWLockExclusive(&k->lock);
+    return val;
+}
+
 static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
                   unsigned int *got)
 {
-    static long spin_us = -1;
     rknpu_wait_in w;
     rknpu_wait_out o;
     rknpu_mcdm_status rec;
-    struct kmt_pending p;
+    struct rkx_pend p;
     struct kmt_node *d;
-    unsigned int slot, ms;
+    unsigned int slot, ms, spin_us, swept = 0, norec = 0;
     unsigned long long t0 = now_us(), el;
-    int done, slept = 0, timedout = 0;
+    int done, slept = 0, timedout = 0, bad;
 
     if (inlen < sizeof(w) || outlen < sizeof(o))
         return -EINVAL;
     memcpy(&w, in, sizeof(w));
-    if (spin_us < 0) {
-        const char *e = getenv("CHARSIU_MCDM_SPIN_US");
-
-        spin_us = e ? atol(e) : 200;
-    }
     slot = mcdm_status_slot(w.seqno);
     AcquireSRWLockShared(&k->lock);
     p = k->pend[slot];
@@ -692,13 +754,17 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     ms = w.timeout_ms ? w.timeout_ms : RKNPU_WAIT_DEFAULT_MS;
     if (ms > RKNPU_WAIT_MAX_MS)
         ms = RKNPU_WAIT_MAX_MS;
-    /* a short spin on the status, then sleep on the fence */
+    /* a short spin on the status (M3: auto, about the recent job time),
+     * then sleep on the fence */
+    spin_us = rkx_mcdm_spin(cfg.spin_us, k->recent_us);
     while (!done && now_us() - t0 < (unsigned long long)spin_us) {
         YieldProcessor();
         done = status_ready(k, slot, w.seqno);
     }
     if (done)
         k->spun++;
+    if (!done && !p.fence && !d->no_signal)
+        p.fence = signal_now(k, slot, w.seqno);
     if (!done && p.fence && d->fence_cpu && *d->fence_cpu < p.fence && d->event) {
         KMT_WAITFROMCPU wf;
         LONG st;
@@ -738,6 +804,8 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     switch (rkx_mcdm_wait_outcome(rec.seq, w.seqno, d->fence_cpu ? *d->fence_cpu : 0, p.fence, timedout)) {
     case RKX_WAIT_DONE:
         rknpu_mcdm_status_to_wait(&rec, &o);
+        rkx_mcdm_stage_add(&k->stages, &rec, p.render_us, now_us() - p.t0);
+        k->recent_us = rkx_mcdm_ewma(k->recent_us, now_us() - p.t0);
         break;
     case RKX_WAIT_NORECORD:
         /* finished (the fence says so) with no status: the driver could not
@@ -759,8 +827,28 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     k->waits++;
     k->wait_us += o.wait_us;
     AcquireSRWLockExclusive(&k->lock);
-    if (k->pend[slot].seq == w.seqno && o.result != RKNPU_JOB_TIMEOUT)
-        k->pend[slot].seq = 0;
+    if (o.result != RKNPU_JOB_TIMEOUT) {
+        /* M3: the older jobs of this core that were never waited for are
+         * done too; the first of them that failed is this WAIT's answer */
+        bad = rkx_mcdm_sweep(k->pend, (const rknpu_mcdm_status *)k->status_cpu, MCDM_STATUS_SLOTS, p.core,
+                             w.seqno, &swept, &norec);
+        k->swept += swept;
+        k->norecord += norec;
+        if (bad >= 0) {
+            memcpy(&rec, (const void *)(k->status_cpu + (unsigned int)bad * sizeof(rknpu_mcdm_status)),
+                   sizeof(rec));
+            if (o.result == RKNPU_JOB_DONE) {
+                unsigned int wait_us = o.wait_us, flags = o.m7_flags;
+
+                rknpu_mcdm_status_to_wait(&rec, &o);
+                o.wait_us = wait_us;
+                o.m7_flags = flags;
+            }
+            k->swept_failed++;
+        }
+        if (k->pend[slot].seq == w.seqno)
+            k->pend[slot].seq = 0;
+    }
     ReleaseSRWLockExclusive(&k->lock);
 out:
     memcpy(out, &o, sizeof(o));
@@ -901,6 +989,7 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
     LONG st;
 
     (void)InitOnceExecuteOnce(&kmt_once, kmt_init, NULL, NULL);
+    (void)InitOnceExecuteOnce(&cfg_once, cfg_init, NULL, NULL);
     if (!kmt.ok) {
         *err = -ENOSYS;
         if (!quiet)
@@ -955,8 +1044,14 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
 
         if (why && !said++)
             fprintf(stderr, "charsiu: rknpumcdm: jobs go by escape, not D3DKMTRender: %s\n", why);
-        else if (!why && stats_on() && !said++)
-            fprintf(stderr, "charsiu: rknpumcdm: jobs go through D3DKMTRender (M1)\n");
+        else if (!why && stats_on() && !said++) {
+            char sp[24] = "auto";
+
+            if (cfg.spin_us != RKX_MCDM_SPIN_AUTO)
+                snprintf(sp, sizeof(sp), "%u us", cfg.spin_us);
+            fprintf(stderr, "charsiu: rknpumcdm: jobs go through D3DKMTRender (M1); M3: queue %u a device, "
+                    "signal %s, spin %s\n", cfg.queue, cfg.lazy_signal ? "lazy" : "always", sp);
+        }
     }
     return k;
 }
@@ -978,6 +1073,19 @@ void rkx_kmt_close(struct rkx_kmt *k)
                     k->renders ? (double)k->signal_us / k->renders : 0.0, k->waits,
                     k->waits ? (double)k->wait_us / k->waits : 0.0, k->spun, k->slept, k->timeouts,
                     k->norecord, k->heaps_made, (double)k->heap.total / 1048576.0, k->retries);
+        if (stats_on() && k->stages.jobs) {
+            const struct rkx_mcdm_stages *s = &k->stages;
+            double n = (double)s->jobs, ns = s->staged ? (double)s->staged : 1.0;
+
+            /* M3: where a job's time goes, us a job (xport_d3dkmt.h) */
+            fprintf(stderr, "charsiu: rknpumcdm stages: %llu jobs, us a job: Render call %.1f (driver %.1f), "
+                    "Render to SubmitCommand %.1f, queued %.1f, NPU %.1f, the rest %.1f; Render to seen %.1f, "
+                    "of it overhead %.1f; %llu signals, %llu older jobs released by a later WAIT (%llu failed), "
+                    "deepest %llu\n",
+                    s->jobs, s->render_call / n, s->drv_render / ns, s->sched / ns, s->queue / n, s->hw / n,
+                    rkx_mcdm_stage_rest(s), s->total / n, (s->total - s->hw) / n, k->signals, k->swept,
+                    k->swept_failed, k->deepest);
+        }
         for (n = 0; n < RKNPU_NUM_CORES; n++)
             node_free(k, &k->node[n]);
         mcdm_heap_fini(&k->heap);
@@ -1005,4 +1113,9 @@ int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned
 int rkx_kmt_render(const struct rkx_kmt *k)
 {
     return k && k->render;
+}
+
+unsigned int rkx_kmt_queue_depth(const struct rkx_kmt *k)
+{
+    return k && k->render ? cfg.queue : 1;
 }

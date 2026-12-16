@@ -19,6 +19,9 @@
  *     RKNPU_FAKE_UCACHE=1 (the probe allows it, and CHARSIU_RKNPU_UCACHE
  *     defaults to 1), both happen in the caller; RKNPU_FAKE_M6=1 is the M6
  *     driver, one IOCTL each;
+ *   - MCDM M3, RKNPU_FAKE_QUEUE=4 with RKNPU_FAKE_M4=1 (write-combined, as
+ *     the Render path's heaps): the chunks of one job go without a WAIT
+ *     between them and one WAIT covers them all; without it, one each;
  *   - M7, CHARSIU_RKNPU_ASYNC=1: the same work through the SUBMIT threads,
  *     and a refused stream fails the next PREP and every later SUBMIT
  *     (the busy-core, refusal and shared-CBUF steps above need a
@@ -49,6 +52,7 @@ void rkx_fake_sync_counts(unsigned long long *preps, unsigned long long *finis,
 void rkx_fake_cbuf_counts(unsigned long long *overlaps, unsigned long long *waits);
 void rkx_fake_m7_counts(unsigned long long *cleans, unsigned long long *wait_preps,
 			unsigned long long *ufinis, unsigned long long *upreps);
+void rkx_fake_queue_counts(unsigned long long *waits, unsigned long long *queued);
 
 static int failures;
 
@@ -150,6 +154,11 @@ int main(void)
 	unsigned i;
 	int r;
 	int async = getenv("CHARSIU_RKNPU_ASYNC") && atoi(getenv("CHARSIU_RKNPU_ASYNC"));
+	/* M3: the device queues only where its buffers need no FINI per job;
+	 * the counts below are for a depth of 4 (CHARSIU_MCDM_FAST) */
+	int queue = getenv("RKNPU_FAKE_QUEUE") && atoi(getenv("RKNPU_FAKE_QUEUE")) >= 4 &&
+		    getenv("RKNPU_FAKE_M4");
+	unsigned long long w0, w1, q0, q1;
 
 	d0 = charsiu_open(NULL);
 	d1 = charsiu_open(NULL);
@@ -163,11 +172,16 @@ int main(void)
 
 	/* 100 tasks: 64 + 36 */
 	rkx_fake_counts(&s0, &busy0, &ref0, &maxt);
+	rkx_fake_queue_counts(&w0, &q0);
 	r = submit_n(d0, &a, 100, 4096, 0);
 	CHECK(r == 0, "100 tasks submit: %d", r);
 	CHECK(charsiu_bo_prep(d0, &a.out, 1000000000) == 0, "wait for them");
 	rkx_fake_counts(&s1, &busy1, &ref1, &maxt);
+	rkx_fake_queue_counts(&w1, &q1);
 	CHECK(s1 - s0 == 2 && maxt == RKNPU_MAX_TASKS, "100 tasks went as %llu SUBMITs, max %llu tasks", s1 - s0, maxt);
+	CHECK(w1 - w0 == (queue ? 1u : 2u) && q1 - q0 == (queue ? 1u : 0u) && busy1 == busy0,
+	      "100 tasks: %llu WAITs, %llu queued, %llu busy (want %u, %u, 0)", w1 - w0, q1 - q0,
+	      busy1 - busy0, queue ? 1 : 2, queue ? 1 : 0);
 
 	/* charsiu 0.2's charsiu_bo_poll: -EBUSY while the job runs (the fake
 	 * says RUNNING to the first POLL of a job), then 0 with the buffer
@@ -188,11 +202,26 @@ int main(void)
 	 * them and their zero padding, which passes the check */
 	CHECK(!mm_init(d0, &big, CHARSIU_INT8, CHARSIU_INT8, 64), "a 256 KiB stream buffer");
 	rkx_fake_counts(&s0, &busy0, &ref0, &maxt);
+	rkx_fake_queue_counts(&w0, &q0);
 	r = submit_n(d0, &big, 20, 32768, 4096);
 	CHECK(r == 0, "20 long streams: %d", r);
 	charsiu_bo_prep(d0, &big.out, 1000000000);
 	rkx_fake_counts(&s1, &busy1, &ref1, &maxt);
+	rkx_fake_queue_counts(&w1, &q1);
 	CHECK(s1 - s0 == 3, "20 streams of 32 KiB went as %llu SUBMITs (want 3)", s1 - s0);
+	CHECK(w1 - w0 == (queue ? 1u : 3u), "20 long streams: %llu WAITs (want %u)", w1 - w0, queue ? 1 : 3);
+
+	/* M3: two calls in a row, then one PREP: queued, one WAIT; then a
+	 * fifth SUBMIT past the depth of 4 waits first */
+	if (queue && !async) {
+		rkx_fake_queue_counts(&w0, &q0);
+		for (i = 0; i < 5; i++)
+			CHECK(submit_n(d0, &a, 1, 4096, 0) == 0, "queued call %u", i);
+		CHECK(charsiu_bo_prep(d0, &a.out, 1000000000) == 0, "the queued calls' WAIT");
+		rkx_fake_queue_counts(&w1, &q1);
+		CHECK(w1 - w0 == 2 && q1 - q0 == 3, "5 calls at depth 4: %llu WAITs, %llu queued (want 2, 3)",
+		      w1 - w0, q1 - q0);
+	}
 	mm_free(d0, &big);
 
 	/* device 2 prefers core 0, which device 0 holds: it takes core 1 */

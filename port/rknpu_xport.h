@@ -35,6 +35,17 @@ void rkx_close(struct rkx *x);
 int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inlen,
               void *out, unsigned int outlen, unsigned int *got);
 
+/*
+ * MCDM M3: how many of this handle's SUBMITs may be outstanding before the
+ * device layer waits for the last one. 1 (KMDF, the escape path, and the
+ * Render path by default): wait before every SUBMIT, as always. More only
+ * where the transport runs a handle's jobs in the order they were
+ * submitted, one after the other, so that waiting for the last one is
+ * waiting for all of them (the Render path: one context a core, which
+ * dxgkrnl runs in order; CHARSIU_MCDM_QUEUE).
+ */
+unsigned int rkx_queue_depth(struct rkx *x);
+
 /* Sleep about `us` microseconds, or just yield the CPU for 0. */
 void rkx_pause(unsigned int us);
 
