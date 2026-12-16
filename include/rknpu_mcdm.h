@@ -70,7 +70,7 @@
  * RKNPU_MCDM_INFO_V2_SIZE (RKNPU_MCDM_CAP_TDR). */
 #define RKNPU_MCDM_INFO_V1_SIZE 176u
 #define RKNPU_MCDM_INFO_V2_SIZE 384u
-#define RKNPU_MCDM_INFO_V3_SIZE 400u    /* and the temperature (RKNPU_MCDM_CAP_TEMP) */
+#define RKNPU_MCDM_INFO_V3_SIZE 424u    /* the temperature (RKNPU_MCDM_CAP_TEMP), engine status asks */
 typedef struct rknpu_mcdm_info {
     unsigned int version;               /* RKNPU_MCDM_VERSION */
     unsigned int caps;                  /* RKNPU_MCDM_CAP_* */
@@ -136,6 +136,9 @@ typedef struct rknpu_mcdm_info {
     unsigned int temp_code;             /* the raw data word */
     unsigned int temp_state;            /* RKNPU_MCDM_TEMP_* */
     unsigned int temp_reads;            /* readings so far (Task Manager's included) */
+    /* QueryEngineStatus per core node: asked, answered "not responsive" */
+    unsigned int status_asks[RKNPU_NUM_CORES];
+    unsigned int unresponsive[RKNPU_NUM_CORES];
 } rknpu_mcdm_info;
 
 /* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */

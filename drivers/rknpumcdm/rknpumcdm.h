@@ -150,6 +150,9 @@ typedef struct _NM_NODE {
     volatile LONG ResetFails;       /* core resets whose _DSM failed */
     volatile LONG LastResetStatus;  /* NTSTATUS of the last core reset */
     volatile LONG LastResetUs;      /* and how long it took */
+    LONGLONG ProgressQpc;           /* the running job's start or last finished task (core's lock) */
+    ULONG ProgressTasks;
+    volatile LONG StatusAsks, Unresponsive;     /* QueryEngineStatus, and its answers of 0 */
 } NM_NODE;
 
 struct _NM_ADAPTER {

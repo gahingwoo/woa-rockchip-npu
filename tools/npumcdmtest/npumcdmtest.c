@@ -204,6 +204,9 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     printf("  adapter: ResetFromTimeout %u, RestartFromTimeout %u, cancels %u, paging-node preemptions %u; "
            "switches FaultReport %u, ResetEngineStrict %u\n", mi.adapter_resets, mi.adapter_restarts, mi.cancels,
            mi.paging_preempts, mi.fault_report, mi.reset_strict);
+    if (got >= RKNPU_MCDM_INFO_V3_SIZE)
+        printf("  QueryEngineStatus: asked %u/%u/%u, not responsive %u/%u/%u\n", mi.status_asks[0],
+               mi.status_asks[1], mi.status_asks[2], mi.unresponsive[0], mi.unresponsive[1], mi.unresponsive[2]);
     print_temp(adapter, &mi, got);
 }
 
@@ -1147,6 +1150,9 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
     }
     printf("  adapter: ResetFromTimeout +%u, RestartFromTimeout +%u\n", m1.adapter_resets - m0.adapter_resets,
            m1.adapter_restarts - m0.adapter_restarts);
+    if (got0 >= RKNPU_MCDM_INFO_V3_SIZE && got1 >= RKNPU_MCDM_INFO_V3_SIZE)
+        printf("  core %u: QueryEngineStatus +%u, answered not responsive +%u\n", core,
+               m1.status_asks[core] - m0.status_asks[core], m1.unresponsive[core] - m0.unresponsive[core]);
     if (m1.adapter_resets != m0.adapter_resets)
         bad++;
     printf("hang: dxgkrnl's events of the last 5 minutes (System log, Display and DxgKrnl):\n");

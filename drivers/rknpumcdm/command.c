@@ -923,6 +923,8 @@ NmQStart(
     NM_ADAPTER *a = (NM_ADAPTER *)Drv;
 
     H->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    a->Node[N].ProgressQpc = H->StartQpc;
+    a->Node[N].ProgressTasks = 0;
     NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
                           H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc);
 }
@@ -990,6 +992,12 @@ NmNodeIsrLocked(
     CORE_JOB *j = &core->Job;
     unsigned int count = 0;
 
+    /* a task finished (NpuIsrCore started the next): progress, for
+     * NmQueryEngineStatus */
+    if (q->S.Running && j->TasksDone != q->ProgressTasks) {
+        q->ProgressTasks = j->TasksDone;
+        q->ProgressQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    }
     if (q->S.Running && !q->S.FaultHeld && !j->InFlight && j->CompletePending) {
         NmWriteStatus(A, N, nmq_head(&q->S), j);
         j->CompletePending = FALSE;     /* ours: the escape's DPC work does not apply */
@@ -1512,14 +1520,43 @@ NmResetEngine(
     return STATUS_SUCCESS;
 }
 
+/*
+ * "Making progress": an idle node is; a node whose job finished a task in
+ * the last NM_PROGRESS_MS is; a job held after a fault, or one that has
+ * finished no task for that long, is not (an RKNPU task takes micro- to
+ * milliseconds). Answering 1 always, as M1 did, tells dxgkrnl a stalled
+ * core is still working. PASSIVE_LEVEL.
+ */
+#define NM_PROGRESS_MS          1000u
+
 NTSTATUS APIENTRY
 NmQueryEngineStatus(
     IN_CONST_HANDLE hAdapter,
     DXGKARG_QUERYENGINESTATUS *Arg
     )
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    Arg->EngineStatus.Responsive = 1;
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+    NM_NODE *q;
+    CORE_STATE *core;
+    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+    BOOLEAN responsive = TRUE;
+
+    Arg->EngineStatus.Value = 0;
+    if (Arg->NodeOrdinal >= NM_CORE_NODES) {
+        Arg->EngineStatus.Responsive = 1;
+        return Arg->NodeOrdinal < NM_NODES ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    }
+    q = &a->Node[Arg->NodeOrdinal];
+    core = &a->Npu.Core[Arg->NodeOrdinal];
+    NpuIntLock(core);
+    if (q->S.Running && (q->S.FaultHeld ||
+                         NmQpcToUs(a, now - q->ProgressQpc) > NM_PROGRESS_MS * 1000u))
+        responsive = FALSE;
+    NpuIntUnlock(core);
+    InterlockedIncrement(&q->StatusAsks);
+    if (!responsive)
+        InterlockedIncrement(&q->Unresponsive);
+    Arg->EngineStatus.Responsive = responsive ? 1 : 0;
     return STATUS_SUCCESS;
 }
 
@@ -1578,6 +1615,8 @@ NmMcdmInfo(
         Info->last_submitted[n] = q->S.LastSubmitted;
         Info->last_reset_status[n] = (unsigned int)q->LastResetStatus;
         Info->last_reset_us[n] = (unsigned int)q->LastResetUs;
+        Info->status_asks[n] = (unsigned int)q->StatusAsks;
+        Info->unresponsive[n] = (unsigned int)q->Unresponsive;
     }
     Info->adapter_resets = (unsigned int)A->AdapterResets;
     Info->adapter_restarts = (unsigned int)A->AdapterRestarts;
