@@ -14,8 +14,9 @@
 #define RKNPU_DRV_H
 
 #include <ntifs.h>     /* includes ntddk.h */
-#include <wdf.h>
 #include <intrin.h>
+
+#include "rknpu_os.h"   /* WDF in rknpu.sys, plain WDM in rknpumcdm.sys */
 
 #include "rknpu_ioctl.h"
 #include "rknpu_regcmd.h"
@@ -166,7 +167,7 @@ typedef struct _NPU_BO {
     BOOLEAN         IovaMapped;     /* M6: in the page table (iommu.c) */
     PVOID           UserVa;         /* the caller's mapping, or NULL */
     PEPROCESS       Process;        /* referenced while UserVa is set */
-    WDFFILEOBJECT   Owner;
+    NPU_OWNER       Owner;
 } NPU_BO, *PNPU_BO;
 
 #define RKNPU_BO_HASH           256u
@@ -205,7 +206,7 @@ typedef struct _CORE_JOB {
     ULONG           CbufKey;        /* M6: rknpu_rc_cbuf_key() of its streams (the shared CBUF) */
     ULONG           Result;         /* RKNPU_JOB_* once finished */
     ULONGLONG       Seq;            /* 0: never used */
-    WDFFILEOBJECT   Owner;
+    NPU_OWNER       Owner;
     ULONG           TaskCount;
     ULONG           NextTask;
     ULONG           TasksDone;
@@ -240,7 +241,12 @@ typedef struct _CORE_PERF {
 } CORE_PERF;
 
 typedef struct _CORE_STATE {
+#ifndef RKNPU_MCDM
     WDFINTERRUPT    Interrupt;
+#else
+    KSPIN_LOCK      IntLock;        /* rknpu_os.h, NpuIntLock */
+    KIRQL           IntIrql;
+#endif
     ULONG           Gsiv;
     volatile LONG   IsrCount;
     volatile LONG   IsrUnclaimed;
@@ -282,7 +288,7 @@ typedef struct _CORE_STATE {
  * took the core still gets its answer. */
 typedef struct _JOB_RECORD {
     ULONGLONG       Seq;            /* 0: empty */
-    WDFFILEOBJECT   Owner;
+    NPU_OWNER       Owner;
     ULONG           Core;
     ULONG           Result;
     ULONG           RawStatus;
@@ -296,7 +302,12 @@ typedef struct _JOB_RECORD {
 } JOB_RECORD;
 
 typedef struct _DEVICE_CONTEXT {
+#ifndef RKNPU_MCDM
     WDFDEVICE       Device;
+#else
+    PDEVICE_OBJECT  Pdo;            /* rknpumcdm: Device Parameters, and the adapter for _DSM */
+    PVOID           Adapter;        /* rknpumcdm: its adapter (NpuOsEvalAcpi) */
+#endif
     const NPU_SOC  *Soc;            /* from the hardware ID, at device add */
     PUCHAR          Regs;
     SIZE_T          RegsLen;
@@ -305,18 +316,20 @@ typedef struct _DEVICE_CONTEXT {
     PUCHAR          Cru;
     BOOLEAN         InterruptsConnected;
     CORE_STATE      Core[RKNPU_NUM_CORES];
+#ifndef RKNPU_MCDM
     WDFQUEUE        Queue;
+#endif
 
     /* M3. Lock order: JobLock, then BoLock, then an interrupt lock. */
-    WDFWAITLOCK     JobLock;        /* SUBMIT, WAIT, RESET, cleanup */
-    WDFWAITLOCK     BoLock;         /* the buffer list */
+    NPU_LOCK        JobLock;        /* SUBMIT, WAIT, RESET, cleanup */
+    NPU_LOCK        BoLock;         /* the buffer list */
     LIST_ENTRY      Bos;
     ULONG           NextHandle;
     ULONG           BoCount;
     SIZE_T          BoBytes;
     ULONGLONG       NextSeq;
     LONG            CrumbCounts[16];
-    WDFKEY          CrumbKey;       /* Device Parameters; NULL if it would not open */
+    NPU_KEY         CrumbKey;       /* Device Parameters; NULL if it would not open */
     LARGE_INTEGER   QpcFreq;
 
     /* M4 */
@@ -337,6 +350,7 @@ typedef struct _DEVICE_CONTEXT {
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
+#ifndef RKNPU_MCDM
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
 typedef struct _INTERRUPT_CONTEXT {
@@ -344,6 +358,7 @@ typedef struct _INTERRUPT_CONTEXT {
 } INTERRUPT_CONTEXT, *PINTERRUPT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(INTERRUPT_CONTEXT, GetInterruptContext)
+#endif
 
 static __forceinline ULONG NpuRd(PDEVICE_CONTEXT c, ULONG off)
 {
@@ -427,9 +442,21 @@ static __forceinline ULONG NpuMmuBase(PDEVICE_CONTEXT c, ULONG core, ULONG i)
     return NpuCoreBase(c, core) + c->Soc->MmuOff[core][i];
 }
 
-/* driver.c */
+/* hw.c: the SoC tables, the PMU and CRU, the per-core interrupt work and
+ * the M2 IOCTLs, shared by rknpu.sys and rknpumcdm.sys */
 BOOLEAN NpuSafeToRead(_In_ PDEVICE_CONTEXT Ctx);
 BOOLEAN NpuSafeToReadFast(_In_ PDEVICE_CONTEXT Ctx);
+BOOLEAN NpuReadClocks(_In_ PDEVICE_CONTEXT Ctx, _Out_ rknpu_clock_info *C);
+BOOLEAN NpuDomainsOn(_In_ const NPU_SOC *Soc, _In_ const rknpu_clock_info *C);
+NTSTATUS NpuHwD0Entry(_In_ PDEVICE_CONTEXT Ctx, _Out_ rknpu_clock_info *C, _Out_ BOOLEAN *ClocksValid);
+BOOLEAN NpuIsrCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+BOOLEAN NpuM2DeviceControl(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_REQUEST Request, _In_ ULONG IoControlCode,
+                           _Out_ NTSTATUS *Status, _Out_ ULONG_PTR *Info);
+
+/* driver.c (KMDF) or rknpumcdm/adapter.c: IOCTL_ACPI_EVAL_METHOD on the
+ * device's own ACPI node; *Got is the bytes returned. */
+NTSTATUS NpuOsEvalAcpi(_In_ PDEVICE_CONTEXT Ctx, _In_reads_bytes_(InLen) PVOID In, _In_ ULONG InLen,
+                       _Out_writes_bytes_(OutLen) PVOID Out, _In_ ULONG OutLen, _Out_ ULONG_PTR *Got);
 
 /* m3.c */
 NTSTATUS NpuM3DeviceInit(_In_ PDEVICE_CONTEXT Ctx);
@@ -437,10 +464,15 @@ VOID NpuM3D0Entry(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuM3D0Exit(_In_ PDEVICE_CONTEXT Ctx);
 BOOLEAN NpuM3Isr(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 VOID NpuM3Dpc(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+#ifndef RKNPU_MCDM
 BOOLEAN NpuM3InCallerContext(_In_ PDEVICE_CONTEXT Ctx, _In_ WDFREQUEST Request, _In_ ULONG IoControlCode);
-BOOLEAN NpuM3DeviceControl(_In_ PDEVICE_CONTEXT Ctx, _In_ WDFREQUEST Request, _In_ ULONG IoControlCode,
+#endif
+/* MAP_BO, UNMAP_BO, FREE_BO: in the caller's process. FALSE for any other code. */
+BOOLEAN NpuM3CallerIoctl(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_REQUEST Request, _In_ ULONG IoControlCode,
+                         _Out_ NTSTATUS *Status, _Out_ ULONG_PTR *Info);
+BOOLEAN NpuM3DeviceControl(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_REQUEST Request, _In_ ULONG IoControlCode,
                            _Out_ NTSTATUS *Status, _Out_ ULONG_PTR *Info);
-VOID NpuM3FileCleanup(_In_ PDEVICE_CONTEXT Ctx, _In_ WDFFILEOBJECT FileObject);
+VOID NpuM3FileCleanup(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER FileObject);
 VOID NpuM3FreeAll(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuM3JobFaultLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_ ULONG Iova, _In_ ULONG Status);
 

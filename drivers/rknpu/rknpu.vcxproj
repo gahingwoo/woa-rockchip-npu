@@ -87,6 +87,7 @@
 
   <ItemGroup>
     <ClCompile Include="driver.c" />
+    <ClCompile Include="hw.c" />
     <ClCompile Include="m3.c" />
     <ClCompile Include="iommu.c" />
     <ClCompile Include="perf.c" />
@@ -107,6 +108,7 @@
 
   <ItemGroup>
     <ClInclude Include="rknpu.h" />
+    <ClInclude Include="rknpu_os.h" />
     <ClInclude Include="rknpu_perf.h" />
     <ClInclude Include="..\..\include\rknpu_ioctl.h" />
     <ClInclude Include="..\..\include\rknpu_regcmd.h" />

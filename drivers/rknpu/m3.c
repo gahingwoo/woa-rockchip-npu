@@ -158,7 +158,7 @@ QpcToUs(
 
 static VOID
 CrumbSet(
-    _In_ WDFKEY Key,
+    _In_ NPU_KEY Key,
     _In_ PCWSTR Name,
     _In_ ULONG Value
     )
@@ -166,7 +166,7 @@ CrumbSet(
     UNICODE_STRING n;
 
     RtlInitUnicodeString(&n, Name);
-    (VOID)WdfRegistryAssignULong(Key, &n, Value);
+    (VOID)NpuKeyAssignULong(Key, &n, Value);
 }
 
 /*
@@ -206,7 +206,7 @@ NpuCrumb(
     CrumbSet(Ctx->CrumbKey, L"M3Value1", Value1);
     CrumbSet(Ctx->CrumbKey, L"M3Value2", Value2);
     CrumbSet(Ctx->CrumbKey, L"M3Count", (ULONG)count);
-    status = ZwFlushKey(WdfRegistryWdmGetHandle(Ctx->CrumbKey));
+    status = ZwFlushKey(NpuKeyWdmHandle(Ctx->CrumbKey));
     if (!NT_SUCCESS(status))
         RKNPU_LOG("breadcrumbs: ZwFlushKey 0x%08x", status);
 }
@@ -218,7 +218,6 @@ NpuM3DeviceInit(
     _In_ PDEVICE_CONTEXT Ctx
     )
 {
-    WDF_OBJECT_ATTRIBUTES attr;
     NTSTATUS status;
     ULONG n;
 
@@ -229,12 +228,10 @@ NpuM3DeviceInit(
     for (n = 0; n < NpuCores(Ctx); n++)
         KeInitializeEvent(&Ctx->Core[n].Done, NotificationEvent, FALSE);
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&attr);
-    attr.ParentObject = Ctx->Device;
-    status = WdfWaitLockCreate(&attr, &Ctx->JobLock);
+    status = NpuLockCreate(Ctx, &Ctx->JobLock);
     if (!NT_SUCCESS(status))
         return status;
-    status = WdfWaitLockCreate(&attr, &Ctx->BoLock);
+    status = NpuLockCreate(Ctx, &Ctx->BoLock);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -246,8 +243,7 @@ NpuM3DeviceInit(
     /* M7: the waiter of a finished job gets a priority boost, as an I/O
      * completion would (EVENT_INCREMENT); M7WakeBoost = 0 is M6's none */
     Ctx->WakeBoost = EVENT_INCREMENT;
-    status = WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
-                                      WDF_NO_OBJECT_ATTRIBUTES, &Ctx->CrumbKey);
+    status = NpuKeyOpenDevice(Ctx, KEY_READ | KEY_WRITE, &Ctx->CrumbKey);
     if (!NT_SUCCESS(status)) {
         RKNPU_LOG("breadcrumbs: cannot open Device Parameters: 0x%08x", status);
         Ctx->CrumbKey = NULL;
@@ -257,21 +253,21 @@ NpuM3DeviceInit(
 
         /* M4: the back-out for a register the list missed (rknpu_regcmd.h) */
         RtlInitUnicodeString(&name, L"M4AllowUnlisted");
-        if (NT_SUCCESS(WdfRegistryQueryULong(Ctx->CrumbKey, &name, &v)) && v == 1) {
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)) && v == 1) {
             Ctx->AllowUnlisted = TRUE;
             RKNPU_LOG("M4AllowUnlisted = 1: registers charsiu never writes are let through (logged)");
         }
         /* M6: M6Iommu = 0 is M4's bypass mode, and then uncached by default */
         RtlInitUnicodeString(&name, L"M6Iommu");
-        if (NT_SUCCESS(WdfRegistryQueryULong(Ctx->CrumbKey, &name, &v)) && v == 0) {
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)) && v == 0) {
             Ctx->Mmu.On = FALSE;
             Ctx->CachedBos = FALSE;
         }
         RtlInitUnicodeString(&name, L"M6CachedBos");
-        if (NT_SUCCESS(WdfRegistryQueryULong(Ctx->CrumbKey, &name, &v)))
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->CachedBos = v ? TRUE : FALSE;
         RtlInitUnicodeString(&name, L"M7WakeBoost");
-        if (NT_SUCCESS(WdfRegistryQueryULong(Ctx->CrumbKey, &name, &v)))
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->WakeBoost = v > 8 ? 8 : (KPRIORITY)v;
     }
     if (Ctx->Mmu.On && !NT_SUCCESS(NpuMmuInit(Ctx))) {
@@ -318,7 +314,7 @@ JobActive(
 static BOOLEAN
 OwnerUncopiedJobActive(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFFILEOBJECT Owner
+    _In_ NPU_OWNER Owner
     )
 {
     ULONG n;
@@ -333,7 +329,7 @@ OwnerUncopiedJobActive(
 static BOOLEAN
 OwnerJobActive(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFFILEOBJECT Owner
+    _In_ NPU_OWNER Owner
     )
 {
     ULONG n;
@@ -346,7 +342,7 @@ OwnerJobActive(
 
 /*
  * rocket_job_hw_submit() for the job's next task. Called with the core's
- * interrupt lock held: from SUBMIT under WdfInterruptAcquireLock, or from the
+ * interrupt lock held: from SUBMIT under NpuIntLock, or from the
  * ISR, which runs under it.
  */
 static VOID
@@ -430,7 +426,7 @@ NpuM3Dpc(
     CORE_STATE *core = &Ctx->Core[N];
     BOOLEAN done;
 
-    WdfInterruptAcquireLock(core->Interrupt);
+    NpuIntLock(core);
     done = core->Job.CompletePending;
     core->Job.CompletePending = FALSE;
     /* M7: irq_dpc_us; written while the job is still this core's */
@@ -438,7 +434,7 @@ NpuM3Dpc(
         core->Job.T2 = KeQueryPerformanceCounter(NULL);
         NpuPerfJobDoneLocked(Ctx, N);
     }
-    WdfInterruptReleaseLock(core->Interrupt);
+    NpuIntUnlock(core);
     if (done) {
         InterlockedIncrement(&core->JobsCompleted);
         KeSetEvent(&core->Done, Ctx->WakeBoost, FALSE);
@@ -495,7 +491,7 @@ NpuJobStop(
     ULONG base = NpuCoreBase(Ctx, N);
     BOOLEAN stopped = FALSE;
 
-    WdfInterruptAcquireLock(core->Interrupt);
+    NpuIntLock(core);
     if (j->InFlight) {
         j->RawStatus = NpuRd(Ctx, base + PC_INTERRUPT_RAW_STATUS);
         j->TaskStatus = NpuRd(Ctx, base + PC_TASK_STATUS);
@@ -509,7 +505,7 @@ NpuJobStop(
         NpuPerfJobEndLocked(Ctx, N);
         stopped = TRUE;
     }
-    WdfInterruptReleaseLock(core->Interrupt);
+    NpuIntUnlock(core);
     /* a handler that already ran has its DPC queued; let it finish */
     KeFlushQueuedDpcs();
     return stopped;
@@ -528,8 +524,6 @@ NpuDsmReset(
     PACPI_EVAL_INPUT_BUFFER_COMPLEX in = (PACPI_EVAL_INPUT_BUFFER_COMPLEX)inbuf;
     PACPI_EVAL_OUTPUT_BUFFER out = (PACPI_EVAL_OUTPUT_BUFFER)outbuf;
     PACPI_METHOD_ARGUMENT a, inner;
-    WDF_MEMORY_DESCRIPTOR ind, outd;
-    WDF_REQUEST_SEND_OPTIONS opt;
     ULONG_PTR got = 0;
     NTSTATUS status;
 
@@ -553,12 +547,8 @@ NpuDsmReset(
     a = ACPI_METHOD_NEXT_ARGUMENT(a);
     in->Size = (ULONG)((PUCHAR)a - (PUCHAR)in->Argument);
 
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&ind, inbuf, (ULONG)((PUCHAR)a - (PUCHAR)inbuf));
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outd, outbuf, sizeof(outbuf));
-    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_SEC(2));
-    status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Ctx->Device), NULL,
-                                               IOCTL_ACPI_EVAL_METHOD, &ind, &outd, &opt, &got);
+    /* rknpu.sys: the device's own I/O target, 2 s timeout (driver.c) */
+    status = NpuOsEvalAcpi(Ctx, inbuf, (ULONG)((PUCHAR)a - (PUCHAR)inbuf), outbuf, sizeof(outbuf), &got);
     if (!NT_SUCCESS(status))
         return status;
     if (got < sizeof(ACPI_EVAL_OUTPUT_BUFFER) ||
@@ -590,17 +580,17 @@ NpuResetCore(
     /* M6: rocket detaches the domain before the reset; the next SUBMIT turns
      * paging on again, whatever the reset did to the IOMMU */
     if (Ctx->Mmu.On && NpuSafeToRead(Ctx)) {
-        WdfWaitLockAcquire(Ctx->BoLock, NULL);
+        NpuLockAcquire(Ctx->BoLock);
         NpuMmuDisableLocked(Ctx, N);
-        WdfWaitLockRelease(Ctx->BoLock);
+        NpuLockRelease(Ctx->BoLock);
     }
     status = NpuDsmReset(Ctx, N, DsmRet);
     InterlockedIncrement(&core->Resets);
     if (NpuSafeToRead(Ctx)) {
-        WdfInterruptAcquireLock(core->Interrupt);
+        NpuIntLock(core);
         NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
         NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
-        WdfInterruptReleaseLock(core->Interrupt);
+        NpuIntUnlock(core);
         *VersionAfter = NpuRd(Ctx, base + PC_VERSION);
     }
     RKNPU_LOG("core %u reset: _DSM 0x%08x returned %u, version after 0x%08x (D0 entry 0x%08x)",
@@ -694,7 +684,7 @@ static PNPU_BO
 BoFindLocked(
     _In_ PDEVICE_CONTEXT Ctx,
     _In_ ULONG Handle,
-    _In_ WDFFILEOBJECT Owner
+    _In_ NPU_OWNER Owner
     )
 {
     PLIST_ENTRY head = &Ctx->BoHash[Handle % RKNPU_BO_HASH], e;
@@ -711,7 +701,7 @@ BoFindLocked(
 static PNPU_BO
 BoFindRangeLocked(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFFILEOBJECT Owner,
+    _In_ NPU_OWNER Owner,
     _In_ ULONG Addr,
     _In_ ULONG Len
     )
@@ -740,7 +730,7 @@ BoFindRangeLocked(
  * (a stream's five addresses are in three or four buffers). BoLock held. */
 typedef struct _BO_LOOKUP {
     PDEVICE_CONTEXT Ctx;
-    WDFFILEOBJECT   Owner;
+    NPU_OWNER   Owner;
     PNPU_BO         Last;
 } BO_LOOKUP;
 
@@ -803,7 +793,7 @@ NpuCheckEntriesLocked(
 static NTSTATUS
 NpuCheckStreamLocked(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFFILEOBJECT Owner,
+    _In_ NPU_OWNER Owner,
     _In_ const rknpu_task *T,
     _In_ ULONG Core,
     _Out_ ULONG *Key
@@ -858,9 +848,9 @@ NpuArenaEnsure(
                                                            FALSE, NormalPagePriority | MdlMappingNoExecute);
         status = core->Arena ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
         if (NT_SUCCESS(status)) {
-            WdfWaitLockAcquire(Ctx->BoLock, NULL);
+            NpuLockAcquire(Ctx->BoLock);
             status = NpuMmuMapLocked(Ctx, core->ArenaMdl, RKNPU_COPY_ARENA_BYTES, FALSE, NULL, &core->ArenaDma);
-            WdfWaitLockRelease(Ctx->BoLock);
+            NpuLockRelease(Ctx->BoLock);
         }
         if (!NT_SUCCESS(status)) {
             if (core->Arena)
@@ -912,9 +902,9 @@ NpuArenaFree(
     if (!core->Arena)
         return;
     if (core->ArenaMdl) {
-        WdfWaitLockAcquire(Ctx->BoLock, NULL);
+        NpuLockAcquire(Ctx->BoLock);
         NpuMmuUnmapLocked(Ctx, core->ArenaDma, RKNPU_COPY_ARENA_BYTES);
-        WdfWaitLockRelease(Ctx->BoLock);
+        NpuLockRelease(Ctx->BoLock);
         MmUnmapLockedPages(core->Arena, core->ArenaMdl);
         MmFreePagesFromMdl(core->ArenaMdl);
         ExFreePoolWithTag(core->ArenaMdl, 0);
@@ -936,7 +926,7 @@ NpuArenaFree(
 static NTSTATUS
 NpuCopyStreamsLocked(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFFILEOBJECT Owner,
+    _In_ NPU_OWNER Owner,
     _In_ ULONG N,
     _Inout_ rknpu_submit_in *In,
     _Out_ ULONG *Key,
@@ -1082,15 +1072,15 @@ NpuBoUnreserve(
     _In_ SIZE_T Size
     )
 {
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
+    NpuLockAcquire(Ctx->BoLock);
     Ctx->BoBytes -= Size;
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
 }
 
 static NTSTATUS
 NpuBoCreate(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _Out_ ULONG_PTR *Info
     )
 {
@@ -1101,11 +1091,11 @@ NpuBoCreate(
     NTSTATUS status;
     MEMORY_CACHING_TYPE ct;
 
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*io), (PVOID *)&io, NULL);
+    status = NpuReqIn(Request, sizeof(*io), (PVOID *)&io, NULL);
     if (!NT_SUCCESS(status))
         return status;
     req = *io;
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*io), (PVOID *)&io, NULL);
+    status = NpuReqOut(Request, sizeof(*io), (PVOID *)&io, NULL);
     if (!NT_SUCCESS(status))
         return status;
     if (req.flags != 0 || req.size == 0 || req.size > RKNPU_BO_MAX_SIZE)
@@ -1113,13 +1103,13 @@ NpuBoCreate(
     size = ((SIZE_T)req.size + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
 
     /* reserved now, so two callers cannot both pass the check */
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
+    NpuLockAcquire(Ctx->BoLock);
     if (Ctx->BoBytes + size > Ctx->BoMaxTotal) {
-        WdfWaitLockRelease(Ctx->BoLock);
+        NpuLockRelease(Ctx->BoLock);
         return STATUS_QUOTA_EXCEEDED;
     }
     Ctx->BoBytes += size;
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
 
     bo = (PNPU_BO)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*bo), RKNPU_POOL_TAG);
     if (!bo) {
@@ -1179,14 +1169,14 @@ NpuBoCreate(
      * mapping sees the pages (a dirty line evicted later would land on
      * what the NPU wrote) */
     BoCleanInvalidate(bo, 0, size);
-    bo->Owner = WdfRequestGetFileObject(Request);
+    bo->Owner = NpuReqOwner(Request);
 
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
+    NpuLockAcquire(Ctx->BoLock);
     if (Ctx->Mmu.On) {
         status = NpuMmuMapLocked(Ctx, bo->Mdl, size, TRUE, bo, &bo->Dma);
         if (!NT_SUCCESS(status)) {
             Ctx->BoBytes -= size;
-            WdfWaitLockRelease(Ctx->BoLock);
+            NpuLockRelease(Ctx->BoLock);
             RKNPU_LOG("CREATE_BO: no NPU address space for %Iu bytes (0x%08x)", size, status);
             BoDestroy(bo);
             return status;
@@ -1199,7 +1189,7 @@ NpuBoCreate(
     InsertTailList(&Ctx->Bos, &bo->Link);
     InsertTailList(&Ctx->BoHash[bo->Handle % RKNPU_BO_HASH], &bo->HashLink);
     Ctx->BoCount++;
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
 
     NpuCrumb(Ctx, RKNPU_CRUMB_BO_CREATE, 0, 0, (ULONG)size, bo->Dma);
     io->size = (unsigned int)size;
@@ -1214,7 +1204,7 @@ NpuBoCreate(
 static NTSTATUS
 NpuBoMap(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _Out_ ULONG_PTR *Info
     )
 {
@@ -1225,16 +1215,16 @@ NpuBoMap(
     NTSTATUS status;
 
     *Info = 0;
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*io), (PVOID *)&io, NULL);
+    status = NpuReqIn(Request, sizeof(*io), (PVOID *)&io, NULL);
     if (!NT_SUCCESS(status))
         return status;
     handle = io->handle;
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*io), (PVOID *)&io, NULL);
+    status = NpuReqOut(Request, sizeof(*io), (PVOID *)&io, NULL);
     if (!NT_SUCCESS(status))
         return status;
 
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
-    bo = BoFindLocked(Ctx, handle, WdfRequestGetFileObject(Request));
+    NpuLockAcquire(Ctx->BoLock);
+    bo = BoFindLocked(Ctx, handle, NpuReqOwner(Request));
     if (!bo) {
         status = STATUS_INVALID_HANDLE;
     } else if (bo->UserVa) {
@@ -1266,7 +1256,7 @@ NpuBoMap(
             status = STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -1282,25 +1272,25 @@ NpuBoMap(
 static NTSTATUS
 NpuBoUnmap(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request
+    _In_ NPU_REQUEST Request
     )
 {
     rknpu_bo_handle *in;
     PNPU_BO bo;
     NTSTATUS status;
 
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+    status = NpuReqIn(Request, sizeof(*in), (PVOID *)&in, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
-    bo = BoFindLocked(Ctx, in->handle, WdfRequestGetFileObject(Request));
+    NpuLockAcquire(Ctx->BoLock);
+    bo = BoFindLocked(Ctx, in->handle, NpuReqOwner(Request));
     if (!bo)
         status = STATUS_INVALID_HANDLE;
     else if (!bo->UserVa)
         status = STATUS_INVALID_DEVICE_STATE;
     else if (!BoUnmap(bo))
         status = STATUS_ACCESS_DENIED;      /* mapped by another process */
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
     if (NT_SUCCESS(status))
         NpuCrumb(Ctx, RKNPU_CRUMB_BO_UNMAP, 0, 0, in->handle, 0);
     return status;
@@ -1312,7 +1302,7 @@ NpuBoUnmap(
 static NTSTATUS
 NpuBoFree(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request
+    _In_ NPU_REQUEST Request
     )
 {
     rknpu_bo_handle *in;
@@ -1320,14 +1310,14 @@ NpuBoFree(
     NTSTATUS status = STATUS_SUCCESS;
     ULONG handle;
 
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+    status = NpuReqIn(Request, sizeof(*in), (PVOID *)&in, NULL);
     if (!NT_SUCCESS(status))
         return status;
     handle = in->handle;
 
-    WdfWaitLockAcquire(Ctx->JobLock, NULL);
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
-    bo = BoFindLocked(Ctx, handle, WdfRequestGetFileObject(Request));
+    NpuLockAcquire(Ctx->JobLock);
+    NpuLockAcquire(Ctx->BoLock);
+    bo = BoFindLocked(Ctx, handle, NpuReqOwner(Request));
     if (!bo) {
         status = STATUS_INVALID_HANDLE;
     } else if (OwnerJobActive(Ctx, bo->Owner)) {
@@ -1336,8 +1326,8 @@ NpuBoFree(
     } else {
         BoReleaseLocked(Ctx, bo);
     }
-    WdfWaitLockRelease(Ctx->BoLock);
-    WdfWaitLockRelease(Ctx->JobLock);
+    NpuLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->JobLock);
     if (!bo)
         return status;
     BoDestroy(bo);
@@ -1349,7 +1339,7 @@ NpuBoFree(
 static NTSTATUS
 NpuBoCopy(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _In_ BOOLEAN Write,
     _Out_ ULONG_PTR *Info
     )
@@ -1361,18 +1351,18 @@ NpuBoCopy(
     NTSTATUS status;
 
     *Info = 0;
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+    status = NpuReqIn(Request, sizeof(*in), (PVOID *)&in, NULL);
     if (!NT_SUCCESS(status))
         return status;
     req = *in;
     if (req.length == 0 || req.length > RKNPU_BO_IO_MAX)
         return STATUS_INVALID_PARAMETER;
-    status = WdfRequestRetrieveOutputBuffer(Request, req.length, &data, &dataLen);
+    status = NpuReqOut(Request, req.length, &data, &dataLen);
     if (!NT_SUCCESS(status))
         return status;
 
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
-    bo = BoFindLocked(Ctx, req.handle, WdfRequestGetFileObject(Request));
+    NpuLockAcquire(Ctx->BoLock);
+    bo = BoFindLocked(Ctx, req.handle, NpuReqOwner(Request));
     if (!bo) {
         status = STATUS_INVALID_HANDLE;
     } else if ((ULONGLONG)req.offset + req.length > bo->Size) {
@@ -1397,7 +1387,7 @@ NpuBoCopy(
         }
         *Info = Write ? 0 : req.length;
     }
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
     return status;
 }
 
@@ -1413,7 +1403,7 @@ NpuBoCopy(
 static NTSTATUS
 NpuBoSync(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _In_ BOOLEAN Prep
     )
 {
@@ -1422,15 +1412,15 @@ NpuBoSync(
     SIZE_T len;
     NTSTATUS status;
 
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
+    status = NpuReqIn(Request, sizeof(*in), (PVOID *)&in, NULL);
     if (!NT_SUCCESS(status))
         return status;
     req = *in;
     if (req.flags != 0)
         return STATUS_INVALID_PARAMETER;
 
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
-    bo = BoFindLocked(Ctx, req.handle, WdfRequestGetFileObject(Request));
+    NpuLockAcquire(Ctx->BoLock);
+    bo = BoFindLocked(Ctx, req.handle, NpuReqOwner(Request));
     if (!bo) {
         status = STATUS_INVALID_HANDLE;
     } else if (req.offset > bo->Size || (ULONGLONG)req.offset + req.length > bo->Size) {
@@ -1442,7 +1432,7 @@ NpuBoSync(
         else
             BoClean(bo, req.offset, len);
     }
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
     return status;
 }
 
@@ -1489,14 +1479,14 @@ NpuRecordLocked(
 static NTSTATUS
 NpuSubmit(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _Out_ ULONG_PTR *Info
     )
 {
     rknpu_submit_in *pin;
     rknpu_submit_out *out;
     rknpu_submit_in in;     /* METHOD_BUFFERED: in and out share one buffer */
-    WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+    NPU_OWNER fo = NpuReqOwner(Request);
     CORE_STATE *core;
     CORE_JOB *j;
     ULONG n, i, base, key = RKNPU_RC_CBUF_ANY, k;
@@ -1514,7 +1504,7 @@ NpuSubmit(
     BOOLEAN m7path;
 
     *Info = 0;
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(in), (PVOID *)&pin, &inLen);
+    status = NpuReqIn(Request, sizeof(in), (PVOID *)&pin, &inLen);
     if (!NT_SUCCESS(status))
         return status;
     RtlCopyMemory(&in, pin, sizeof(in));
@@ -1526,7 +1516,7 @@ NpuSubmit(
         nclean = m7->clean_count;
         RtlCopyMemory(clean, m7->clean, nclean * sizeof(clean[0]));
     }
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, &outLen);
+    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, &outLen);
     if (!NT_SUCCESS(status))
         return status;
     if (in.core >= NpuCores(Ctx) || in.task_count == 0 || in.task_count > RKNPU_MAX_TASKS ||
@@ -1545,7 +1535,7 @@ NpuSubmit(
     j = &core->Job;
     base = NpuCoreBase(Ctx, n);
 
-    WdfWaitLockAcquire(Ctx->JobLock, NULL);
+    NpuLockAcquire(Ctx->JobLock);
     SUBMIT_STAMP(RKNPU_SP_ENTRY);
     if (!Ctx->InterruptsConnected || !(m7path ? NpuSafeToRead(Ctx) : NpuSafeToReadFast(Ctx))) {
         status = STATUS_DEVICE_NOT_READY;
@@ -1573,7 +1563,7 @@ NpuSubmit(
             goto out_job;
     }
 
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
+    NpuLockAcquire(Ctx->BoLock);
     SUBMIT_STAMP(RKNPU_SP_ARENA);
     /* M6: paging on with the driver's table; after a reset this turns it on again */
     if (Ctx->Mmu.On) {
@@ -1636,11 +1626,11 @@ NpuSubmit(
     if (other && JobActive(&other->Job) && rknpu_rc_cbuf_collide(key, other->Job.CbufKey)) {
         LARGE_INTEGER to;
 
-        WdfWaitLockRelease(Ctx->BoLock);
+        NpuLockRelease(Ctx->BoLock);
         InterlockedIncrement(&core->CbufWaits);
         to.QuadPart = -10000LL * RKNPU_WAIT_MAX_MS;
         (VOID)KeWaitForSingleObject(&other->Done, Executive, KernelMode, FALSE, &to);
-        WdfWaitLockAcquire(Ctx->BoLock, NULL);
+        NpuLockAcquire(Ctx->BoLock);
         if (JobActive(&other->Job)) {
             RKNPU_LOG("SUBMIT: core %u waited %u ms for core %u's job on the same CBUF window 0x%08x",
                       n, RKNPU_WAIT_MAX_MS, n ^ 1, key);
@@ -1675,12 +1665,12 @@ NpuSubmit(
 #endif
     SUBMIT_STAMP(RKNPU_SP_BOOK);
 
-    WdfInterruptAcquireLock(core->Interrupt);
+    NpuIntLock(core);
     j->InFlight = TRUE;
     j->T0 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobStartLocked(Ctx, n, tIn.QuadPart);
     NpuHwSubmit(Ctx, n);
-    WdfInterruptReleaseLock(core->Interrupt);
+    NpuIntUnlock(core);
 
     tOut = KeQueryPerformanceCounter(NULL);
     ph[RKNPU_SP_START] += (ULONGLONG)(tOut.QuadPart - last);
@@ -1706,9 +1696,9 @@ NpuSubmit(
     out->drv_us = QpcToUs(Ctx, tOut.QuadPart - tIn.QuadPart);
     status = STATUS_SUCCESS;
 out_bo:
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
 out_job:
-    WdfWaitLockRelease(Ctx->JobLock);
+    NpuLockRelease(Ctx->JobLock);
     return status;
 }
 
@@ -1720,7 +1710,7 @@ out_job:
 static NTSTATUS
 NpuSubmitStats(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _Out_ ULONG_PTR *Info
     )
 {
@@ -1730,17 +1720,17 @@ NpuSubmitStats(
     NTSTATUS status;
 
     *Info = 0;
-    if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(*pin), (PVOID *)&pin, NULL)))
+    if (NT_SUCCESS(NpuReqIn(Request, sizeof(*pin), (PVOID *)&pin, NULL)))
         flags = pin->flags;
     if (flags & ~RKNPU_STATS_RESET)
         return STATUS_INVALID_PARAMETER;
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*o), (PVOID *)&o, NULL);
+    status = NpuReqOut(Request, sizeof(*o), (PVOID *)&o, NULL);
     if (!NT_SUCCESS(status))
         return status;
     RtlZeroMemory(o, sizeof(*o));
     o->version = RKNPU_M8_VERSION;
     o->phases = RKNPU_SUBMIT_PHASES;
-    WdfWaitLockAcquire(Ctx->JobLock, NULL);
+    NpuLockAcquire(Ctx->JobLock);
     for (n = 0; n < NpuCores(Ctx); n++) {
         CORE_STATE *core = &Ctx->Core[n];
 
@@ -1752,7 +1742,7 @@ NpuSubmitStats(
             RtlZeroMemory(core->SubmitTicks, sizeof(core->SubmitTicks));
         }
     }
-    WdfWaitLockRelease(Ctx->JobLock);
+    NpuLockRelease(Ctx->JobLock);
     *Info = sizeof(*o);
     return STATUS_SUCCESS;
 }
@@ -1760,13 +1750,13 @@ NpuSubmitStats(
 static NTSTATUS
 NpuWait(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _Out_ ULONG_PTR *Info
     )
 {
     rknpu_wait_in *pin, in;
     rknpu_wait_out *out;
-    WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+    NPU_OWNER fo = NpuReqOwner(Request);
     ULONG n, ms, prepHandle = 0;
     LARGE_INTEGER woke;
     BOOLEAN slept = FALSE;
@@ -1775,7 +1765,7 @@ NpuWait(
 
     *Info = 0;
     woke.QuadPart = 0;
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(in), (PVOID *)&pin, &inLen);
+    status = NpuReqIn(Request, sizeof(in), (PVOID *)&pin, &inLen);
     if (!NT_SUCCESS(status))
         return status;
     in = *pin;
@@ -1787,7 +1777,7 @@ NpuWait(
             return STATUS_INVALID_PARAMETER;
         prepHandle = ((const rknpu_wait_m7_in *)pin)->prep_handle;
     }
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, NULL);
     if (!NT_SUCCESS(status))
         return status;
     ms = in.timeout_ms ? in.timeout_ms : RKNPU_WAIT_DEFAULT_MS;
@@ -1810,13 +1800,13 @@ NpuWait(
         for (;;) {
             BOOLEAN active = FALSE;
 
-            WdfWaitLockAcquire(Ctx->JobLock, NULL);
+            NpuLockAcquire(Ctx->JobLock);
             for (n = 0; n < NpuCores(Ctx); n++)
                 if (Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
                     break;
             if (n < NpuCores(Ctx))
                 active = JobActive(&Ctx->Core[n].Job);
-            WdfWaitLockRelease(Ctx->JobLock);
+            NpuLockRelease(Ctx->JobLock);
             if (!active) {
                 if (!woke.QuadPart)
                     woke = KeQueryPerformanceCounter(NULL);
@@ -1838,7 +1828,7 @@ NpuWait(
         ms = left > 0 ? (ULONG)((left + 999) / 1000) : 0;
     }
 
-    WdfWaitLockAcquire(Ctx->JobLock, NULL);
+    NpuLockAcquire(Ctx->JobLock);
     for (n = 0; n < NpuCores(Ctx); n++)
         if (in.seqno != 0 && Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
             break;
@@ -1885,7 +1875,7 @@ NpuWait(
                 out->m7_flags |= RKNPU_WAIT_OUT_SLEPT;
         }
     }
-    WdfWaitLockRelease(Ctx->JobLock);
+    NpuLockRelease(Ctx->JobLock);
 
     /*
      * M7, RKNPU_WAIT_PREP: PREP_BO (NpuBoSync) on the caller's buffer, now
@@ -1896,11 +1886,11 @@ NpuWait(
     if ((in.flags & RKNPU_WAIT_PREP) && out->result != RKNPU_JOB_RUNNING) {
         PNPU_BO bo;
 
-        WdfWaitLockAcquire(Ctx->BoLock, NULL);
+        NpuLockAcquire(Ctx->BoLock);
         bo = BoFindLocked(Ctx, prepHandle, fo);
         if (bo)
             BoCleanInvalidate(bo, 0, bo->Size);
-        WdfWaitLockRelease(Ctx->BoLock);
+        NpuLockRelease(Ctx->BoLock);
         if (!bo)
             return STATUS_INVALID_HANDLE;
         out->m7_flags |= RKNPU_WAIT_OUT_PREPPED;
@@ -1912,7 +1902,7 @@ NpuWait(
 static NTSTATUS
 NpuReset(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _Out_ ULONG_PTR *Info
     )
 {
@@ -1922,17 +1912,17 @@ NpuReset(
     NTSTATUS status, rs;
 
     *Info = 0;
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*pin), (PVOID *)&pin, NULL);
+    status = NpuReqIn(Request, sizeof(*pin), (PVOID *)&pin, NULL);
     if (!NT_SUCCESS(status))
         return status;
     n = pin->core;
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, NULL);
     if (!NT_SUCCESS(status))
         return status;
     if (n >= NpuCores(Ctx))
         return STATUS_INVALID_PARAMETER;
 
-    WdfWaitLockAcquire(Ctx->JobLock, NULL);
+    NpuLockAcquire(Ctx->JobLock);
     if (!NpuSafeToRead(Ctx)) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (JobActive(&Ctx->Core[n].Job)) {
@@ -1948,12 +1938,39 @@ NpuReset(
         *Info = sizeof(*out);
         status = STATUS_SUCCESS;
     }
-    WdfWaitLockRelease(Ctx->JobLock);
+    NpuLockRelease(Ctx->JobLock);
     return status;
 }
 
 /* ---------------------------------------------------------- dispatch */
 
+BOOLEAN
+NpuM3CallerIoctl(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ NPU_REQUEST Request,
+    _In_ ULONG IoControlCode,
+    _Out_ NTSTATUS *Status,
+    _Out_ ULONG_PTR *Info
+    )
+{
+    *Info = 0;
+    switch (IoControlCode) {
+    case IOCTL_RKNPU_MAP_BO:
+        *Status = NpuBoMap(Ctx, Request, Info);
+        return TRUE;
+    case IOCTL_RKNPU_UNMAP_BO:
+        *Status = NpuBoUnmap(Ctx, Request);
+        return TRUE;
+    case IOCTL_RKNPU_FREE_BO:
+        *Status = NpuBoFree(Ctx, Request);
+        return TRUE;
+    default:
+        *Status = STATUS_INVALID_DEVICE_REQUEST;
+        return FALSE;
+    }
+}
+
+#ifndef RKNPU_MCDM
 BOOLEAN
 NpuM3InCallerContext(
     _In_ PDEVICE_CONTEXT Ctx,
@@ -1964,27 +1981,17 @@ NpuM3InCallerContext(
     ULONG_PTR info = 0;
     NTSTATUS status;
 
-    switch (IoControlCode) {
-    case IOCTL_RKNPU_MAP_BO:
-        status = NpuBoMap(Ctx, Request, &info);
-        break;
-    case IOCTL_RKNPU_UNMAP_BO:
-        status = NpuBoUnmap(Ctx, Request);
-        break;
-    case IOCTL_RKNPU_FREE_BO:
-        status = NpuBoFree(Ctx, Request);
-        break;
-    default:
+    if (!NpuM3CallerIoctl(Ctx, Request, IoControlCode, &status, &info))
         return FALSE;
-    }
     WdfRequestCompleteWithInformation(Request, status, info);
     return TRUE;
 }
+#endif
 
 BOOLEAN
 NpuM3DeviceControl(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFREQUEST Request,
+    _In_ NPU_REQUEST Request,
     _In_ ULONG IoControlCode,
     _Out_ NTSTATUS *Status,
     _Out_ ULONG_PTR *Info
@@ -2035,7 +2042,7 @@ NpuM3DeviceControl(
 VOID
 NpuM3FileCleanup(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ WDFFILEOBJECT FileObject
+    _In_ NPU_OWNER FileObject
     )
 {
     LIST_ENTRY mine;
@@ -2043,7 +2050,7 @@ NpuM3FileCleanup(
     ULONG n;
 
     InitializeListHead(&mine);
-    WdfWaitLockAcquire(Ctx->JobLock, NULL);
+    NpuLockAcquire(Ctx->JobLock);
     for (n = 0; n < NpuCores(Ctx); n++)
         if (Ctx->Core[n].Job.Owner == FileObject && JobActive(&Ctx->Core[n].Job))
             NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
@@ -2055,7 +2062,7 @@ NpuM3FileCleanup(
         if (Ctx->History[n].Owner == FileObject)
             RtlZeroMemory(&Ctx->History[n], sizeof(Ctx->History[n]));
 
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
+    NpuLockAcquire(Ctx->BoLock);
     for (e = Ctx->Bos.Flink; e != &Ctx->Bos; e = next) {
         PNPU_BO bo = CONTAINING_RECORD(e, NPU_BO, Link);
         next = e->Flink;
@@ -2064,8 +2071,8 @@ NpuM3FileCleanup(
             InsertTailList(&mine, &bo->Link);
         }
     }
-    WdfWaitLockRelease(Ctx->BoLock);
-    WdfWaitLockRelease(Ctx->JobLock);
+    NpuLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->JobLock);
     while (!IsListEmpty(&mine))
         BoDestroy(CONTAINING_RECORD(RemoveHeadList(&mine), NPU_BO, Link));
 }
@@ -2086,7 +2093,7 @@ NpuM3D0Exit(
         CORE_STATE *core = &Ctx->Core[n];
         BOOLEAN wake = FALSE;
 
-        WdfInterruptAcquireLock(core->Interrupt);
+        NpuIntLock(core);
         if (core->Job.InFlight) {
             ULONG base = NpuCoreBase(Ctx, n);
             NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
@@ -2098,7 +2105,7 @@ NpuM3D0Exit(
             NpuPerfJobEndLocked(Ctx, n);
             wake = TRUE;
         }
-        WdfInterruptReleaseLock(core->Interrupt);
+        NpuIntUnlock(core);
         if (wake)
             KeSetEvent(&core->Done, IO_NO_INCREMENT, FALSE);
     }
@@ -2106,10 +2113,10 @@ NpuM3D0Exit(
     /* M6: leave the IOMMUs as the firmware left them, paging off. The
      * buffers keep their IOVAs; the next SUBMIT turns paging on again. */
     if (Ctx->Mmu.On && Ctx->BoLock) {
-        WdfWaitLockAcquire(Ctx->BoLock, NULL);
+        NpuLockAcquire(Ctx->BoLock);
         for (n = 0; n < NpuCores(Ctx); n++)
             NpuMmuDisableLocked(Ctx, n);
-        WdfWaitLockRelease(Ctx->BoLock);
+        NpuLockRelease(Ctx->BoLock);
     }
 }
 
@@ -2125,7 +2132,7 @@ NpuM3FreeAll(
     if (!Ctx->BoLock)
         return;
     InitializeListHead(&mine);
-    WdfWaitLockAcquire(Ctx->BoLock, NULL);
+    NpuLockAcquire(Ctx->BoLock);
     while (!IsListEmpty(&Ctx->Bos)) {
         PNPU_BO bo = CONTAINING_RECORD(Ctx->Bos.Flink, NPU_BO, Link);
 
@@ -2134,7 +2141,7 @@ NpuM3FreeAll(
     }
     Ctx->BoCount = 0;
     Ctx->BoBytes = 0;
-    WdfWaitLockRelease(Ctx->BoLock);
+    NpuLockRelease(Ctx->BoLock);
     while (!IsListEmpty(&mine))
         BoDestroy(CONTAINING_RECORD(RemoveHeadList(&mine), NPU_BO, Link));
     /* M4: every handle has closed, so no job is running from an arena */
