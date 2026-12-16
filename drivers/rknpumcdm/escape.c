@@ -1,7 +1,9 @@
 /*
- * escape.c - rknpumcdm: the KMDF driver's IOCTLs over D3DKMTEscape (M0)
+ * escape.c - rknpumcdm: the KMDF driver's IOCTLs over D3DKMTEscape (M0),
+ *            and M1's two of its own
  *
- * include/rknpu_escape.h has the layout. Each escape is handed to the same
+ * include/rknpu_escape.h has the layout; include/rknpu_mcdm.h the M1 codes
+ * (MCDM_INFO, MCDM_ALLOC), answered here before the core sees the escape. Each escape is handed to the same
  * three dispatchers rknpu.sys uses (hw.c NpuM2DeviceControl, m3.c
  * NpuM3CallerIoctl and NpuM3DeviceControl) with the buffers the I/O manager
  * would have given them, and with the D3DKMT device as the handle that
@@ -63,6 +65,72 @@ NmIoctl(
         return status;
     (VOID)NpuM3DeviceControl(&A->Npu, Req, Code, &status, Info);
     return status;
+}
+
+/* MCDM_INFO and MCDM_ALLOC (include/rknpu_mcdm.h), METHOD_BUFFERED. */
+static NTSTATUS
+NmMcdmIoctl(
+    _In_ NM_ADAPTER *A,
+    _In_ NM_DEVICE *Dev,
+    _In_ NPU_REQUEST Req,
+    _In_ ULONG Code,
+    _Out_ ULONG_PTR *Info
+    )
+{
+    *Info = 0;
+    if (Code == IOCTL_RKNPU_MCDM_INFO) {
+        if (Req->Out == NULL || Req->OutLen < sizeof(rknpu_mcdm_info))
+            return STATUS_BUFFER_TOO_SMALL;
+        NmMcdmInfo(A, (rknpu_mcdm_info *)Req->Out);
+        *Info = sizeof(rknpu_mcdm_info);
+        return STATUS_SUCCESS;
+    } else {
+        rknpu_mcdm_alloc_in in;
+        NTSTATUS status;
+
+        if (Req->In == NULL || Req->InLen < sizeof(in) || Req->Out == NULL ||
+            Req->OutLen < sizeof(rknpu_mcdm_alloc_out))
+            return STATUS_BUFFER_TOO_SMALL;
+        in = *(const rknpu_mcdm_alloc_in *)Req->In;     /* one buffer: copy the input first */
+        status = NmAllocInfo(A, Dev, &in, (rknpu_mcdm_alloc_out *)Req->Out);
+        if (NT_SUCCESS(status))
+            *Info = sizeof(rknpu_mcdm_alloc_out);
+        return status;
+    }
+}
+
+/* The SUBMIT gate on core N (command.c's queue): FALSE if the queue has
+ * work, otherwise the queue holds off until NmEscapeSubmitLeave. */
+static BOOLEAN
+NmEscapeSubmitEnter(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    CORE_STATE *core = &A->Npu.Core[N];
+    NM_NODE *q = &A->Node[N];
+    BOOLEAN ok;
+
+    NpuIntLock(core);
+    ok = !q->Running && q->Count == 0;
+    if (ok)
+        q->EscapeSubmitting++;
+    NpuIntUnlock(core);
+    return ok;
+}
+
+static VOID
+NmEscapeSubmitLeave(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    CORE_STATE *core = &A->Npu.Core[N];
+
+    NpuIntLock(core);
+    A->Node[N].EscapeSubmitting--;
+    NpuIntUnlock(core);
+    NmNodeKick(A, N);
 }
 
 NTSTATUS APIENTRY
@@ -140,7 +208,25 @@ NmEscape(
         req.OutLen = outLen;
     }
 
-    status = NmIoctl(a, &req, h->ioctl, &got);
+    /* M1: the Render path's two codes, answered here */
+    if (h->ioctl == IOCTL_RKNPU_MCDM_INFO || h->ioctl == IOCTL_RKNPU_MCDM_ALLOC) {
+        status = NmMcdmIoctl(a, dev, &req, h->ioctl, &got);
+    } else if (h->ioctl == IOCTL_RKNPU_SUBMIT) {
+        /* M1: a core whose dxgkrnl queue has work is busy for SUBMIT, and
+         * while a SUBMIT is in progress its queue does not start a job:
+         * charsiu takes another core, as for another handle's job */
+        ULONG core = (req.In != NULL && req.InLen >= sizeof(ULONG)) ? *(const ULONG *)req.In : ~0u;
+
+        if (core < NM_CORE_NODES && !NmEscapeSubmitEnter(a, core)) {
+            status = STATUS_DEVICE_BUSY;
+        } else {
+            status = NmIoctl(a, &req, h->ioctl, &got);
+            if (core < NM_CORE_NODES)
+                NmEscapeSubmitLeave(a, core);
+        }
+    } else {
+        status = NmIoctl(a, &req, h->ioctl, &got);
+    }
     if (got > outLen)
         got = outLen;
     if (scratch) {

@@ -1,14 +1,16 @@
 /*
- * rknpumcdm.h - the RK3588 NPU as an MCDM (WDDM compute-only) adapter, M0
+ * rknpumcdm.h - the RK3588 NPU as an MCDM (WDDM compute-only) adapter, M1
  *
  * What it is (docs/mcdm.md): a dxgkrnl adapter with ComputeOnly set, WDDM
  * 2.6, three engine nodes (one per NPU core, DXGK_ENGINE_TYPE_OTHER) and a
  * copy node that is the paging node, physical ("prototype") addressing, one
- * aperture segment. Nothing is scheduled on the NPU through dxgkrnl yet:
- * every submission completes at once. The NPU itself is driven by the same
- * core as rknpu.sys (../rknpu: m3.c, iommu.c, perf.c, hw.c, built here with
- * RKNPU_MCDM), reached through one D3DKMTEscape that carries the KMDF
- * driver's IOCTLs (escape.c, include/rknpu_escape.h).
+ * aperture segment. M1 (include/rknpu_mcdm.h): jobs come through
+ * D3DKMTRender on the core nodes and are scheduled by dxgkrnl; buffers are
+ * heaps, VidMm allocations the driver maps into the NPU IOMMU at fixed
+ * addresses. The NPU itself is driven by the same core as rknpu.sys
+ * (../rknpu: m3.c, iommu.c, perf.c, hw.c, built here with RKNPU_MCDM), and
+ * M0's escape (escape.c, include/rknpu_escape.h) still carries the KMDF
+ * driver's IOCTLs.
  *
  * The DDI shell follows maliwddm (github.com/gahingwoo/wddm-mali,
  * drivers/maliwddm: adapter.c, command.c, memory.c, wddm2x.c, wddm2plan.h;
@@ -26,6 +28,7 @@
 #include <ntstrsafe.h>
 
 #include "rknpu_escape.h"
+#include "rknpu_mcdm.h"
 
 #define NM_TAG                  'MPNR'
 
@@ -45,14 +48,23 @@
 #define NM_NODE_PAGING          3u
 #define NM_NODES                4u
 
-/* The one aperture segment (maliwddm memory.c, 2.x budget flags). Nothing
- * of the NPU's lives in it at M0: its buffers are the core's own. */
+/* The one aperture segment (maliwddm memory.c, 2.x budget flags). The heaps
+ * live in it; its offsets mean nothing to the NPU, which sees each heap at
+ * the address the driver gave it. 2 GiB: RKNPU_BO_MAX_TOTAL_IOMMU and room. */
 #define NM_SEGMENT_ID           1u
 #define NM_SEGMENT_BASE         0x2000000ULL
-#define NM_SEGMENT_SIZE         (256ULL * 1024 * 1024)
+#define NM_SEGMENT_SIZE         (2048ULL * 1024 * 1024)
 #define NM_DMA_BUFFER_SIZE      (4u * 1024u)
-#define NM_LIST_SIZE            64u
+#define NM_LIST_SIZE            256u            /* heaps a render names */
 #define NM_DMA_MARKER           0x304D4E52u     /* "RNM0" */
+
+/* A job context's stream slots: each holds one job's checked copies. */
+#define NM_SLOTS                4u
+#define NM_SLOT_BYTES           RKNPU_COPY_ARENA_BYTES
+#define NM_SLOT_WAIT_MS         2000u
+/* Jobs a core node holds between SubmitCommand and their completion. */
+#define NM_QUEUE_DEPTH          16u
+#define NM_DMA_PRIV_MAGIC       0x31504D4Eu     /* "NMP1" */
 
 /* QAI 47, DXGKQAITYPE_64BITONLYCAPS (maliwddm adapter.c) */
 #define NM_QAI_64BITONLYCAPS    47
@@ -69,17 +81,6 @@ typedef struct _NM_UMD_INFO {
     ULONG Reserved[2];
 } NM_UMD_INFO;
 
-/* An allocation: what a CreateAllocation private data asks for. */
-typedef struct _NM_ALLOC_INFO {
-    ULONG Magic;            /* NM_UMD_INFO_MAGIC */
-    ULONG Flags;            /* 0 */
-    ULONGLONG Size;
-} NM_ALLOC_INFO;
-
-typedef struct _NM_ALLOCATION {
-    SIZE_T Size;
-} NM_ALLOCATION;
-
 typedef struct _NM_ADAPTER NM_ADAPTER;
 
 /* A D3DKMT device: one "handle" of the KMDF uAPI (NPU_OWNER). */
@@ -90,10 +91,94 @@ typedef struct _NM_DEVICE {
     volatile LONG Escapes;
 } NM_DEVICE;
 
+/*
+ * An allocation (rknpu_mcdm_alloc). A heap has an NPU address from its
+ * creation (Iova, Size reserved) and, while VidMm has it in the aperture,
+ * its pages in the NPU IOMMU and a kernel mapping (Bo.Kva) for the stream
+ * copy and the status write. Bo is the core's view of it: m3.c's address
+ * check finds it through the IOMMU chunk table while it is mapped, and
+ * takes it as the opening device's (Bo.Owner). It is never on the core's
+ * buffer list, so CREATE_BO handles and handle cleanup never see it.
+ */
+typedef struct _NM_ALLOCATION {
+    SIZE_T Size;
+    ULONG Flags;            /* RKNPU_MCDM_ALLOC_* */
+    ULONG Iova;             /* heaps: reserved at creation, 0 otherwise */
+    NM_DEVICE *Device;      /* the device that opened it first */
+    PMDL Mdl;               /* while mapped: VidMm's pages (a partial MDL), mapped at Bo.Kva */
+    ULONG MappedPages;
+    NPU_BO Bo;
+} NM_ALLOCATION;
+
+/*
+ * A context: a device's queue on one node. On a core node it owns
+ * NM_SLOTS slots of NM_SLOT_BYTES, write-combined and mapped read-only for
+ * the NPU, where DxgkDdiRender puts each job's checked stream copies; a
+ * slot is busy from that render to the job's completion (or its
+ * cancellation), and Shadow is where the copies are checked (m3.c).
+ */
 typedef struct _NM_CONTEXT {
     NM_DEVICE *Device;
     UINT Node;
+    PMDL RingMdl;
+    PUCHAR Ring;
+    ULONG RingDma;
+    PUCHAR Shadow;
+    volatile LONG SlotBusy[NM_SLOTS];
+    ULONG NextSlot;
 } NM_CONTEXT;
+
+/* A job DMA buffer's private data: what DxgkDdiRender checked. */
+typedef struct _NM_DMA_PRIV {
+    ULONG Magic;            /* NM_DMA_PRIV_MAGIC; anything else carries no job */
+    ULONG Node;
+    ULONG TaskCount;
+    ULONG Slot;
+    ULONG CbufKey;
+    ULONG StatusOff;        /* into StatusAlloc */
+    ULONGLONG Seq;          /* the caller's */
+    NM_CONTEXT *Ctx;
+    NM_ALLOCATION *StatusAlloc;     /* a heap of this DMA buffer's allocation list */
+    rknpu_task Tasks[RKNPU_MAX_TASKS];  /* pointing at the slot's copies */
+} NM_DMA_PRIV;
+
+/* A job between SubmitCommand and its completion. */
+typedef struct _NM_QJOB {
+    ULONG Fence;
+    ULONG TaskCount;
+    ULONG CbufKey;
+    ULONG Slot;
+    NM_CONTEXT *Ctx;
+    PUCHAR StatusKva;       /* NULL: no status to write */
+    ULONGLONG Seq;
+    LONGLONG SubmitQpc;
+    LONGLONG StartQpc;
+    rknpu_task Tasks[RKNPU_MAX_TASKS];
+} NM_QJOB;
+
+/* A core node's queue. Only under the core's interrupt lock (NpuIntLock). */
+typedef struct _NM_NODE {
+    NM_QJOB Q[NM_QUEUE_DEPTH];
+    ULONG Head;
+    ULONG Count;
+    BOOLEAN Running;        /* Q[Head] is on the core */
+    BOOLEAN PreemptPending; /* answer PreemptFence when the running job ends */
+    BOOLEAN NeedReset;      /* a job faulted or was stopped: reset before the next start */
+    ULONG PreemptFence;
+    ULONG LastCompleted;
+    LONG EscapeSubmitting;  /* escaped SUBMITs in progress on this core (escape.c) */
+    ULONG QueueMax;
+    volatile LONG Renders, Refused, Started, Completed, Faulted, Preempted, Resets;
+} NM_NODE;
+
+/* What the interrupt has to tell dxgkrnl once the core's lock is dropped. */
+typedef struct _NM_NOTE {
+    DXGK_INTERRUPT_TYPE Type;
+    ULONG Fence;
+    ULONG LastCompleted;
+    ULONG Node;
+} NM_NOTE;
+#define NM_NOTES_MAX            2u
 
 struct _NM_ADAPTER {
     /* The shared core's device: everything rknpu.sys keeps (rknpu.h). */
@@ -105,12 +190,15 @@ struct _NM_ADAPTER {
     BOOLEAN UserAccess;     /* Device Parameters\UserAccess, as rknpu.sys reads it */
     LUID Luid;
 
-    /* Every submission completes at once (command.c); per node, the last
-     * fence told to dxgkrnl, for preemption and engine reset. */
+    /* The paging node completes at once (command.c): its last fence, for
+     * preemption and engine reset. The core nodes keep theirs in Node[]. */
     volatile LONG LastFence[NM_NODES];
     volatile LONG Submits[NM_NODES];
     volatile LONG Preempts;
     volatile LONG Resets;
+    NM_NODE Node[NM_CORE_NODES];
+    volatile LONG64 DxgSeq;     /* the core's job sequence for dxgkrnl jobs */
+    volatile LONG Heaps, HeapKib, Maps, Unmaps, OtherSubmits;
 
     /* For the trace and CollectDbgInfo */
     volatile LONG Escapes;
@@ -130,6 +218,12 @@ NTSTATUS APIENTRY NmEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE *Esc);
 BOOLEAN NmCallerAdmitted(_In_ NM_ADAPTER *A);
 
 /* command.c */
+ULONG NmNodeIsrLocked(_In_ NM_ADAPTER *A, _In_ ULONG N, _Out_writes_(NM_NOTES_MAX) NM_NOTE *Notes);
+VOID NmNotify(_In_ NM_ADAPTER *A, _In_reads_(Count) const NM_NOTE *Notes, _In_ ULONG Count);
+VOID NmNodeKick(_In_ NM_ADAPTER *A, _In_ ULONG N);
+VOID NmMcdmInfo(_In_ NM_ADAPTER *A, _Out_ rknpu_mcdm_info *Info);
+NTSTATUS NmAllocInfo(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_ const rknpu_mcdm_alloc_in *In,
+                     _Out_ rknpu_mcdm_alloc_out *Out);
 NTSTATUS APIENTRY NmCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE *Arg);
 NTSTATUS APIENTRY NmDestroyDevice(IN_CONST_HANDLE hDevice);
 NTSTATUS APIENTRY NmCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT *Arg);

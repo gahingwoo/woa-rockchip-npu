@@ -1,0 +1,239 @@
+/*
+ * rknpu_mcdm.h - M1 of rknpumcdm.sys: NPU jobs through the dxgkrnl scheduler
+ *
+ * M0 carried every rknpu.sys IOCTL over one D3DKMTEscape (rknpu_escape.h).
+ * M1 moves the job itself onto the adapter's engine nodes, so dxgkrnl
+ * schedules it and Task Manager sees it:
+ *
+ *   memory   An NPU heap is a VidMm allocation (D3DKMTCreateAllocation2
+ *            with rknpu_mcdm_alloc as its private data) in the adapter's
+ *            aperture segment. The driver gives it a fixed NPU address
+ *            (IOVA) when it is created and maps its pages into the NPU
+ *            IOMMU when VidMm maps it into the aperture
+ *            (DxgkDdiBuildPagingBuffer, MAP_APERTURE_SEGMENT), so the
+ *            address never changes while the heap lives. The caller makes it
+ *            resident (D3DKMTMakeResident) and maps it (D3DKMTLock2); charsiu's
+ *            buffers are carved out of heaps by port/mcdm_heap.h. IOCTL
+ *            RKNPU_MCDM_ALLOC_INFO returns a heap's NPU address.
+ *   jobs     One D3DKMTRender on the context of the chosen core's node, whose
+ *            command buffer holds one rknpu_mcdm_job and whose allocation
+ *            list names the device's heaps. DxgkDdiRender copies and checks
+ *            the streams (the same rules as SUBMIT with RKNPU_SUBMIT_COPY),
+ *            DxgkDdiSubmitCommand starts the job, the interrupt completes
+ *            it with DXGK_INTERRUPT_DMA_COMPLETED.
+ *   results  The job's rknpu_mcdm_status is written into the caller's heap
+ *            at status_addr before dxgkrnl is told; the caller waits on a
+ *            monitored fence its context signals after the job
+ *            (D3DKMTSignalSynchronizationObjectFromGpu) and then reads it.
+ *
+ * The escape still carries everything else, and every M0 IOCTL still works
+ * (CHARSIU_NPU_TRANSPORT=mcdm-escape), so the two paths compare on one
+ * board. Plain C, fixed-size fields, checked on the host (port/test/
+ * mcdmtest.c).
+ *
+ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#ifndef RKNPU_MCDM_H
+#define RKNPU_MCDM_H
+
+#include "rknpu_escape.h"
+
+#define RKNPU_MCDM_VERSION      1u      /* rknpu_mcdm_info.version: M1 */
+
+/*
+ * Two escape codes rknpu.sys never had (function codes past the M3 block).
+ * An M0 rknpumcdm.sys answers both with STATUS_INVALID_DEVICE_REQUEST, which
+ * is how the transport knows to stay on the escape path.
+ */
+#define RKNPU_FN_MCDM_INFO      0x8F0
+#define RKNPU_FN_MCDM_ALLOC     0x8F1
+#define IOCTL_RKNPU_MCDM_INFO   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_INFO, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_RKNPU_MCDM_ALLOC  CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_ALLOC, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/* rknpu_mcdm_info.caps */
+#define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
+
+/* MCDM_INFO, out (no input). The counters are the driver's since start. */
+typedef struct rknpu_mcdm_info {
+    unsigned int version;               /* RKNPU_MCDM_VERSION */
+    unsigned int caps;                  /* RKNPU_MCDM_CAP_* */
+    unsigned int cores;                 /* engine nodes 0 .. cores - 1 run jobs */
+    unsigned int paging_node;           /* the copy node that pages (runs no job) */
+    unsigned int job_size;              /* sizeof(rknpu_mcdm_job) */
+    unsigned int status_size;           /* sizeof(rknpu_mcdm_status) */
+    unsigned int heap_max_kib;          /* the largest heap the driver accepts */
+    unsigned int slot_bytes;            /* the most stream bytes one job may carry */
+    /* per core node */
+    unsigned int renders[RKNPU_NUM_CORES];     /* jobs DxgkDdiRender accepted */
+    unsigned int refused[RKNPU_NUM_CORES];     /* jobs it refused (a stream broke the rules, ...) */
+    unsigned int started[RKNPU_NUM_CORES];     /* jobs started on the core */
+    unsigned int completed[RKNPU_NUM_CORES];   /* DMA_COMPLETED for a job */
+    unsigned int faulted[RKNPU_NUM_CORES];     /* of those, DMA error or IOMMU fault */
+    unsigned int preempted[RKNPU_NUM_CORES];   /* preemption requests answered */
+    unsigned int resets[RKNPU_NUM_CORES];      /* engine resets (TDR) */
+    unsigned int queue_max[RKNPU_NUM_CORES];   /* deepest the core's queue was */
+    unsigned int heaps;                 /* heaps alive */
+    unsigned int heap_kib;              /* their size */
+    unsigned int maps;                  /* MAP_APERTURE_SEGMENT of a heap */
+    unsigned int unmaps;
+    unsigned int other_submits;         /* submissions with no job (paging, empty) */
+    unsigned int reserved[3];
+} rknpu_mcdm_info;
+
+/* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */
+typedef struct rknpu_mcdm_alloc_in {
+    unsigned int allocation;            /* D3DKMT_HANDLE */
+    unsigned int reserved;
+} rknpu_mcdm_alloc_in;
+
+/* MCDM_ALLOC, out */
+typedef struct rknpu_mcdm_alloc_out {
+    unsigned int npu_address;           /* the heap's byte 0 for the NPU; fixed for its life */
+    unsigned int flags;                 /* RKNPU_MCDM_ALLOC_* it was made with */
+    unsigned long long size;            /* bytes, a whole number of pages */
+} rknpu_mcdm_alloc_out;
+
+/* The private data of D3DKMTCreateAllocation2 for one heap. */
+#define RKNPU_MCDM_ALLOC_MAGIC  0x4E4D4B52u     /* "RKMN", as M0's */
+#define RKNPU_MCDM_ALLOC_HEAP   0x00000001u     /* an NPU heap: an IOVA, mapped with the aperture */
+
+typedef struct rknpu_mcdm_alloc {
+    unsigned int magic;                 /* RKNPU_MCDM_ALLOC_MAGIC */
+    unsigned int flags;                 /* RKNPU_MCDM_ALLOC_HEAP, or 0 (M0's plain allocation) */
+    unsigned long long size;            /* bytes; rounded up to pages */
+} rknpu_mcdm_alloc;
+
+#define RKNPU_MCDM_HEAP_MAX     (256ull << 20)  /* one heap; RKNPU_BO_MAX_SIZE fits four times */
+
+/*
+ * One job, the whole D3DKMTRender command buffer. The tasks are SUBMIT's
+ * (rknpu_submit_in), always run as copies (RKNPU_SUBMIT_COPY): the driver
+ * copies each stream out of the caller's heap into memory of its own,
+ * checks the copy and runs it.
+ */
+#define RKNPU_MCDM_JOB_MAGIC    0x424A4E52u     /* "RNJB" */
+#define RKNPU_MCDM_STATUS_ALIGN 64u
+
+typedef struct rknpu_mcdm_job {
+    unsigned int magic;                 /* RKNPU_MCDM_JOB_MAGIC */
+    unsigned int version;               /* RKNPU_MCDM_VERSION */
+    unsigned int core;                  /* the node the context was made on */
+    unsigned int task_count;            /* 1 .. RKNPU_MAX_TASKS */
+    unsigned long long seq;             /* the caller's, echoed in the status (nonzero) */
+    unsigned int status_addr;           /* NPU address of an rknpu_mcdm_status in one of the
+                                         * caller's heaps, RKNPU_MCDM_STATUS_ALIGN aligned */
+    unsigned int flags;                 /* 0 */
+    rknpu_task tasks[RKNPU_MAX_TASKS];
+} rknpu_mcdm_job;
+
+/* The bytes of a job of n tasks: the command buffer carries only those. */
+RKNPU_INLINE unsigned int rknpu_mcdm_job_bytes(unsigned int n)
+{
+    return (unsigned int)(sizeof(rknpu_mcdm_job) - sizeof(rknpu_task) * (RKNPU_MAX_TASKS - n));
+}
+
+/*
+ * What the driver checks before it looks at a stream: 0, or why not. len is
+ * the command length the runtime passed, node the context's node, cores the
+ * engine nodes that run jobs.
+ */
+#define RKNPU_MCDM_JOB_OK           0
+#define RKNPU_MCDM_JOB_SHORT        1   /* shorter than the header or than its tasks */
+#define RKNPU_MCDM_JOB_MAGIC_BAD    2   /* magic or version */
+#define RKNPU_MCDM_JOB_NODE         3   /* core is not the context's node, or no job node */
+#define RKNPU_MCDM_JOB_TASKS        4   /* task_count 0 or above RKNPU_MAX_TASKS */
+#define RKNPU_MCDM_JOB_TASK         5   /* a stream not 16-byte aligned, or its count 0 or too big */
+#define RKNPU_MCDM_JOB_STATUS       6   /* status_addr 0 or misaligned */
+#define RKNPU_MCDM_JOB_FLAGS        7   /* unknown flags, or seq 0 */
+#define RKNPU_MCDM_JOB_STREAMS      8   /* the streams together exceed slot_bytes */
+
+/* A task's stream as the PC fetches it: pairs of 8-byte entries. */
+RKNPU_INLINE unsigned int rknpu_mcdm_fetched_bytes(const rknpu_task *t)
+{
+    return ((t->regcmd_count + 1u) / 2u) * 2u * 8u;
+}
+
+RKNPU_INLINE int rknpu_mcdm_job_check(const rknpu_mcdm_job *j, unsigned int len, unsigned int node,
+                                      unsigned int cores, unsigned int slot_bytes)
+{
+    unsigned int i, total = 0;
+
+    if (len < rknpu_mcdm_job_bytes(1))
+        return RKNPU_MCDM_JOB_SHORT;
+    if (j->magic != RKNPU_MCDM_JOB_MAGIC || j->version != RKNPU_MCDM_VERSION)
+        return RKNPU_MCDM_JOB_MAGIC_BAD;
+    if (node >= cores || j->core != node)
+        return RKNPU_MCDM_JOB_NODE;
+    if (j->task_count == 0 || j->task_count > RKNPU_MAX_TASKS)
+        return RKNPU_MCDM_JOB_TASKS;
+    if (len < rknpu_mcdm_job_bytes(j->task_count))
+        return RKNPU_MCDM_JOB_SHORT;
+    if (j->flags != 0 || j->seq == 0)
+        return RKNPU_MCDM_JOB_FLAGS;
+    if (j->status_addr == 0 || (j->status_addr & (RKNPU_MCDM_STATUS_ALIGN - 1u)))
+        return RKNPU_MCDM_JOB_STATUS;
+    for (i = 0; i < j->task_count; i++) {
+        const rknpu_task *t = &j->tasks[i];
+
+        if ((t->regcmd & 0xFu) || t->regcmd_count == 0 || t->regcmd_count > RKNPU_MAX_REGCMD)
+            return RKNPU_MCDM_JOB_TASK;
+        total += rknpu_mcdm_fetched_bytes(t);
+        if (total > slot_bytes)
+            return RKNPU_MCDM_JOB_STREAMS;
+    }
+    return RKNPU_MCDM_JOB_OK;
+}
+
+/*
+ * A finished job, as the driver writes it into the caller's heap: every
+ * field first, then `seq` last, so a reader that sees its own seq sees the
+ * rest. 64 bytes, one write-combined burst.
+ */
+typedef struct rknpu_mcdm_status {
+    unsigned long long seq;             /* the job's seq: written last */
+    unsigned int result;                /* RKNPU_JOB_* */
+    unsigned int core;
+    unsigned int raw_status;            /* PC INTERRUPT_RAW_STATUS at the last interrupt */
+    unsigned int task_status;
+    unsigned int tasks_done;
+    unsigned int task_count;
+    unsigned int isr_count;
+    unsigned int hw_us;                 /* first OPERATION_ENABLE to the last interrupt */
+    unsigned int fault_addr;            /* RKNPU_JOB_MMU_FAULT */
+    unsigned int fault_status;
+    unsigned int fence;                 /* dxgkrnl's submission fence */
+    unsigned int queue_us;              /* DxgkDdiSubmitCommand to the first OPERATION_ENABLE */
+    unsigned int reserved[2];
+} rknpu_mcdm_status;
+
+/* The status as SUBMIT and WAIT would have said it (for device_rknpu.c). */
+RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wait_out *o)
+{
+    unsigned int i;
+    unsigned char *p = (unsigned char *)o;
+
+    for (i = 0; i < sizeof(*o); i++)
+        p[i] = 0;
+    o->seqno = s->seq;
+    o->result = s->result;
+    o->core = s->core;
+    o->raw_status = s->raw_status;
+    o->task_status = s->task_status;
+    o->tasks_done = s->tasks_done;
+    o->task_count = s->task_count;
+    o->isr_count = s->isr_count;
+    o->hw_us = s->hw_us;
+    o->fault_addr = s->fault_addr;
+    o->fault_status = s->fault_status;
+}
+
+typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == 160 ? 1 : -1];
+typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
+typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
+typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];
+typedef char rknpu_mcdm_job_size_check[sizeof(rknpu_mcdm_job) == 32 + 8 * RKNPU_MAX_TASKS ? 1 : -1];
+typedef char rknpu_mcdm_status_size_check[sizeof(rknpu_mcdm_status) == 64 ? 1 : -1];
+
+#endif /* RKNPU_MCDM_H */

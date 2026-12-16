@@ -99,6 +99,7 @@
     <ClInclude Include="..\rknpu\rknpu.h" />
     <ClInclude Include="..\rknpu\rknpu_os.h" />
     <ClInclude Include="..\..\include\rknpu_escape.h" />
+    <ClInclude Include="..\..\include\rknpu_mcdm.h" />
     <ClInclude Include="..\..\include\rknpu_ioctl.h" />
   </ItemGroup>
 

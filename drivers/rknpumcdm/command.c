@@ -1,15 +1,27 @@
 /*
- * command.c - rknpumcdm: devices, contexts, allocations, paging, and the
- *             scheduler DDIs, at M0
+ * command.c - rknpumcdm: devices, contexts, heaps, paging, and the
+ *             scheduler DDIs, at M1
  *
- * M0 submits nothing to the NPU through dxgkrnl: the NPU runs only what the
- * escapes carry (escape.c). What dxgkrnl itself sends is still answered as
- * a working adapter must: every submission, on any node, completes at once
- * with DXGK_INTERRUPT_DMA_COMPLETED, a preemption request is answered with
- * the last completed fence, and an engine reset aborts nothing. This is
- * maliwddm's copy node (wddm2x.c MwCopyNodeSubmit, MwCopyNodePreempt; same
- * author, GPL-2.0) applied to all four nodes. M1 moves the job kick into
- * Render/SubmitCommand on the core nodes.
+ * M1 (include/rknpu_mcdm.h): an NPU job is one D3DKMTRender on the context
+ * of a core's node. DxgkDdiRender copies the job's streams out of the
+ * caller's heaps into a slot of the context and checks the copies, as an
+ * escaped SUBMIT with RKNPU_SUBMIT_COPY does (m3.c). DxgkDdiSubmitCommand
+ * puts the job on the core's queue and starts it if the core is free; the
+ * interrupt writes the job's status into the caller's heap, tells dxgkrnl
+ * DXGK_INTERRUPT_DMA_COMPLETED and starts the next one. The queues live
+ * under dxgkrnl's interrupt lock (DxgkCbSynchronizeExecution, NmSync) and
+ * the core's own (NpuIntLock), in that order, as in the ISR.
+ *
+ * Heaps get their NPU address when they are created and their pages in the
+ * NPU IOMMU when VidMm maps them into the aperture (BuildPagingBuffer, on
+ * the CPU, as maliwddm memory.c and viogpu3d do), so the address a stream
+ * holds stays right across eviction.
+ *
+ * The paging node completes everything at once, as at M0 (maliwddm
+ * wddm2x.c MwCopyNodeSubmit; same author, GPL-2.0). A preemption is
+ * answered at the DMA buffer boundary: the running job finishes, the queued
+ * ones go back to dxgkrnl. An engine reset stops the core's job and resets
+ * the core through _DSM (m3.c).
  *
  * Not board-tested.
  *
@@ -42,8 +54,9 @@ NmCreateDevice(
     return STATUS_SUCCESS;
 }
 
-/* The handle closes: its jobs end and its buffers go (m3.c), as when a
- * \\.\RKNPU handle of rknpu.sys closes. */
+/* The handle closes: its escaped jobs end and its CREATE_BO buffers go
+ * (m3.c), as when a \\.\RKNPU handle of rknpu.sys closes. Its contexts and
+ * heaps went before it. */
 NTSTATUS APIENTRY
 NmDestroyDevice(
     IN_CONST_HANDLE hDevice
@@ -56,6 +69,124 @@ NmDestroyDevice(
     InterlockedDecrement(&a->Devices);
     ExFreePoolWithTag(dev, NM_TAG);
     return STATUS_SUCCESS;
+}
+
+/* The context's stream slots and the cached copy they are checked in. */
+static VOID
+NmCtxRingFree(
+    _In_ NM_ADAPTER *A,
+    _Inout_ NM_CONTEXT *Ctx
+    )
+{
+    if (Ctx->Ring) {
+        NpuLockAcquire(A->Npu.BoLock);
+        NpuMmuUnmapLocked(&A->Npu, Ctx->RingDma, (SIZE_T)NM_SLOTS * NM_SLOT_BYTES);
+        NpuLockRelease(A->Npu.BoLock);
+        MmUnmapLockedPages(Ctx->Ring, Ctx->RingMdl);
+        MmFreePagesFromMdl(Ctx->RingMdl);
+        ExFreePoolWithTag(Ctx->RingMdl, 0);
+        Ctx->Ring = NULL;
+        Ctx->RingMdl = NULL;
+        Ctx->RingDma = 0;
+    }
+    if (Ctx->Shadow) {
+        ExFreePoolWithTag(Ctx->Shadow, NM_TAG);
+        Ctx->Shadow = NULL;
+    }
+}
+
+/* Made on the context's first job (m3.c NpuArenaEnsure's IOMMU branch):
+ * any pages, write-combined, READ ONLY for the NPU, named by no stream. */
+static NTSTATUS
+NmCtxRingEnsure(
+    _In_ NM_ADAPTER *A,
+    _Inout_ NM_CONTEXT *Ctx
+    )
+{
+    SIZE_T bytes = (SIZE_T)NM_SLOTS * NM_SLOT_BYTES;
+    PHYSICAL_ADDRESS low, high, skip;
+    PMDL mdl;
+    PUCHAR va;
+    ULONG dma = 0;
+    NTSTATUS status;
+
+    if (Ctx->Ring)
+        return STATUS_SUCCESS;
+    if (!Ctx->Shadow) {
+        Ctx->Shadow = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, NM_SLOT_BYTES, NM_TAG);
+        if (!Ctx->Shadow)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    low.QuadPart = 0;
+    skip.QuadPart = 0;
+    high.QuadPart = 0xFFFFFFFFFFll;
+    mdl = MmAllocatePagesForMdlEx(low, high, skip, bytes, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+    if (!mdl)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    va = (PUCHAR)MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                                              NormalPagePriority | MdlMappingNoExecute);
+    if (!va) {
+        MmFreePagesFromMdl(mdl);
+        ExFreePoolWithTag(mdl, 0);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    NpuDevZero(va, bytes);      /* write-combined (rknpu.h) */
+    NpuLockAcquire(A->Npu.BoLock);
+    status = NpuMmuMapLocked(&A->Npu, mdl, bytes, FALSE, NULL, &dma);
+    NpuLockRelease(A->Npu.BoLock);
+    if (!NT_SUCCESS(status)) {
+        MmUnmapLockedPages(va, mdl);
+        MmFreePagesFromMdl(mdl);
+        ExFreePoolWithTag(mdl, 0);
+        return status;
+    }
+    Ctx->RingMdl = mdl;
+    Ctx->Ring = va;
+    Ctx->RingDma = dma;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * A free slot, taken. A slot frees when its job completes, so a caller
+ * that runs more than NM_SLOTS jobs ahead on one context waits here, in
+ * its own thread, for the oldest; after NM_SLOT_WAIT_MS it gets
+ * STATUS_DEVICE_BUSY (a hung core is the TDR's business).
+ */
+static NTSTATUS
+NmCtxSlotTake(
+    _Inout_ NM_CONTEXT *Ctx,
+    _Out_ ULONG *Slot
+    )
+{
+    LONGLONG start = (LONGLONG)KeQueryInterruptTime();
+    LARGE_INTEGER pause;
+    ULONG i;
+
+    pause.QuadPart = -1000;     /* 100 us */
+    for (;;) {
+        for (i = 0; i < NM_SLOTS; i++) {
+            ULONG s = (Ctx->NextSlot + i) % NM_SLOTS;
+
+            if (InterlockedCompareExchange(&Ctx->SlotBusy[s], 1, 0) == 0) {
+                Ctx->NextSlot = s + 1;
+                *Slot = s;
+                return STATUS_SUCCESS;
+            }
+        }
+        if ((LONGLONG)KeQueryInterruptTime() - start > (LONGLONG)NM_SLOT_WAIT_MS * 10000)
+            return STATUS_DEVICE_BUSY;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &pause);
+    }
+}
+
+static __forceinline VOID
+NmCtxSlotFree(
+    _In_opt_ NM_CONTEXT *Ctx,
+    _In_ ULONG Slot
+    )
+{
+    if (Ctx && Slot < NM_SLOTS)
+        InterlockedExchange(&Ctx->SlotBusy[Slot], 0);
 }
 
 NTSTATUS APIENTRY
@@ -76,29 +207,175 @@ NmCreateContext(
     Arg->hContext = ctx;
     Arg->ContextInfo.DmaBufferSize = NM_DMA_BUFFER_SIZE;
     Arg->ContextInfo.DmaBufferSegmentSet = 0;           /* system memory */
-    /* the same as QUERYSEGMENT4's PagingBufferPrivateDataSize */
-    Arg->ContextInfo.DmaBufferPrivateDataSize = 0;
+    /* what DxgkDdiRender hands SubmitCommand (maliwddm sizes it the same way) */
+    Arg->ContextInfo.DmaBufferPrivateDataSize = sizeof(NM_DMA_PRIV);
     Arg->ContextInfo.AllocationListSize = NM_LIST_SIZE;
     Arg->ContextInfo.PatchLocationListSize = NM_LIST_SIZE;
     return STATUS_SUCCESS;
 }
 
+/* dxgkrnl destroys a context once none of its DMA buffers is in flight. */
 NTSTATUS APIENTRY
 NmDestroyContext(
     IN_CONST_HANDLE hContext
     )
 {
-    ExFreePoolWithTag(hContext, NM_TAG);
+    NM_CONTEXT *ctx = (NM_CONTEXT *)hContext;
+
+    NmCtxRingFree(ctx->Device->Adapter, ctx);
+    ExFreePoolWithTag(ctx, NM_TAG);
     return STATUS_SUCCESS;
 }
 
-/* --------------------------------------------------------- allocations */
+/* ---------------------------------------------------------------- heaps */
+
+/* An MDL of NmHeapMap's: the pages are VidMm's to unlock, not ours. */
+static VOID
+NmMdlFree(
+    _In_ PMDL Mdl
+    )
+{
+    Mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+    IoFreeMdl(Mdl);
+}
+
+/* The kernel view and the IOMMU entries of a mapped heap go (the range
+ * stays reserved). PASSIVE_LEVEL. */
+static VOID
+NmHeapUnmap(
+    _In_ NM_ADAPTER *A,
+    _Inout_ NM_ALLOCATION *Al
+    )
+{
+    PMDL mdl;
+    PVOID va;
+
+    NpuLockAcquire(A->Npu.BoLock);
+    NpuMmuClearLocked(&A->Npu, Al->Iova, Al->Size, Al->MappedPages);
+    mdl = Al->Mdl;
+    va = Al->Bo.Kva;
+    Al->Mdl = NULL;
+    Al->Bo.Mdl = NULL;
+    Al->Bo.Kva = NULL;
+    Al->MappedPages = 0;
+    NpuLockRelease(A->Npu.BoLock);
+    if (mdl) {
+        if (va)
+            MmUnmapLockedPages(va, mdl);
+        NmMdlFree(mdl);
+    }
+}
 
 /*
- * VidMm allocations in the one aperture segment. M0's NPU buffers are the
- * core's own (CREATE_BO over an escape), so nothing maps these into the
- * NPU yet; they exist so dxgkrnl and a D3DKMT client can make them (M1
- * turns them into the job's buffers). Size from NM_ALLOC_INFO.
+ * VidMm maps a heap into the aperture: the same pages go into the NPU
+ * IOMMU at the heap's address, and into the kernel, write-combined, for
+ * the stream copy and the status write. VidMm keeps the pages until the
+ * unmap returns (maliwddm memory.c). The view is an MDL of our own that
+ * lists VidMm's page frames: VidMm's MDL may already be mapped to system
+ * space, and a partial MDL of it (IoBuildPartialMdl) would inherit that
+ * mapping and its cache type, so it is neither mapped nor changed here.
+ * The frames stay locked by VidMm while the heap is mapped; ours only
+ * says so (MDL_PAGES_LOCKED), and is cleared before the MDL is freed.
+ */
+static VOID
+NmHeapMap(
+    _In_ NM_ADAPTER *A,
+    _In_ const DXGKARG_BUILDPAGINGBUFFER *Arg
+    )
+{
+    NM_ALLOCATION *al = (NM_ALLOCATION *)Arg->MapApertureSegment.hAllocation;
+    PMDL src = Arg->MapApertureSegment.pMdl, mdl;
+    PUCHAR srcVa, va;
+    SIZE_T pages, bytes;
+    NTSTATUS status;
+
+    if (al == NULL || al->Iova == 0 || src == NULL || !A->Started)
+        return;
+    pages = Arg->MapApertureSegment.NumberOfPages;
+    if (pages > (al->Size >> PAGE_SHIFT))
+        pages = al->Size >> PAGE_SHIFT;
+    if (pages == 0 || MmGetMdlByteOffset(src) != 0) {
+        NmLog(A, L"Fail_HeapMapMdl", (ULONG)MmGetMdlByteOffset(src));
+        return;
+    }
+    if (pages < (al->Size >> PAGE_SHIFT))
+        NmLog(A, L"HeapMapPartial", (ULONG)pages);     /* the rest faults if a stream names it */
+    if (al->Mdl)
+        NmHeapUnmap(A, al);     /* mapped again without an unmap */
+    if ((SIZE_T)Arg->MapApertureSegment.MdlOffset + pages > ADDRESS_AND_SIZE_TO_SPAN_PAGES(
+            MmGetMdlVirtualAddress(src), MmGetMdlByteCount(src))) {
+        NmLog(A, L"Fail_HeapMapRange", (ULONG)pages);
+        return;
+    }
+    bytes = pages << PAGE_SHIFT;
+    /* page aligned, so the new MDL has no byte offset and exactly `pages` frames */
+    srcVa = (PUCHAR)PAGE_ALIGN(MmGetMdlVirtualAddress(src)) +
+            ((SIZE_T)Arg->MapApertureSegment.MdlOffset << PAGE_SHIFT);
+    mdl = IoAllocateMdl(srcVa, (ULONG)bytes, FALSE, FALSE, NULL);
+    if (!mdl) {
+        NmLog(A, L"Fail_HeapMapAlloc", (ULONG)pages);
+        return;
+    }
+    RtlCopyMemory(MmGetMdlPfnArray(mdl), MmGetMdlPfnArray(src) + Arg->MapApertureSegment.MdlOffset,
+                  pages * sizeof(PFN_NUMBER));
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    va = (PUCHAR)MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                                              NormalPagePriority | MdlMappingNoExecute);
+    if (!va) {
+        NmMdlFree(mdl);
+        NmLog(A, L"Fail_HeapMapView", (ULONG)pages);
+        return;
+    }
+    /* Whatever VidMm left in the CPU caches for these pages (it may have
+     * zeroed them through a cached view) leaves now, before the NPU writes
+     * under it: maintenance by VA reaches the lines whatever the view. */
+    RknpuDcCleanInvalidate(va, bytes);
+
+    NpuLockAcquire(A->Npu.BoLock);
+    al->Bo.Kva = va;
+    al->Bo.Mdl = mdl;
+    al->Bo.Size = bytes;
+    status = NpuMmuMapAtLocked(&A->Npu, al->Iova, al->Size, MmGetMdlPfnArray(mdl), (ULONG)pages, TRUE, &al->Bo);
+    if (NT_SUCCESS(status)) {
+        al->Mdl = mdl;
+        al->MappedPages = (ULONG)pages;
+    } else {
+        al->Bo.Kva = NULL;
+        al->Bo.Mdl = NULL;
+    }
+    NpuLockRelease(A->Npu.BoLock);
+    if (!NT_SUCCESS(status)) {
+        MmUnmapLockedPages(va, mdl);
+        NmMdlFree(mdl);
+        NmLog(A, L"Fail_HeapMapIommu", (ULONG)status);
+        return;
+    }
+    InterlockedIncrement(&A->Maps);
+}
+
+static VOID
+NmAllocFree(
+    _In_ NM_ADAPTER *A,
+    _In_ NM_ALLOCATION *Al
+    )
+{
+    if (Al->Iova) {
+        if (Al->Mdl)
+            NmHeapUnmap(A, Al);
+        NpuLockAcquire(A->Npu.BoLock);
+        NpuMmuReleaseLocked(&A->Npu, Al->Iova, Al->Size, 0);
+        NpuLockRelease(A->Npu.BoLock);
+        InterlockedDecrement(&A->Heaps);
+        InterlockedAdd(&A->HeapKib, -(LONG)(Al->Size >> 10));
+    }
+    ExFreePoolWithTag(Al, NM_TAG);
+}
+
+/*
+ * VidMm allocations in the one aperture segment. RKNPU_MCDM_ALLOC_HEAP is
+ * an NPU heap: its NPU address is reserved here, so the caller can build
+ * streams before the heap is ever resident. Without the flag it is M0's
+ * plain allocation, which the NPU never sees.
  */
 NTSTATUS APIENTRY
 NmCreateAllocation(
@@ -106,25 +383,51 @@ NmCreateAllocation(
     DXGKARG_CREATEALLOCATION *Arg
     )
 {
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+    NTSTATUS status = STATUS_SUCCESS;
     UINT i;
 
-    UNREFERENCED_PARAMETER(hAdapter);
     for (i = 0; i < Arg->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *info = &Arg->pAllocationInfo[i];
-        const NM_ALLOC_INFO *in = (const NM_ALLOC_INFO *)info->pPrivateDriverData;
+        const rknpu_mcdm_alloc *in = (const rknpu_mcdm_alloc *)info->pPrivateDriverData;
         NM_ALLOCATION *al = NULL;
+        BOOLEAN heap;
 
-        if (in != NULL && info->PrivateDriverDataSize >= sizeof(*in) && in->Magic == NM_UMD_INFO_MAGIC &&
-            in->Size != 0 && in->Size <= NM_SEGMENT_SIZE)
-            al = (NM_ALLOCATION *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*al), NM_TAG);
-        if (al == NULL) {
-            UINT j;
-
-            for (j = 0; j < i; j++)
-                ExFreePoolWithTag(Arg->pAllocationInfo[j].hAllocation, NM_TAG);
-            return STATUS_INVALID_PARAMETER;
+        info->hAllocation = NULL;
+        if (in == NULL || info->PrivateDriverDataSize < sizeof(*in) || in->magic != RKNPU_MCDM_ALLOC_MAGIC ||
+            (in->flags & ~RKNPU_MCDM_ALLOC_HEAP) || in->size == 0 ||
+            in->size > ((in->flags & RKNPU_MCDM_ALLOC_HEAP) ? RKNPU_MCDM_HEAP_MAX : NM_SEGMENT_SIZE)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
         }
-        al->Size = (SIZE_T)ROUND_TO_PAGES(in->Size);
+        heap = (in->flags & RKNPU_MCDM_ALLOC_HEAP) ? TRUE : FALSE;
+        if (heap && (!a->Npu.Mmu.On || !a->Started)) {
+            status = STATUS_NOT_SUPPORTED;      /* bypass mode (M6Iommu = 0): escapes only */
+            break;
+        }
+        al = (NM_ALLOCATION *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*al), NM_TAG);
+        if (al == NULL) {
+            status = STATUS_NO_MEMORY;
+            break;
+        }
+        al->Size = (SIZE_T)ROUND_TO_PAGES(in->size);
+        al->Flags = in->flags;
+        InitializeListHead(&al->Bo.Link);
+        InitializeListHead(&al->Bo.HashLink);
+        if (heap) {
+            NpuLockAcquire(a->Npu.BoLock);
+            status = NpuMmuReserveLocked(&a->Npu, al->Size, &al->Iova);
+            NpuLockRelease(a->Npu.BoLock);
+            if (!NT_SUCCESS(status)) {
+                ExFreePoolWithTag(al, NM_TAG);
+                break;
+            }
+            al->Bo.Dma = al->Iova;
+            al->Bo.Size = al->Size;
+            al->Bo.Cached = FALSE;
+            InterlockedIncrement(&a->Heaps);
+            InterlockedAdd(&a->HeapKib, (LONG)(al->Size >> 10));
+        }
         info->hAllocation = al;
         info->Size = al->Size;
         info->Alignment = 0;
@@ -139,25 +442,35 @@ NmCreateAllocation(
         info->pAllocationUsageHint = NULL;
         info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
         info->Flags.Value = 0;
-        info->Flags.CpuVisible = TRUE;
+        info->Flags.CpuVisible = TRUE;  /* not Cached: the segment is not coherent, so VidMm maps it
+                                         * write-combined, as the kernel view is */
+    }
+    if (!NT_SUCCESS(status)) {
+        UINT j;
+
+        for (j = 0; j < i; j++)
+            if (Arg->pAllocationInfo[j].hAllocation)
+                NmAllocFree(a, (NM_ALLOCATION *)Arg->pAllocationInfo[j].hAllocation);
+        return status;
     }
     if (Arg->Flags.Resource && Arg->hResource == NULL)
         Arg->hResource = (HANDLE)hAdapter;
     return STATUS_SUCCESS;
 }
 
+/* VidMm has unmapped and idled it; the range and the record go. */
 NTSTATUS APIENTRY
 NmDestroyAllocation(
     IN_CONST_HANDLE hAdapter,
     const DXGKARG_DESTROYALLOCATION *Arg
     )
 {
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
     UINT i;
 
-    UNREFERENCED_PARAMETER(hAdapter);
     for (i = 0; i < Arg->NumAllocations; i++)
         if (Arg->pAllocationList[i] != NULL)
-            ExFreePoolWithTag(Arg->pAllocationList[i], NM_TAG);
+            NmAllocFree(a, (NM_ALLOCATION *)Arg->pAllocationList[i]);
     return STATUS_SUCCESS;
 }
 
@@ -193,10 +506,38 @@ NmGetStandardAllocationDriverData(
 }
 
 /*
- * The device's view of an allocation: dxgkrnl's handle data, through
- * AcquireHandleData (maliwddm memory.c MwAllocFromHandle: GetHandleData
- * returns NULL to a WDDM 2.x driver).
+ * A D3DKMT allocation handle of the calling process, as our record:
+ * DxgkCbAcquireHandleData (maliwddm memory.c MwAllocFromHandle:
+ * GetHandleData returns NULL to a WDDM 2.x driver). The allocation lives
+ * until DestroyAllocation, so the reference is released at once.
  */
+static NM_ALLOCATION *
+NmAllocFromHandle(
+    _In_ NM_ADAPTER *A,
+    _In_ D3DKMT_HANDLE H
+    )
+{
+    DXGKARGCB_GETHANDLEDATA get = {0};
+    DXGKARG_RELEASE_HANDLE release = NULL;
+    PVOID p;
+
+    if (A->Dxgk.DxgkCbAcquireHandleData == NULL || A->Dxgk.DxgkCbReleaseHandleData == NULL)
+        return NULL;
+    get.hObject = H;
+    get.Type = DXGK_HANDLE_ALLOCATION;
+    p = A->Dxgk.DxgkCbAcquireHandleData(&get, &release);
+    if (p != NULL) {
+        DXGKARGCB_RELEASEHANDLEDATA rel = {0};
+
+        rel.ReleaseHandle = release;
+        rel.Type = DXGK_HANDLE_ALLOCATION;
+        A->Dxgk.DxgkCbReleaseHandleData(rel);
+    }
+    return (NM_ALLOCATION *)p;
+}
+
+/* The first device to open a heap owns it for the address check: only its
+ * streams may name the heap, and only its jobs write their status there. */
 NTSTATUS APIENTRY
 NmOpenAllocation(
     IN_CONST_HANDLE hDevice,
@@ -208,24 +549,15 @@ NmOpenAllocation(
     UINT i;
 
     for (i = 0; i < Arg->NumAllocations; i++) {
-        DXGKARGCB_GETHANDLEDATA get = {0};
-        PVOID p = NULL;
+        NM_ALLOCATION *al = NmAllocFromHandle(a, Arg->pOpenAllocation[i].hAllocation);
 
-        get.hObject = Arg->pOpenAllocation[i].hAllocation;
-        get.Type = DXGK_HANDLE_ALLOCATION;
-        if (a->Dxgk.DxgkCbAcquireHandleData != NULL && a->Dxgk.DxgkCbReleaseHandleData != NULL) {
-            DXGKARG_RELEASE_HANDLE release = NULL;
-
-            p = a->Dxgk.DxgkCbAcquireHandleData(&get, &release);
-            if (p != NULL) {
-                DXGKARGCB_RELEASEHANDLEDATA rel = {0};
-
-                rel.ReleaseHandle = release;
-                rel.Type = DXGK_HANDLE_ALLOCATION;
-                a->Dxgk.DxgkCbReleaseHandleData(rel);
-            }
+        if (al != NULL && al->Device == NULL) {
+            NpuLockAcquire(a->Npu.BoLock);
+            al->Device = dev;
+            al->Bo.Owner = (NPU_OWNER)dev;
+            NpuLockRelease(a->Npu.BoLock);
         }
-        Arg->pOpenAllocation[i].hDeviceSpecificAllocation = p;
+        Arg->pOpenAllocation[i].hDeviceSpecificAllocation = al;
     }
     return STATUS_SUCCESS;
 }
@@ -241,13 +573,37 @@ NmCloseAllocation(
     return STATUS_SUCCESS;
 }
 
+/* IOCTL_RKNPU_MCDM_ALLOC (escape.c): a heap's NPU address, for its owner. */
+NTSTATUS
+NmAllocInfo(
+    _In_ NM_ADAPTER *A,
+    _In_ NM_DEVICE *Dev,
+    _In_ const rknpu_mcdm_alloc_in *In,
+    _Out_ rknpu_mcdm_alloc_out *Out
+    )
+{
+    NM_ALLOCATION *al;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (In->reserved != 0)
+        return STATUS_INVALID_PARAMETER;
+    al = NmAllocFromHandle(A, (D3DKMT_HANDLE)In->allocation);
+    if (al == NULL || al->Device != Dev)
+        return STATUS_INVALID_HANDLE;
+    Out->npu_address = al->Iova;
+    Out->flags = al->Flags;
+    Out->size = al->Size;
+    return STATUS_SUCCESS;
+}
+
 /*
- * Paging. With one aperture segment and nothing of the NPU's in it there
- * is nothing to transfer, fill or map at M0. dxgmms2 accepts only
- * STATUS_SUCCESS or STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER here (anything
- * else is bugcheck 0x10E), and a DMA buffer handed over gets an 8-byte
- * marker so no paging submission is empty (maliwddm memory.c and wddm2x.c
- * Mw2xPagingFill).
+ * Paging, on the CPU while the buffer is built: a heap's map and unmap
+ * (above); nothing else needs doing with one aperture segment. dxgmms2
+ * accepts only STATUS_SUCCESS or STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
+ * here (anything else is bugcheck 0x10E), and a DMA buffer handed over gets
+ * an 8-byte marker so no paging submission is empty; with no room for it,
+ * the new buffer is asked for before anything is done, so nothing is done
+ * twice (maliwddm memory.c and wddm2x.c Mw2xPagingFill).
  */
 NTSTATUS APIENTRY
 NmBuildPagingBuffer(
@@ -255,32 +611,212 @@ NmBuildPagingBuffer(
     DXGKARG_BUILDPAGINGBUFFER *Arg
     )
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+
+    if (Arg->pDmaBuffer != NULL && Arg->DmaSize != 0 && Arg->DmaSize < 8)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    switch (Arg->Operation) {
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+        NmHeapMap(a, Arg);
+        break;
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
+        NM_ALLOCATION *al = (NM_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
+
+        if (al != NULL && al->Iova != 0 && al->Mdl != NULL) {
+            NmHeapUnmap(a, al);
+            InterlockedIncrement(&a->Unmaps);
+        }
+        break;
+    }
+    default:
+        break;
+    }
     if (Arg->pDmaBuffer == NULL || Arg->DmaSize == 0)
         return STATUS_SUCCESS;
-    if (Arg->DmaSize < 8)
-        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     *(ULONG64 *)Arg->pDmaBuffer = NM_DMA_MARKER;
     Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + 8;
     Arg->DmaSize -= 8;
     return STATUS_SUCCESS;
 }
 
-/* ------------------------------------------------- building, submitting */
+/* ------------------------------------------------------- building a job */
 
-/* Render: nothing of the UMD's is carried at M0; one marker word so the
- * DMA buffer is never empty (maliwddm command.c MarkDmaBuffer). */
+/* One patch location per allocation: WDDM 1.x VidMm learnt from it what
+ * to make resident (maliwddm command.c PatchEveryAllocation); at 2.x the
+ * caller's MakeResident does that, and nothing here needs patching. */
+static VOID
+NmPatchEveryAllocation(
+    _In_ UINT Allocations,
+    _Inout_ D3DDDI_PATCHLOCATIONLIST **Out,
+    _In_ UINT OutSize
+    )
+{
+    UINT i;
+
+    for (i = 0; i < Allocations && i < OutSize; i++) {
+        RtlZeroMemory(*Out, sizeof(**Out));
+        (*Out)->AllocationIndex = i;
+        (*Out)->SlotId = i;
+        (*Out)++;
+    }
+}
+
+static VOID
+NmMarkDmaBuffer(
+    _Inout_ DXGKARG_RENDER *Arg
+    )
+{
+    *(ULONG *)Arg->pDmaBuffer = NM_DMA_MARKER;
+    Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + sizeof(ULONG);
+}
+
+/* A core reset owed since a job faulted or was stopped, done while the
+ * core is idle, before the next job's streams are checked. PASSIVE_LEVEL. */
+static VOID
+NmNodeResetIfOwed(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    NM_NODE *q = &A->Node[N];
+    CORE_STATE *core = &A->Npu.Core[N];
+    BOOLEAN idle;
+
+    if (!q->NeedReset)
+        return;
+    NpuIntLock(core);
+    idle = !q->Running && q->Count == 0 && !core->Job.InFlight && !core->Job.CompletePending;
+    if (idle)
+        q->NeedReset = FALSE;
+    NpuIntUnlock(core);
+    if (idle) {
+        (VOID)NpuMcdmResetCore(&A->Npu, N);
+        InterlockedIncrement(&q->Resets);
+    }
+}
+
+/*
+ * One job: the command buffer holds an rknpu_mcdm_job. Its streams are
+ * copied into a free slot of the context and checked there under the
+ * owner's address rules (m3.c NpuMcdmCopyStreamsLocked); its status must
+ * go to a heap of this DMA buffer's allocation list, which VidMm keeps
+ * mapped until the job completes. A refusal is the escaped SUBMIT's
+ * NTSTATUS: STATUS_ACCESS_VIOLATION for a stream that broke the rules,
+ * STATUS_INVALID_PARAMETER for one outside the device's mapped heaps.
+ * Called in the caller's thread, PASSIVE_LEVEL.
+ */
 NTSTATUS APIENTRY
 NmRender(
     IN_CONST_HANDLE hContext,
     DXGKARG_RENDER *Arg
     )
 {
-    UNREFERENCED_PARAMETER(hContext);
+    NM_CONTEXT *ctx = (NM_CONTEXT *)hContext;
+    NM_DEVICE *dev = ctx->Device;
+    NM_ADAPTER *a = dev->Adapter;
+    NM_DMA_PRIV *priv = (NM_DMA_PRIV *)Arg->pDmaBufferPrivateData;
+    NM_ALLOCATION *sal = NULL;
+    rknpu_mcdm_job job;
+    ULONG len, slot = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
+    NM_NODE *q;
+    NTSTATUS status;
+    int why;
+
     if (Arg->pDmaBuffer == NULL || Arg->DmaSize < sizeof(ULONG))
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    *(ULONG *)Arg->pDmaBuffer = NM_DMA_MARKER;
-    Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + sizeof(ULONG);
+    /* dxgkrnl hands the private data out again as it was left
+     * (maliwddm command.c MwRender): no job unless this render makes one */
+    if (priv != NULL && Arg->DmaBufferPrivateDataSize >= sizeof(*priv))
+        priv->Magic = 0;
+    if (ctx->Node >= NM_CORE_NODES || Arg->CommandLength == 0) {
+        NmMarkDmaBuffer(Arg);
+        return STATUS_SUCCESS;
+    }
+    if (priv == NULL || Arg->DmaBufferPrivateDataSize < sizeof(*priv))
+        return STATUS_INVALID_PARAMETER;
+    q = &a->Node[ctx->Node];
+
+    /* pCommand is the caller's buffer, mapped in its process */
+    len = Arg->CommandLength < sizeof(job) ? Arg->CommandLength : (ULONG)sizeof(job);
+    RtlZeroMemory(&job, sizeof(job));
+    __try {
+        RtlCopyMemory(&job, Arg->pCommand, len);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&q->Refused);
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    why = rknpu_mcdm_job_check(&job, Arg->CommandLength, ctx->Node, NM_CORE_NODES, NM_SLOT_BYTES);
+    if (why != RKNPU_MCDM_JOB_OK) {
+        InterlockedIncrement(&q->Refused);
+        NmLog(a, L"RenderRefused", (ULONG)why);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!dev->Admitted) {
+        InterlockedIncrement(&q->Refused);
+        return STATUS_ACCESS_DENIED;
+    }
+    if (!a->Started || !a->Npu.InterruptsConnected || !NpuSafeToReadFast(&a->Npu))
+        return STATUS_DEVICE_NOT_READY;
+    /* the heaps are IOMMU mappings; RK3576's shared CBUF needs SUBMIT's
+     * wait for the other core, which this path does not have */
+    if (!a->Npu.Mmu.On || a->Npu.Soc->Rules->shared_cbuf)
+        return STATUS_NOT_SUPPORTED;
+
+    NmNodeResetIfOwed(a, ctx->Node);
+    status = NmCtxRingEnsure(a, ctx);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = NmCtxSlotTake(ctx, &slot);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    NpuLockAcquire(a->Npu.BoLock);
+    /* paging on with the driver's table; after a reset this turns it on again */
+    status = NpuMmuEnsureLocked(&a->Npu, ctx->Node);
+    if (NT_SUCCESS(status))
+        status = NpuMcdmCopyStreamsLocked(&a->Npu, (NPU_OWNER)dev, ctx->Node, job.tasks, job.task_count,
+                                          ctx->Ring + (SIZE_T)slot * NM_SLOT_BYTES,
+                                          ctx->RingDma + slot * NM_SLOT_BYTES, NM_SLOT_BYTES, ctx->Shadow, &key);
+    if (NT_SUCCESS(status)) {
+        /* The status heap: the device's, mapped, and in this DMA buffer's
+         * list. The chunk table may name a CREATE_BO buffer too, so the
+         * record is only taken for a heap once the list has it. */
+        PNPU_BO bo = NpuMmuOwnerLocked(&a->Npu, job.status_addr);
+
+        status = STATUS_INVALID_PARAMETER;
+        if (bo != NULL && bo->Owner == (NPU_OWNER)dev && job.status_addr >= bo->Dma &&
+            (ULONGLONG)job.status_addr + sizeof(rknpu_mcdm_status) <= (ULONGLONG)bo->Dma + bo->Size) {
+            NM_ALLOCATION *cand = CONTAINING_RECORD(bo, NM_ALLOCATION, Bo);
+
+            for (i = 0; i < Arg->AllocationListSize; i++)
+                if (Arg->pAllocationList[i].hDeviceSpecificAllocation == (HANDLE)cand) {
+                    sal = cand;
+                    soff = job.status_addr - bo->Dma;
+                    status = STATUS_SUCCESS;
+                    break;
+                }
+        }
+    }
+    NpuLockRelease(a->Npu.BoLock);
+    if (!NT_SUCCESS(status)) {
+        NmCtxSlotFree(ctx, slot);
+        InterlockedIncrement(&q->Refused);
+        return status;
+    }
+
+    priv->Magic = NM_DMA_PRIV_MAGIC;
+    priv->Node = ctx->Node;
+    priv->TaskCount = job.task_count;
+    priv->Slot = slot;
+    priv->CbufKey = key;
+    priv->StatusOff = soff;
+    priv->Seq = job.seq;
+    priv->Ctx = ctx;
+    priv->StatusAlloc = sal;
+    RtlCopyMemory(priv->Tasks, job.tasks, job.task_count * sizeof(rknpu_task));
+    NmPatchEveryAllocation(Arg->AllocationListSize, &Arg->pPatchLocationListOut, Arg->PatchLocationListOutSize);
+    NmMarkDmaBuffer(Arg);
+    InterlockedIncrement(&q->Renders);
     return STATUS_SUCCESS;
 }
 
@@ -292,7 +828,268 @@ NmPatch(
 {
     UNREFERENCED_PARAMETER(hAdapter);
     UNREFERENCED_PARAMETER(Arg);
-    return STATUS_SUCCESS;      /* no addresses in our DMA buffers */
+    return STATUS_SUCCESS;      /* no addresses in our DMA buffers: the heaps' are fixed */
+}
+
+/* --------------------------------------------------------- the queues */
+
+/* The private data of this submission, if it carries a job for Node. */
+static NM_DMA_PRIV *
+NmPrivOf(
+    _In_opt_ PVOID Base,
+    _In_ UINT Size,
+    _In_ UINT Start,
+    _In_ UINT End
+    )
+{
+    NM_DMA_PRIV *p;
+
+    if (Base == NULL || Start > End || End > Size || End - Start < sizeof(NM_DMA_PRIV))
+        return NULL;
+    p = (NM_DMA_PRIV *)((PUCHAR)Base + Start);
+    if (p->Magic != NM_DMA_PRIV_MAGIC || p->Node >= NM_CORE_NODES || p->TaskCount == 0 ||
+        p->TaskCount > RKNPU_MAX_TASKS || p->Slot >= NM_SLOTS || p->Ctx == NULL)
+        return NULL;
+    return p;
+}
+
+static __forceinline ULONG
+NmQpcToUs(
+    _In_ NM_ADAPTER *A,
+    _In_ LONGLONG Ticks
+    )
+{
+    if (Ticks <= 0 || A->Npu.QpcFreq.QuadPart == 0)
+        return 0;
+    return (ULONG)(Ticks * 1000000 / A->Npu.QpcFreq.QuadPart);
+}
+
+/*
+ * The finished job's status into the caller's heap: everything, then seq,
+ * so a reader that sees its seq sees the rest (rknpu_mcdm.h). The heap is
+ * in the job's allocation list, so VidMm has it mapped until dxgkrnl hears
+ * of the completion, which comes after this. Any IRQL.
+ */
+static VOID
+NmWriteStatus(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _In_ const NM_QJOB *Qj,
+    _In_ const CORE_JOB *J
+    )
+{
+    rknpu_mcdm_status s;
+
+    if (Qj->StatusKva == NULL)
+        return;
+    RtlZeroMemory(&s, sizeof(s));
+    s.seq = Qj->Seq;
+    s.result = J->Result;
+    s.core = N;
+    s.raw_status = J->RawStatus;
+    s.task_status = J->TaskStatus;
+    s.tasks_done = J->TasksDone;
+    s.task_count = J->TaskCount;
+    s.isr_count = J->IsrCount;
+    s.hw_us = NmQpcToUs(A, J->T1.QuadPart - J->T0.QuadPart);
+    s.fault_addr = J->FaultAddr;
+    s.fault_status = J->FaultStatus;
+    s.fence = Qj->Fence;
+    s.queue_us = NmQpcToUs(A, Qj->StartQpc - Qj->SubmitQpc);
+    NpuDevCopy(Qj->StatusKva + 8, (const UCHAR *)&s + 8, sizeof(s) - 8, FALSE);
+    KeMemoryBarrier();
+    *(volatile ULONG64 *)Qj->StatusKva = s.seq;
+    /* out to memory even if Windows gave the view another cache type than
+     * the write-combined one asked for (a no-op otherwise); ends with DSB */
+    RknpuDcClean(Qj->StatusKva, sizeof(s));
+}
+
+/* A note for dxgkrnl; a later DMA_COMPLETED replaces an earlier one (a
+ * fence says every earlier one on the node is done too). */
+static VOID
+NmNoteAdd(
+    _Inout_updates_(NM_NOTES_MAX) NM_NOTE *Notes,
+    _Inout_ ULONG *Count,
+    _In_ DXGK_INTERRUPT_TYPE Type,
+    _In_ ULONG Node,
+    _In_ ULONG Fence,
+    _In_ ULONG LastCompleted
+    )
+{
+    if (Type == DXGK_INTERRUPT_DMA_COMPLETED && *Count > 0 && Notes[*Count - 1].Type == Type) {
+        Notes[*Count - 1].Fence = Fence;
+        return;
+    }
+    if (*Count >= NM_NOTES_MAX)
+        return;
+    Notes[*Count].Type = Type;
+    Notes[*Count].Node = Node;
+    Notes[*Count].Fence = Fence;
+    Notes[*Count].LastCompleted = LastCompleted;
+    (*Count)++;
+}
+
+/*
+ * The head of core N's queue to the core, if the core is free: entries
+ * with no job complete in their turn, so fences complete in order. The
+ * core's interrupt lock held, inside NmSync or the ISR.
+ */
+static VOID
+NmNodeAdvanceLocked(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _Inout_updates_(NM_NOTES_MAX) NM_NOTE *Notes,
+    _Inout_ ULONG *Count
+    )
+{
+    NM_NODE *q = &A->Node[N];
+    CORE_STATE *core = &A->Npu.Core[N];
+
+    while (!q->Running && q->Count != 0) {
+        NM_QJOB *h = &q->Q[q->Head];
+
+        if (h->TaskCount == 0) {
+            q->LastCompleted = h->Fence;
+            NmNoteAdd(Notes, Count, DXGK_INTERRUPT_DMA_COMPLETED, N, h->Fence, 0);
+            q->Head = (q->Head + 1) % NM_QUEUE_DEPTH;
+            q->Count--;
+            continue;
+        }
+        /* an escaped SUBMIT holds the core, or is about to start it */
+        if (q->EscapeSubmitting != 0 || core->Job.InFlight || core->Job.CompletePending)
+            break;
+        h->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        NpuMcdmJobStartLocked(&A->Npu, N, h->Tasks, h->TaskCount, (NPU_OWNER)h->Ctx->Device, h->CbufKey,
+                              (ULONGLONG)InterlockedIncrement64(&A->DxgSeq), h->SubmitQpc);
+        q->Running = TRUE;
+        InterlockedIncrement(&q->Started);
+        break;
+    }
+}
+
+
+/*
+ * From the ISR, the core's interrupt lock held, after the core's own
+ * interrupt work (hw.c NpuIsrCore): the running job of core N's queue, if
+ * it has ended, is written back and completed, and the next one started.
+ * Returns how many notes there are for NmNotify, once the lock is dropped.
+ */
+ULONG
+NmNodeIsrLocked(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _Out_writes_(NM_NOTES_MAX) NM_NOTE *Notes
+    )
+{
+    NM_NODE *q = &A->Node[N];
+    CORE_STATE *core = &A->Npu.Core[N];
+    CORE_JOB *j = &core->Job;
+    ULONG count = 0;
+
+    if (q->Running && !j->InFlight && j->CompletePending) {
+        NM_QJOB *h = &q->Q[q->Head];
+
+        NmWriteStatus(A, N, h, j);
+        j->CompletePending = FALSE;     /* ours: the escape's DPC work does not apply */
+        j->T2 = KeQueryPerformanceCounter(NULL);
+        NpuPerfJobDoneLocked(&A->Npu, N);
+        InterlockedIncrement(&core->JobsCompleted);
+        if (j->Result != RKNPU_JOB_DONE) {
+            InterlockedIncrement(&q->Faulted);
+            q->NeedReset = TRUE;
+        }
+        NmCtxSlotFree(h->Ctx, h->Slot);
+        q->LastCompleted = h->Fence;
+        InterlockedIncrement(&q->Completed);
+        q->Head = (q->Head + 1) % NM_QUEUE_DEPTH;
+        q->Count--;
+        q->Running = FALSE;
+        NmNoteAdd(Notes, &count, DXGK_INTERRUPT_DMA_COMPLETED, N, q->LastCompleted, 0);
+        if (q->PreemptPending) {
+            /* the boundary is here: what is queued goes back to dxgkrnl */
+            q->Count = 0;
+            q->PreemptPending = FALSE;
+            InterlockedIncrement(&q->Preempted);
+            NmNoteAdd(Notes, &count, DXGK_INTERRUPT_DMA_PREEMPTED, N, q->PreemptFence, q->LastCompleted);
+            return count;
+        }
+    }
+    NmNodeAdvanceLocked(A, N, Notes, &count);
+    return count;
+}
+
+/* The notes to dxgkrnl: in the ISR, or inside NmSync. */
+VOID
+NmNotify(
+    _In_ NM_ADAPTER *A,
+    _In_reads_(Count) const NM_NOTE *Notes,
+    _In_ ULONG Count
+    )
+{
+    ULONG i;
+
+    for (i = 0; i < Count; i++) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA n;
+
+        RtlZeroMemory(&n, sizeof(n));
+        n.InterruptType = Notes[i].Type;
+        if (Notes[i].Type == DXGK_INTERRUPT_DMA_COMPLETED) {
+            n.DmaCompleted.SubmissionFenceId = Notes[i].Fence;
+            n.DmaCompleted.NodeOrdinal = Notes[i].Node;
+            n.DmaCompleted.EngineOrdinal = 0;
+        } else {
+            n.DmaPreempted.PreemptionFenceId = Notes[i].Fence;
+            n.DmaPreempted.LastCompletedFenceId = Notes[i].LastCompleted;
+            n.DmaPreempted.NodeOrdinal = Notes[i].Node;
+            n.DmaPreempted.EngineOrdinal = 0;
+        }
+        A->Dxgk.DxgkCbNotifyInterrupt(A->Dxgk.DeviceHandle, &n);
+    }
+}
+
+typedef struct _NM_KICK {
+    NM_ADAPTER *A;
+    ULONG Node;
+} NM_KICK;
+
+static BOOLEAN
+NmSyncKick(
+    _In_ PVOID Context
+    )
+{
+    NM_KICK *k = (NM_KICK *)Context;
+    CORE_STATE *core = &k->A->Npu.Core[k->Node];
+    NM_NOTE notes[NM_NOTES_MAX];
+    ULONG count = 0;
+
+    NpuIntLock(core);
+    NmNodeAdvanceLocked(k->A, k->Node, notes, &count);
+    NpuIntUnlock(core);
+    if (count) {
+        NmNotify(k->A, notes, count);
+        k->A->Dxgk.DxgkCbQueueDpc(k->A->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/*
+ * Start what waits on core N's queue now that the core may be free (an
+ * escaped job ended, an escaped SUBMIT gave up). The unlocked look first
+ * only saves the interrupt lock when nothing waits. IRQL <= DISPATCH_LEVEL.
+ */
+VOID
+NmNodeKick(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    NM_KICK k;
+
+    if (N >= NM_CORE_NODES || A->Node[N].Running || A->Node[N].Count == 0)
+        return;
+    k.A = A;
+    k.Node = N;
+    (VOID)NmSync(A, NmSyncKick, &k);
 }
 
 typedef struct _NM_DONE {
@@ -301,27 +1098,68 @@ typedef struct _NM_DONE {
     UINT Fence;
 } NM_DONE;
 
-/* dxgkrnl's interrupt lock held (NmSync) */
+/* The paging node: done at once. dxgkrnl's interrupt lock held (NmSync). */
 static BOOLEAN
 NmSyncDone(
     _In_ PVOID Context
     )
 {
     NM_DONE *d = (NM_DONE *)Context;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA n;
+    NM_NOTE note;
 
-    RtlZeroMemory(&n, sizeof(n));
-    n.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-    n.DmaCompleted.SubmissionFenceId = d->Fence;
-    n.DmaCompleted.NodeOrdinal = d->Node;
-    n.DmaCompleted.EngineOrdinal = 0;
-    d->A->Dxgk.DxgkCbNotifyInterrupt(d->A->Dxgk.DeviceHandle, &n);
+    note.Type = DXGK_INTERRUPT_DMA_COMPLETED;
+    note.Node = d->Node;
+    note.Fence = d->Fence;
+    note.LastCompleted = 0;
+    NmNotify(d->A, &note, 1);
     InterlockedExchange(&d->A->LastFence[d->Node], (LONG)d->Fence);
     d->A->Dxgk.DxgkCbQueueDpc(d->A->Dxgk.DeviceHandle);
     return TRUE;
 }
 
-/* Complete at once, on whichever node: nothing runs through dxgkrnl at M0. */
+typedef struct _NM_QSUBMIT {
+    NM_ADAPTER *A;
+    ULONG Node;
+    const NM_QJOB *Job;
+    NTSTATUS Status;
+} NM_QSUBMIT;
+
+/* A submission onto core Node's queue. dxgkrnl's interrupt lock held. */
+static BOOLEAN
+NmSyncQueue(
+    _In_ PVOID Context
+    )
+{
+    NM_QSUBMIT *s = (NM_QSUBMIT *)Context;
+    NM_NODE *q = &s->A->Node[s->Node];
+    CORE_STATE *core = &s->A->Npu.Core[s->Node];
+    NM_NOTE notes[NM_NOTES_MAX];
+    ULONG count = 0;
+
+    NpuIntLock(core);
+    if (q->Count == NM_QUEUE_DEPTH) {
+        s->Status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        q->Q[(q->Head + q->Count) % NM_QUEUE_DEPTH] = *s->Job;
+        q->Count++;
+        if (q->Count > q->QueueMax)
+            q->QueueMax = q->Count;
+        NmNodeAdvanceLocked(s->A, s->Node, notes, &count);
+        s->Status = STATUS_SUCCESS;
+    }
+    NpuIntUnlock(core);
+    if (count) {
+        NmNotify(s->A, notes, count);
+        s->A->Dxgk.DxgkCbQueueDpc(s->A->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/*
+ * A job goes on its core's queue; a submission with no job on a core node
+ * goes there too, as an empty entry, so the node's fences complete in
+ * order. The paging node completes at once (M0). DISPATCH_LEVEL.
+ */
 NTSTATUS APIENTRY
 NmSubmitCommand(
     IN_CONST_HANDLE hAdapter,
@@ -329,15 +1167,49 @@ NmSubmitCommand(
     )
 {
     NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
-    NM_DONE d;
+    const NM_DMA_PRIV *priv;
+    NM_QJOB qj;
+    NM_QSUBMIT s;
+    NTSTATUS status;
 
     if (Arg->NodeOrdinal >= NM_NODES)
         return STATUS_INVALID_PARAMETER;
     InterlockedIncrement(&a->Submits[Arg->NodeOrdinal]);
-    d.A = a;
-    d.Node = Arg->NodeOrdinal;
-    d.Fence = Arg->SubmissionFenceId;
-    return NmSync(a, NmSyncDone, &d);
+    if (Arg->NodeOrdinal >= NM_CORE_NODES) {
+        NM_DONE d;
+
+        InterlockedIncrement(&a->OtherSubmits);
+        d.A = a;
+        d.Node = Arg->NodeOrdinal;
+        d.Fence = Arg->SubmissionFenceId;
+        return NmSync(a, NmSyncDone, &d);
+    }
+    priv = Arg->Flags.Paging ? NULL :
+           NmPrivOf(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
+                    Arg->DmaBufferPrivateDataSubmissionStartOffset, Arg->DmaBufferPrivateDataSubmissionEndOffset);
+    RtlZeroMemory(&qj, FIELD_OFFSET(NM_QJOB, Tasks));
+    qj.Fence = Arg->SubmissionFenceId;
+    qj.SubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (priv != NULL && priv->Node == Arg->NodeOrdinal) {
+        qj.TaskCount = priv->TaskCount;
+        qj.CbufKey = priv->CbufKey;
+        qj.Slot = priv->Slot;
+        qj.Ctx = priv->Ctx;
+        qj.Seq = priv->Seq;
+        /* the heap is in this DMA buffer's list, so VidMm has it mapped now
+         * and until the completion: its view stands still meanwhile */
+        if (priv->StatusAlloc != NULL && priv->StatusAlloc->Bo.Kva != NULL)
+            qj.StatusKva = (PUCHAR)priv->StatusAlloc->Bo.Kva + priv->StatusOff;
+        RtlCopyMemory(qj.Tasks, priv->Tasks, priv->TaskCount * sizeof(rknpu_task));
+    } else {
+        InterlockedIncrement(&a->OtherSubmits);
+    }
+    s.A = a;
+    s.Node = Arg->NodeOrdinal;
+    s.Job = &qj;
+    s.Status = STATUS_UNSUCCESSFUL;
+    status = NmSync(a, NmSyncQueue, &s);
+    return NT_SUCCESS(status) ? s.Status : status;
 }
 
 typedef struct _NM_PREEMPT {
@@ -346,31 +1218,66 @@ typedef struct _NM_PREEMPT {
     UINT Fence;
 } NM_PREEMPT;
 
+/* The paging node: nothing is ever in flight there. */
 static BOOLEAN
-NmSyncPreempt(
+NmSyncPreemptPaging(
     _In_ PVOID Context
     )
 {
     NM_PREEMPT *p = (NM_PREEMPT *)Context;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA n;
+    NM_NOTE note;
 
-    RtlZeroMemory(&n, sizeof(n));
-    n.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-    n.DmaPreempted.PreemptionFenceId = p->Fence;
-    n.DmaPreempted.LastCompletedFenceId = (UINT)p->A->LastFence[p->Node];
-    n.DmaPreempted.NodeOrdinal = p->Node;
-    n.DmaPreempted.EngineOrdinal = 0;
-    p->A->Dxgk.DxgkCbNotifyInterrupt(p->A->Dxgk.DeviceHandle, &n);
+    note.Type = DXGK_INTERRUPT_DMA_PREEMPTED;
+    note.Node = p->Node;
+    note.Fence = p->Fence;
+    note.LastCompleted = (UINT)p->A->LastFence[p->Node];
+    NmNotify(p->A, &note, 1);
     p->A->Dxgk.DxgkCbQueueDpc(p->A->Dxgk.DeviceHandle);
     return TRUE;
 }
 
 /*
- * Nothing is ever in flight (a submission completes inside SubmitCommand),
- * so a preemption request is answered at once with the last completed
- * fence of its node. Left unanswered, VidSch waits on the node for ever
+ * A core node at the DMA buffer boundary: an RKNPU job cannot be stopped
+ * and resumed, so the running one finishes (the ISR then answers) and what
+ * is queued behind it goes back at once; with nothing running the answer
+ * is immediate. Left unanswered, VidSch waits on the node for ever
  * (maliwddm wddm2x.c MwCopyNodePreempt).
  */
+static BOOLEAN
+NmSyncPreemptCore(
+    _In_ PVOID Context
+    )
+{
+    NM_PREEMPT *p = (NM_PREEMPT *)Context;
+    NM_NODE *q = &p->A->Node[p->Node];
+    CORE_STATE *core = &p->A->Npu.Core[p->Node];
+    NM_NOTE note;
+    BOOLEAN now = FALSE;
+
+    RtlZeroMemory(&note, sizeof(note));
+    NpuIntLock(core);
+    if (q->Running) {
+        q->Count = 1;
+        q->PreemptPending = TRUE;
+        q->PreemptFence = p->Fence;
+    } else {
+        q->Count = 0;
+        q->PreemptPending = FALSE;
+        InterlockedIncrement(&q->Preempted);
+        note.Type = DXGK_INTERRUPT_DMA_PREEMPTED;
+        note.Node = p->Node;
+        note.Fence = p->Fence;
+        note.LastCompleted = q->LastCompleted;
+        now = TRUE;
+    }
+    NpuIntUnlock(core);
+    if (now) {
+        NmNotify(p->A, &note, 1);
+        p->A->Dxgk.DxgkCbQueueDpc(p->A->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
 NTSTATUS APIENTRY
 NmPreemptCommand(
     IN_CONST_HANDLE hAdapter,
@@ -386,21 +1293,88 @@ NmPreemptCommand(
     p.A = a;
     p.Node = Arg->NodeOrdinal;
     p.Fence = Arg->PreemptionFenceId;
-    return NmSync(a, NmSyncPreempt, &p);
+    return NmSync(a, Arg->NodeOrdinal >= NM_CORE_NODES ? NmSyncPreemptPaging : NmSyncPreemptCore, &p);
 }
 
+/* A DMA buffer that will never run (again): its slot frees. */
 NTSTATUS APIENTRY
 NmCancelCommand(
     IN_CONST_HANDLE hAdapter,
     const DXGKARG_CANCELCOMMAND *Arg
     )
 {
+    NM_DMA_PRIV *priv = NmPrivOf(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
+                                 Arg->DmaBufferPrivateDataSubmissionStartOffset,
+                                 Arg->DmaBufferPrivateDataSubmissionEndOffset);
+
     UNREFERENCED_PARAMETER(hAdapter);
-    UNREFERENCED_PARAMETER(Arg);
-    return STATUS_SUCCESS;      /* nothing queued in hardware to cancel */
+    if (priv != NULL) {
+        NmCtxSlotFree(priv->Ctx, priv->Slot);
+        priv->Magic = 0;
+    }
+    return STATUS_SUCCESS;
 }
 
 /* --------------------------------------------------------------- TDR */
+
+typedef struct _NM_ABORT {
+    NM_ADAPTER *A;
+    ULONG Node;
+    BOOLEAN Aborted;
+    ULONG Fence;
+} NM_ABORT;
+
+/*
+ * Stop core Node's running job and empty its queue. The running job's
+ * status says RKNPU_JOB_TIMEOUT; its slot stays taken until dxgkrnl
+ * cancels or reruns the buffer. dxgkrnl's interrupt lock held.
+ */
+static BOOLEAN
+NmSyncAbort(
+    _In_ PVOID Context
+    )
+{
+    NM_ABORT *x = (NM_ABORT *)Context;
+    NM_NODE *q = &x->A->Node[x->Node];
+    CORE_STATE *core = &x->A->Npu.Core[x->Node];
+
+    NpuIntLock(core);
+    x->Aborted = FALSE;
+    x->Fence = q->LastCompleted;
+    if (q->Running) {
+        NM_QJOB *h = &q->Q[q->Head];
+
+        (VOID)NpuMcdmJobStopLocked(&x->A->Npu, x->Node);
+        core->Job.CompletePending = FALSE;
+        NmWriteStatus(x->A, x->Node, h, &core->Job);
+        x->Aborted = TRUE;
+        x->Fence = h->Fence;
+    }
+    q->Running = FALSE;
+    q->Count = 0;
+    q->PreemptPending = FALSE;
+    q->NeedReset = TRUE;
+    NpuIntUnlock(core);
+    return TRUE;
+}
+
+/* The core after an abort: _DSM reset (m3.c), the IOMMU back on at the next
+ * render. PASSIVE_LEVEL. */
+static VOID
+NmNodeReset(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    NM_NODE *q = &A->Node[N];
+    CORE_STATE *core = &A->Npu.Core[N];
+
+    NpuIntLock(core);
+    q->NeedReset = FALSE;
+    NpuIntUnlock(core);
+    (VOID)NpuMcdmResetCore(&A->Npu, N);
+    InterlockedIncrement(&q->Resets);
+}
 
 NTSTATUS APIENTRY
 NmResetFromTimeout(
@@ -408,8 +1382,17 @@ NmResetFromTimeout(
     )
 {
     NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+    NM_ABORT x;
+    ULONG n;
 
     InterlockedIncrement(&a->Resets);
+    for (n = 0; n < NM_CORE_NODES; n++) {
+        x.A = a;
+        x.Node = n;
+        (VOID)NmSync(a, NmSyncAbort, &x);
+        if (a->Started)
+            NmNodeReset(a, n);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -422,8 +1405,8 @@ NmRestartFromTimeout(
     return STATUS_SUCCESS;
 }
 
-/* M2 resets the core here (the _DSM reset in m3.c); at M0 no dxgkrnl work
- * ever runs on it, so nothing is aborted. */
+/* Per-engine TDR: the core's job stops, its queue empties, the core is
+ * reset. The paging node runs nothing. PASSIVE_LEVEL. */
 NTSTATUS APIENTRY
 NmResetEngine(
     IN_CONST_HANDLE hAdapter,
@@ -431,11 +1414,21 @@ NmResetEngine(
     )
 {
     NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+    NM_ABORT x;
 
     if (Arg->NodeOrdinal >= NM_NODES)
         return STATUS_INVALID_PARAMETER;
     InterlockedIncrement(&a->Resets);
-    Arg->LastAbortedFenceId = (UINT)a->LastFence[Arg->NodeOrdinal];
+    if (Arg->NodeOrdinal >= NM_CORE_NODES) {
+        Arg->LastAbortedFenceId = (UINT)a->LastFence[Arg->NodeOrdinal];
+        return STATUS_SUCCESS;
+    }
+    x.A = a;
+    x.Node = Arg->NodeOrdinal;
+    (VOID)NmSync(a, NmSyncAbort, &x);
+    Arg->LastAbortedFenceId = x.Fence;
+    if (a->Started)
+        NmNodeReset(a, Arg->NodeOrdinal);
     return STATUS_SUCCESS;
 }
 
@@ -463,6 +1456,43 @@ NmQueryDependentEngineGroup(
     return STATUS_SUCCESS;
 }
 
+/* IOCTL_RKNPU_MCDM_INFO (escape.c) */
+VOID
+NmMcdmInfo(
+    _In_ NM_ADAPTER *A,
+    _Out_ rknpu_mcdm_info *Info
+    )
+{
+    ULONG n;
+
+    RtlZeroMemory(Info, sizeof(*Info));
+    Info->version = RKNPU_MCDM_VERSION;
+    Info->caps = (A->Npu.Mmu.On && !A->Npu.Soc->Rules->shared_cbuf) ? RKNPU_MCDM_CAP_RENDER : 0;
+    Info->cores = NM_CORE_NODES;
+    Info->paging_node = NM_NODE_PAGING;
+    Info->job_size = (unsigned int)sizeof(rknpu_mcdm_job);
+    Info->status_size = (unsigned int)sizeof(rknpu_mcdm_status);
+    Info->heap_max_kib = (unsigned int)(RKNPU_MCDM_HEAP_MAX >> 10);
+    Info->slot_bytes = NM_SLOT_BYTES;
+    for (n = 0; n < NM_CORE_NODES; n++) {
+        const NM_NODE *q = &A->Node[n];
+
+        Info->renders[n] = (unsigned int)q->Renders;
+        Info->refused[n] = (unsigned int)q->Refused;
+        Info->started[n] = (unsigned int)q->Started;
+        Info->completed[n] = (unsigned int)q->Completed;
+        Info->faulted[n] = (unsigned int)q->Faulted;
+        Info->preempted[n] = (unsigned int)q->Preempted;
+        Info->resets[n] = (unsigned int)q->Resets;
+        Info->queue_max[n] = q->QueueMax;
+    }
+    Info->heaps = (unsigned int)A->Heaps;
+    Info->heap_kib = (unsigned int)A->HeapKib;
+    Info->maps = (unsigned int)A->Maps;
+    Info->unmaps = (unsigned int)A->Unmaps;
+    Info->other_submits = (unsigned int)A->OtherSubmits;
+}
+
 NTSTATUS APIENTRY
 NmCollectDbgInfo(
     IN_CONST_HANDLE hAdapter,
@@ -473,12 +1503,16 @@ NmCollectDbgInfo(
 
     if (Arg->pBuffer != NULL && Arg->BufferSize > 0)
         (VOID)RtlStringCbPrintfA((NTSTRSAFE_PSTR)Arg->pBuffer, Arg->BufferSize,
-                                 "rknpumcdm M0: submits %d/%d/%d/%d preempts %d resets %d escapes %d "
-                                 "refused %d devices %d isr %d dpc %d jobs %d/%d/%d",
-                                 a->Submits[0], a->Submits[1], a->Submits[2], a->Submits[3], a->Preempts,
-                                 a->Resets, a->Escapes, a->EscapesRefused, a->Devices, a->IsrCalls, a->DpcCalls,
-                                 a->Npu.Core[0].JobsCompleted, a->Npu.Core[1].JobsCompleted,
-                                 a->Npu.Core[2].JobsCompleted);
+                                 "rknpumcdm M1: submits %d/%d/%d/%d jobs %d/%d/%d done %d/%d/%d faulted %d/%d/%d "
+                                 "queued %u/%u/%u preempts %d resets %d escapes %d refused %d devices %d heaps %d "
+                                 "isr %d dpc %d",
+                                 a->Submits[0], a->Submits[1], a->Submits[2], a->Submits[3],
+                                 a->Node[0].Started, a->Node[1].Started, a->Node[2].Started,
+                                 a->Node[0].Completed, a->Node[1].Completed, a->Node[2].Completed,
+                                 a->Node[0].Faulted, a->Node[1].Faulted, a->Node[2].Faulted,
+                                 a->Node[0].Count, a->Node[1].Count, a->Node[2].Count, a->Preempts,
+                                 a->Resets, a->Escapes, a->EscapesRefused, a->Devices, a->Heaps, a->IsrCalls,
+                                 a->DpcCalls);
     return STATUS_SUCCESS;
 }
 

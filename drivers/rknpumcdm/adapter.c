@@ -547,7 +547,7 @@ NmCollectDiagnosticInfo(
         return STATUS_INVALID_PARAMETER;
     (VOID)RtlStringCbPrintfA(Arg->BucketingString, sizeof(Arg->BucketingString), "rknpumcdm_%u", (ULONG)NM_BUILD);
     (VOID)RtlStringCbPrintfA(Arg->DescriptionString, sizeof(Arg->DescriptionString),
-                             "rknpumcdm build %u, M0, WDDM 0x%x, type %u",
+                             "rknpumcdm build %u, M1, WDDM 0x%x, type %u",
                              (ULONG)NM_BUILD, (ULONG)NM_WDDM_VERSION, (ULONG)Arg->Type);
     Arg->BufferSizeOut = 0;
     return STATUS_SUCCESS;
@@ -558,8 +558,10 @@ NmCollectDiagnosticInfo(
 /*
  * dxgkrnl's one ISR for the adapter. Each core is looked at under its own
  * interrupt lock, exactly as rknpu.sys's per-core WDF ISR does (hw.c
- * NpuIsrCore): the job's next task is started here, and a finished job is
- * left for the DPC.
+ * NpuIsrCore): the job's next task is started here. A finished escaped job
+ * is left for the DPC; a finished dxgkrnl job is completed here (command.c
+ * NmNodeIsrLocked: its status written, the next queued job started), and
+ * dxgkrnl is told once the core's lock is dropped.
  */
 static BOOLEAN APIENTRY
 NmInterruptRoutine(
@@ -569,7 +571,8 @@ NmInterruptRoutine(
 {
     NM_ADAPTER *a = (NM_ADAPTER *)Context;
     BOOLEAN ours = FALSE;
-    ULONG n;
+    NM_NOTE notes[NM_NOTES_MAX];
+    ULONG n, count;
 
     UNREFERENCED_PARAMETER(MessageNumber);
     if (!a || !a->Npu.Regs)
@@ -578,10 +581,17 @@ NmInterruptRoutine(
     for (n = 0; n < NpuCores(&a->Npu); n++) {
         CORE_STATE *core = &a->Npu.Core[n];
 
+        count = 0;
         NpuIntLock(core);
         if (NpuIsrCore(&a->Npu, n))
             ours = TRUE;
+        if (n < NM_CORE_NODES)
+            count = NmNodeIsrLocked(a, n, notes);
         NpuIntUnlock(core);
+        if (count) {
+            NmNotify(a, notes, count);
+            ours = TRUE;
+        }
     }
     if (ours)
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
@@ -600,7 +610,9 @@ NmDpcRoutine(
     if (a->Npu.Regs)
         for (n = 0; n < NpuCores(&a->Npu); n++) {
             InterlockedIncrement(&a->Npu.Core[n].DpcCount);
-            NpuM3Dpc(&a->Npu, n);       /* completes a finished job: its WAIT wakes */
+            NpuM3Dpc(&a->Npu, n);       /* completes a finished escaped job: its WAIT wakes */
+            if (n < NM_CORE_NODES)
+                NmNodeKick(a, n);       /* and a dxgkrnl job waiting for that core starts */
         }
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
 }
