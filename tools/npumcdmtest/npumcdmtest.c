@@ -119,7 +119,7 @@ static void print_mcdm_info(KMT_HANDLE adapter)
         return;
     }
     printf("  MCDM_INFO: M%u, Render path %s, %u core nodes (paging node %u), heaps %u (%u KiB), maps %u/%u, "
-           "submissions without a job %u\n", mi.version, (mi.caps & RKNPU_MCDM_CAP_RENDER) ? "on" : "OFF",
+           "submissions without a job %u (paging node and empty)\n", mi.version, (mi.caps & RKNPU_MCDM_CAP_RENDER) ? "on" : "OFF",
            mi.cores, mi.paging_node, mi.heaps, mi.heap_kib, mi.maps, mi.unmaps, mi.other_submits);
     for (i = 0; i < mi.cores && i < RKNPU_NUM_CORES; i++)
         printf("  node %u: renders %u (refused %u, empty %u), started %u, completed %u (faulted %u), "

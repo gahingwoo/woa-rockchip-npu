@@ -186,6 +186,13 @@ timeout is still logged.
   render now advances the private-data cursor past the record
   (`drivers/rknpumcdm/nmpriv.h`). `npumcdmtest` prints what dxgkrnl
   handed over (`last submission's private data`) and the empty renders.
+- Second M1 board run (82e3fe4): `burn 30` exact in every round, 8644 jobs
+  a core through dxgkrnl, but 2 jobs on core 2 never ended and dxgkrnl
+  reset the engine. The one ISR looks at all three cores; a core whose
+  task finished between its RAW_STATUS and STATUS reads was taken for an
+  interrupt outside a job and stopped (`hw.c`, rknpumcdm only). Fixed.
+  "Submissions without a job" counts paging-node submissions too: one per
+  heap map or unmap (133 + 127 = 260 in that run).
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and

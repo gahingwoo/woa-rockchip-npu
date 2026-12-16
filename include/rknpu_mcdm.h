@@ -78,7 +78,8 @@ typedef struct rknpu_mcdm_info {
     unsigned int heap_kib;              /* their size */
     unsigned int maps;                  /* MAP_APERTURE_SEGMENT of a heap */
     unsigned int unmaps;
-    unsigned int other_submits;         /* submissions with no job (paging, empty) */
+    unsigned int other_submits;         /* submissions with no job: every paging-node one (a heap's
+                                         * map or unmap is one), and empty ones on a core node */
     /* the last core-node submission's private data as dxgkrnl handed it to
      * SubmitCommand: size, this submission's start and end offsets, and the
      * first word at the start (NM_DMA_PRIV's magic when a job is there) */
