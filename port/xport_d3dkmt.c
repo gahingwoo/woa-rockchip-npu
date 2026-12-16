@@ -729,6 +729,8 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
             YieldProcessor();
     }
     o.core = p.core;
+    /* seq was seen first; the fields the driver wrote before it, after */
+    MemoryBarrier();
     memcpy(&rec, (const void *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)), sizeof(rec));
     switch (rkx_mcdm_wait_outcome(rec.seq, w.seqno, d->fence_cpu ? *d->fence_cpu : 0, p.fence, timedout)) {
     case RKX_WAIT_DONE:
