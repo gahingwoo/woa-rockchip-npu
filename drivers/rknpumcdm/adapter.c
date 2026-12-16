@@ -636,6 +636,10 @@ NmDriverCaps(
     RtlZeroMemory(caps, size);
     /* the NPU sees 40 bits of physical address (rknpu.h) */
     caps->HighestAcceptableAddress.QuadPart = (1LL << 40) - 1;
+    /* Render patches every allocation of the list with SlotId = its index
+     * (command.c), as maliwddm's does with the same value: 0 said no slot
+     * is valid. */
+    caps->MaxAllocationListSlotId = NM_LIST_SIZE;
     caps->InterruptMessageNumber = 0;
     caps->SchedulingCaps.MultiEngineAware = 1;
     caps->SchedulingCaps.PreemptionAware = 1;
