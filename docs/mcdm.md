@@ -1,8 +1,9 @@
-# MCDM driver for the RK3588 NPU (M2)
+# MCDM driver for the RK3588 NPU (M3)
 
-Status: M0 and M1 passed on the TaishanPi 4M on 2026-12-16 (burn 60 exact
-on 3 cores, Task Manager NPU 0 graphs move). M2 (timeout recovery per
-engine) is built by CI and **not board-tested**.
+Status: M0, M1 and M2 passed on the TaishanPi 4M on 2026-12-16 (burn exact
+on 3 cores, Task Manager NPU graphs, per-engine TDR recovery). M3 (charsiu
+inference over MCDM against KMDF, see "Test M3") is built by CI and **not
+board-tested**.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only
 (MCDM) adapter. That is what Task Manager and DXCore list. It replaces
@@ -67,7 +68,7 @@ and as the driver read it.
 
 ## What you need
 
-From one CI run of this repository's `mcdm-m2` branch (or `main` for M1):
+From one CI run of this repository's `mcdm-m3` branch (or `main` for M2):
 
 - `rknpumcdm-arm64`: the driver, `signer.cer`, this file.
 - `charsiu-m7-arm64`: `npumcdmtest.exe`, `rk3588_gemm_test.exe`, `day-one.ps1`.
@@ -248,6 +249,102 @@ running time and the driver's paging work on the node should be close
 (`running time / work on the node` near 1), and the burn still passes. To
 compare, set `PagingOnNode` to 0, restart the device, run it again: Copy
 stays at 0 and almost all the work is listed as synchronous.
+
+## Test M3: charsiu over MCDM against KMDF
+
+M3 adds three switches to charsiu's MCDM transport. All are off by
+default; `CHARSIU_MCDM_FAST=1` turns on all three, and each one still
+overrides it:
+
+| Variable | Default | FAST | Meaning |
+|---|---|---|---|
+| `CHARSIU_MCDM_QUEUE` | 1 | 4 | SUBMITs a device may have out before it waits. A job of more than 64 tasks goes out whole; a failure among the queued jobs is still reported |
+| `CHARSIU_MCDM_SIGNAL` | `always` | `lazy` | `lazy`: the fence signal is sent only when a WAIT has to sleep, so one D3DKMT call per job is saved |
+| `CHARSIU_MCDM_SPIN_US` | 200 | `auto` | how long a WAIT spins before it sleeps; `auto` is about the recent job time (200 to 3000 us) |
+
+With `CHARSIU_RKNPU_STATS=1` the transport ends with a `rknpumcdm stages`
+line, in microseconds per job. It shows the Render call, the driver's
+render work, the time from Render to SubmitCommand (dxgkrnl's scheduler),
+the queued time, the NPU time and the rest, and the overhead (everything
+but the NPU). The driver reports its own stages in the status record
+(`RKNPU_MCDM_CAP_STAGES`).
+
+One buffer may now be up to 256 MiB (one heap). Qwen3-0.6B's int8
+`output.weight` is 148 MiB, so day-one also runs on one core.
+
+You need both artifacts of one `mcdm-m3` CI run unpacked into `C:\mcdm`,
+as in "Install". You also need the KMDF package in
+`C:\rknpu`, the model `C:\npu\Qwen3-0.6B-Q4_0.gguf`, and an administrator
+PowerShell. Close Task Manager before you switch drivers.
+
+```
+cd C:\mcdm
+.\npu-driver.ps1 -Use kmdf
+.\day-one.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Cores 3
+.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect kmdf -Out C:\mcdm\m3
+.\npu-driver.ps1 -Use mcdm
+.\day-one.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Cores 3
+.\day-one.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Cores 1
+.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect mcdm -Out C:\mcdm\m3
+```
+
+Open Task Manager on the NPU 0 page during the MCDM bench.
+`npu-driver.ps1` switches drivers with pnputil and a device restart. If
+Windows will not let go of the old driver, the script prints `RESTART
+NEEDED` and exits 2. Then restart and run `npu-driver.ps1 -Use show`.
+`mcdm-bench.ps1` runs only the arms of the bound driver, and `-Expect`
+makes it refuse (exit 3) when the other driver is bound. Both runs write
+to `C:\mcdm\m3\results.csv`, and the second run prints the comparison.
+
+PASS:
+
+- day-one says `steps 1 to 3 PASS` on both drivers (the logits fnv64 is
+  `9363d6e93c06e3ac`), and on MCDM also with `-Cores 1`.
+- Every bench arm shows `PASS fnv64 9363d6e93c06e3ac` with 0 refused, and
+  the bench shows `text: 1 distinct`.
+- The bench prints `engines: 3 core engine(s) busy ... PASS`, and the three
+  core graphs move in Task Manager.
+- The bench prints `multi-process: PASS`: two burns at once, both exact.
+- The bench prints `M3 speed: PASS`: an exact MCDM arm is within 5% of
+  `kmdf` for prompt and decode tok/s.
+
+Send back `C:\mcdm\m3` (results.csv, summary-*.txt, log-*). For the
+first reading, compare the `overhead` column and the `rknpumcdm stages`
+lines in the run logs with the KMDF arms' `charsiu rknpu dev N timing`
+lines.
+
+## Several processes, and GpuMmu
+
+Physical mode does not stop two processes from using the NPU at once.
+Each D3DKMT device owns its heaps, and the driver checks every stream
+against the heaps of the device that submits it (m3.c). So one process
+cannot reach another's buffers, and dxgkrnl interleaves their jobs per
+core. All processes share one 32-bit NPU address window (the IOMMU total).
+Microsoft's docs say a "prototype" adapter serves one process at a time.
+The bench's multi-process step checks whether 26300 enforces that.
+
+GpuMmu (a page table per process on the RK IOMMU) stays out of M3. It is
+needed only if the board refuses a second process, or if hardware
+isolation or a 4 GiB window per process becomes a requirement. The plan:
+
+1. Caps: `GpuMmuSupported`, `DXGK_GPUMMUCAPS` with 2 levels (a
+   1024-entry directory and 1024 x 4 KiB tables, the RK IOMMU v2 format),
+   `MaxAllocationListSlotId` 0, and `DXGK_VIDMMCAPS` with virtual
+   addressing.
+2. DDIs: CreateProcess and DestroyProcess (a root table per process),
+   GetRootPageTableSize, SetRootPageTable (store the DTE per context),
+   UpdatePageTable through the paging node (BuildPagingBuffer
+   `UPDATE_PAGE_TABLE`, `FLUSH_TLB`), and SubmitCommandVirtual.
+3. Job start: write the context's DTE and zap the TLB, which `iommu.c`
+   already does for every job. Keep the driver's own table for the
+   stream ring slots, or map them into every process.
+4. Transport: CreateContextVirtual, MapGpuVirtualAddress per heap, and
+   SubmitCommand with no allocation list.
+5. Tests: host tests for the page table writer against the v2 format; on
+   the board, burn and day-one, then two processes.
+
+Estimate: 1.5k to 2.5k lines and 3 to 5 weeks. maliwddm's GpuMmu, the
+only reference, never ran on a board.
 
 ## Back out to rknpu.sys
 
