@@ -1,12 +1,15 @@
 /*
  * xport_d3dkmt.h - the second transport behind rknpu_xport.h: rknpumcdm.sys
- * through D3DKMTEscape (include/rknpu_escape.h)
+ * through D3DKMT (include/rknpu_escape.h, include/rknpu_mcdm.h)
  *
  * xport_win.c's rkx_open picks one, by CHARSIU_NPU_TRANSPORT:
  *
- *   kmdf   \\.\RKNPU (rknpu.sys) only, as before
- *   mcdm   the first D3DKMT adapter that answers RKNPU_ESCAPE_PING only
- *   auto   (default) \\.\RKNPU if it is there, otherwise the adapter
+ *   kmdf         \\.\RKNPU (rknpu.sys) only, as before
+ *   mcdm         the first D3DKMT adapter that answers RKNPU_ESCAPE_PING;
+ *                jobs through D3DKMTRender when the driver has M1, by
+ *                escape otherwise
+ *   mcdm-escape  the same adapter, everything by escape (M0), for A/B
+ *   auto         (default) \\.\RKNPU if it is there, otherwise as mcdm
  *
  * The two drivers never run at once (one device, one driver), so auto finds
  * whichever is installed. device_rknpu.c sees the same rkx_ioctl calls and
@@ -31,8 +34,9 @@
 #define RKX_TRANSPORT_AUTO  0
 #define RKX_TRANSPORT_KMDF  1
 #define RKX_TRANSPORT_MCDM  2
+#define RKX_TRANSPORT_MCDM_ESCAPE 3
 
-/* CHARSIU_NPU_TRANSPORT; -1 for a value that is none of the three. */
+/* CHARSIU_NPU_TRANSPORT; -1 for a value that is none of the four. */
 static inline int rkx_transport_of(const char *v)
 {
     if (!v || !*v || !strcmp(v, "auto"))
@@ -41,6 +45,8 @@ static inline int rkx_transport_of(const char *v)
         return RKX_TRANSPORT_KMDF;
     if (!strcmp(v, "mcdm"))
         return RKX_TRANSPORT_MCDM;
+    if (!strcmp(v, "mcdm-escape"))
+        return RKX_TRANSPORT_MCDM_ESCAPE;
     return -1;
 }
 
@@ -111,12 +117,61 @@ static inline int rkx_escape_unpack(const void *buf, void *out, unsigned int out
     return 0;
 }
 
+/* ---- M1, the Render path (include/rknpu_mcdm.h): the parts with no Windows */
+
+#include "rknpu_mcdm.h"
+
+/*
+ * SUBMIT's input as the job of one D3DKMTRender: the command buffer's
+ * bytes, which the driver checks with rknpu_mcdm_job_check. The caller has
+ * checked task_count. Returns the command length.
+ */
+static inline unsigned int rkx_mcdm_pack(rknpu_mcdm_job *job, const rknpu_submit_in *s, unsigned long long seq,
+                                         unsigned int status_addr)
+{
+    unsigned int len = rknpu_mcdm_job_bytes(s->task_count);
+
+    memset(job, 0, len);
+    job->magic = RKNPU_MCDM_JOB_MAGIC;
+    job->version = RKNPU_MCDM_VERSION;
+    job->core = s->core;
+    job->task_count = s->task_count;
+    job->seq = seq;
+    job->status_addr = status_addr;
+    memcpy(job->tasks, s->tasks, s->task_count * sizeof(rknpu_task));
+    return len;
+}
+
+/*
+ * What a WAIT found, once it stopped waiting: the job's status record (its
+ * seq written last, so seeing it means the rest is there), or the fence
+ * passed with no record (the job ran; the driver could not write its
+ * status), or neither within the time.
+ */
+#define RKX_WAIT_DONE       0
+#define RKX_WAIT_NORECORD   1
+#define RKX_WAIT_TIMEOUT    2
+
+static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned long long want_seq,
+                                        unsigned long long fence_now, unsigned long long fence_want,
+                                        int timed_out)
+{
+    if (want_seq != 0 && record_seq == want_seq)
+        return RKX_WAIT_DONE;
+    if (fence_want != 0 && fence_now >= fence_want && !timed_out)
+        return RKX_WAIT_NORECORD;
+    return RKX_WAIT_TIMEOUT;
+}
+
 #ifdef _WIN32
 struct rkx_kmt;
 
 /* NULL and *err a negative errno if no rknpumcdm adapter answers or a
- * device cannot be made on it. quiet: say nothing on stderr. */
-struct rkx_kmt *rkx_kmt_open(int *err, int quiet);
+ * device cannot be made on it. quiet: say nothing on stderr. render: use
+ * the M1 Render path if the driver has it. */
+struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render);
+/* 1 if jobs on this handle go through D3DKMTRender */
+int rkx_kmt_render(const struct rkx_kmt *k);
 void rkx_kmt_close(struct rkx_kmt *k);
 int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
                   void *out, unsigned int outlen, unsigned int *got);

@@ -2,9 +2,10 @@
  * xport_win.c - device_rknpu.c's transport on Windows: \\.\RKNPU, or the
  *               rknpumcdm adapter through D3DKMTEscape (xport_d3dkmt.c)
  *
- * CHARSIU_NPU_TRANSPORT=kmdf|mcdm|auto picks (xport_d3dkmt.h); auto, the
- * default, opens \\.\RKNPU when rknpu.sys is there and the MCDM adapter
- * otherwise. Everything but open, close and the IOCTL is the same for both.
+ * CHARSIU_NPU_TRANSPORT=kmdf|mcdm|mcdm-escape|auto picks (xport_d3dkmt.h);
+ * auto, the default, opens \\.\RKNPU when rknpu.sys is there and the MCDM
+ * adapter otherwise (its Render path when the driver has one). Everything
+ * but open, close and the IOCTL is the same for all of them.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -47,11 +48,11 @@ static int errno_of(DWORD e)
 	}
 }
 
-/* The MCDM adapter as an rkx (CHARSIU_NPU_TRANSPORT=mcdm, or auto with no
- * rknpu.sys). */
-static struct rkx *open_mcdm(int *err, int quiet)
+/* The MCDM adapter as an rkx (CHARSIU_NPU_TRANSPORT=mcdm or mcdm-escape,
+ * or auto with no rknpu.sys). */
+static struct rkx *open_mcdm(int *err, int quiet, int render)
 {
-	struct rkx_kmt *k = rkx_kmt_open(err, quiet);
+	struct rkx_kmt *k = rkx_kmt_open(err, quiet, render);
 	struct rkx *x;
 
 	if (!k)
@@ -77,12 +78,13 @@ struct rkx *rkx_open(const char *path, int *err)
 		static int said_mode;
 
 		if (!said_mode++)
-			fprintf(stderr, "charsiu: CHARSIU_NPU_TRANSPORT=%s is not kmdf, mcdm or auto; using auto\n",
+			fprintf(stderr, "charsiu: CHARSIU_NPU_TRANSPORT=%s is not kmdf, mcdm, mcdm-escape or auto; "
+				"using auto\n",
 				getenv("CHARSIU_NPU_TRANSPORT"));
 		mode = RKX_TRANSPORT_AUTO;
 	}
-	if (mode == RKX_TRANSPORT_MCDM)
-		return open_mcdm(err, 0);
+	if (mode == RKX_TRANSPORT_MCDM || mode == RKX_TRANSPORT_MCDM_ESCAPE)
+		return open_mcdm(err, 0, mode == RKX_TRANSPORT_MCDM);
 
 	if (path && *path)
 		h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -95,7 +97,7 @@ struct rkx *rkx_open(const char *path, int *err)
 		/* auto: no rknpu.sys device at all, so try the MCDM adapter, and
 		 * say nothing unless neither is there */
 		if (mode == RKX_TRANSPORT_AUTO && (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)) {
-			x = open_mcdm(err, 1);
+			x = open_mcdm(err, 1, 1);
 			if (x)
 				return x;
 		}

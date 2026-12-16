@@ -158,11 +158,19 @@ $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_esca
                       $(TOP)/include/rknpu_ioctl.h | $(B)/host
 	$(CC) $(HCFLAGS) -pedantic -o $@ test/escapetest.c
 
-host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest
+# MCDM M1: the Render path's job packing and checks, the status record, the
+# WAIT outcome and the heap allocator (include/rknpu_mcdm.h, mcdm_heap.h)
+$(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h $(TOP)/include/rknpu_mcdm.h \
+                    $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_ioctl.h | $(B)/host
+	$(CC) $(HCFLAGS) -pedantic -fsanitize=address,undefined -o $@ test/mcdmtest.c
 
-check: $(B)/host/devtest $(B)/host/escapetest
+host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
+      $(B)/host/mcdmtest
+
+check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest
 	$(B)/host/devtest
 	$(B)/host/escapetest
+	$(B)/host/mcdmtest
 
 $(B)/host/libmcheck: test/libmcheck.c $(LIBM_SRC) | $(B)/host
 	for f in $(LIBM_SRC); do \

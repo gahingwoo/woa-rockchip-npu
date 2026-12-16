@@ -1,12 +1,24 @@
 /*
- * xport_d3dkmt.c - device_rknpu.c's transport on rknpumcdm.sys (MCDM, M0):
- *                  every IOCTL as one D3DKMTEscape
+ * xport_d3dkmt.c - device_rknpu.c's transport on rknpumcdm.sys (MCDM)
  *
  * One rkx handle is one D3DKMT device on the rknpumcdm adapter, which the
  * driver treats as one \\.\RKNPU handle: its buffers and jobs are its own
  * and go when the device is destroyed (rkx_kmt_close, or the process
  * exiting). The adapter is the first compute-only one that answers
  * RKNPU_ESCAPE_PING; it is found once per process and remembered by LUID.
+ *
+ * Two paths behind the same rkx_ioctl (CHARSIU_NPU_TRANSPORT):
+ *
+ *   mcdm-escape   M0: every IOCTL is one D3DKMTEscape (rknpu_escape.h).
+ *   mcdm          M1 (include/rknpu_mcdm.h), when the driver offers it:
+ *                 buffers are pieces of heaps (port/mcdm_heap.h), VidMm
+ *                 allocations made resident and mapped here; SUBMIT is a
+ *                 D3DKMTRender on the core's context followed by a monitored
+ *                 fence signal; WAIT reads the job's status from the heap,
+ *                 spinning briefly on it and then sleeping on the fence.
+ *                 GET_INFO, RESET and SUBMIT_STATS still go by escape. An M0
+ *                 driver, or a Windows without the thunks, keeps the escape
+ *                 path, and says so once.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -15,18 +27,64 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "rknpu_ioctl.h"
 #include "rknpu_escape.h"
+#include "rknpu_mcdm.h"
+#include "rknpu_xport.h"
 #include "xport_d3dkmt.h"
+#include "mcdm_heap.h"
 #include "d3dkmt_min.h"
+
+#define ST_PENDING          0x00000103L
+
+/* One core's context: its node, command buffer and lists, and its fence. */
+struct kmt_node {
+    KMT_HANDLE ctx;                     /* 0: not made yet */
+    int failed;                         /* could not be made: SUBMIT on it fails */
+    unsigned char *cmd;
+    UINT cmd_size;
+    KMT_ALLOCATIONLIST *alist;
+    UINT alist_size;
+    KMT_PATCHLOCATIONLIST *plist;
+    UINT plist_size;
+    KMT_HANDLE fence;
+    volatile UINT64 *fence_cpu;
+    UINT64 fence_value;                 /* the last one signalled */
+    int no_signal;                      /* the signal failed once: WAIT polls the status */
+    HANDLE event;
+};
+
+/* A job in flight, by status slot. */
+struct kmt_pending {
+    unsigned long long seq;             /* 0: free */
+    unsigned int core;
+    UINT64 fence;
+};
 
 struct rkx_kmt {
     KMT_HANDLE adapter;
     KMT_HANDLE device;
+    int render;                         /* the M1 path is on */
+    SRWLOCK lock;
+    unsigned int cores;
+    KMT_HANDLE pq;                      /* the paging queue MakeResident waits on */
+    KMT_HANDLE pq_sync;
+    volatile UINT64 *pq_fence;
+    struct mcdm_heap heap;
+    unsigned int status_bo;             /* the status ring's buffer, 0 until the first job */
+    volatile unsigned char *status_cpu;
+    unsigned int status_npu;
+    struct kmt_node node[RKNPU_NUM_CORES];
+    unsigned long long seq;
+    struct kmt_pending pend[MCDM_STATUS_SLOTS];
+    /* CHARSIU_RKNPU_STATS */
+    unsigned long long renders, render_us, signal_us, waits, wait_us, spun, slept, timeouts, norecord;
+    unsigned long long heaps_made, retries;
 };
 
 static KMT_THUNKS kmt;
@@ -42,6 +100,27 @@ static BOOL CALLBACK kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void)ctx;
     kmt_resolve_all(&kmt);
     return TRUE;
+}
+
+static int stats_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = getenv("CHARSIU_RKNPU_STATS") && atoi(getenv("CHARSIU_RKNPU_STATS"));
+    return on;
+}
+
+static unsigned long long now_us(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+
+    if (!f.QuadPart)
+        QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (unsigned long long)(c.QuadPart / f.QuadPart * 1000000ull +
+                                c.QuadPart % f.QuadPart * 1000000ull / f.QuadPart);
 }
 
 /* The rknpumcdm adapter's LUID: 0 when found (kmt_list_adapters' order). */
@@ -75,87 +154,13 @@ static int find_npu(LUID *luid)
     npu_found = r == 0 ? 1 : -1;
     *luid = npu_luid;
     ReleaseSRWLockExclusive(&npu_lock);
-    if (r == 0 && getenv("CHARSIU_RKNPU_STATS") && atoi(getenv("CHARSIU_RKNPU_STATS")))
+    if (r == 0 && stats_on())
         fprintf(stderr, "charsiu: rknpumcdm adapter luid %08lx:%08lx, found by %s\n",
                 (unsigned long)npu_luid.HighPart, npu_luid.LowPart, npu_how);
     return r;
 }
 
-struct rkx_kmt *rkx_kmt_open(int *err, int quiet)
-{
-    KMT_OPENADAPTERFROMLUID o;
-    KMT_CREATEDEVICE cd;
-    KMT_CLOSEADAPTER ca;
-    struct rkx_kmt *k;
-    LUID luid;
-    LONG st;
-
-    (void)InitOnceExecuteOnce(&kmt_once, kmt_init, NULL, NULL);
-    if (!kmt.ok) {
-        *err = -ENOSYS;
-        if (!quiet)
-            fprintf(stderr, "charsiu: this Windows has no D3DKMT thunks (win32u/gdi32), so no MCDM NPU\n");
-        return NULL;
-    }
-    *err = find_npu(&luid);
-    if (*err) {
-        if (!quiet)
-            fprintf(stderr, "charsiu: no rknpumcdm adapter answers RKNPU_ESCAPE_PING (tried "
-                    "D3DKMTEnumAdapters3 with compute-only adapters, DXCore's NPU and compute "
-                    "accelerator adapters, then D3DKMTEnumAdapters2): is rknpumcdm.sys installed "
-                    "and started? (npumcdmtest.exe shows what each method finds)\n");
-        return NULL;
-    }
-    memset(&o, 0, sizeof(o));
-    o.AdapterLuid = luid;
-    st = kmt.OpenAdapterFromLuid(&o);
-    if (st < 0) {
-        *err = rkx_errno_of_ntstatus((unsigned int)st);
-        if (!*err)
-            *err = -EIO;
-        if (!quiet)
-            fprintf(stderr, "charsiu: D3DKMTOpenAdapterFromLuid 0x%08lx\n", (unsigned long)st);
-        return NULL;
-    }
-    memset(&cd, 0, sizeof(cd));
-    cd.u.hAdapter = o.hAdapter;
-    st = kmt.CreateDevice(&cd);
-    if (st < 0) {
-        ca.hAdapter = o.hAdapter;
-        (void)kmt.CloseAdapter(&ca);
-        *err = -EIO;
-        if (!quiet)
-            fprintf(stderr, "charsiu: D3DKMTCreateDevice on the NPU adapter 0x%08lx\n", (unsigned long)st);
-        return NULL;
-    }
-    k = calloc(1, sizeof(*k));
-    if (!k) {
-        KMT_DESTROYDEVICE dd = { cd.hDevice };
-
-        (void)kmt.DestroyDevice(&dd);
-        ca.hAdapter = o.hAdapter;
-        (void)kmt.CloseAdapter(&ca);
-        *err = -ENOMEM;
-        return NULL;
-    }
-    k->adapter = o.hAdapter;
-    k->device = cd.hDevice;
-    return k;
-}
-
-void rkx_kmt_close(struct rkx_kmt *k)
-{
-    KMT_DESTROYDEVICE dd;
-    KMT_CLOSEADAPTER ca;
-
-    if (!k)
-        return;
-    dd.hDevice = k->device;
-    (void)kmt.DestroyDevice(&dd);
-    ca.hAdapter = k->adapter;
-    (void)kmt.CloseAdapter(&ca);
-    free(k);
-}
+/* ------------------------------------------------------------ escapes */
 
 static int kmt_ioctl1(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
                       void *out, unsigned int outlen, unsigned int *got)
@@ -192,8 +197,8 @@ static int kmt_ioctl1(struct rkx_kmt *k, unsigned int code, const void *in, unsi
 /* WRITE_BO and READ_BO larger than one escape carries go in pieces. */
 #define RKX_KMT_BO_CHUNK    (RKNPU_ESCAPE_MAX_DATA / 2)
 
-int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
-                  void *out, unsigned int outlen, unsigned int *got)
+static int kmt_escape_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
+                            void *out, unsigned int outlen, unsigned int *got)
 {
     rknpu_bo_io io;
     unsigned int done = 0, n, g;
@@ -219,4 +224,775 @@ int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned
     }
     *got = done;
     return 0;
+}
+
+/* --------------------------------------------------- M1: heaps (VidMm) */
+
+static int err_of(LONG st)
+{
+    int r = rkx_errno_of_ntstatus((unsigned int)st);
+
+    return r ? r : -EIO;
+}
+
+/* Wait for the paging queue's fence to reach v (MakeResident's answer). */
+static int pq_wait(struct rkx_kmt *k, UINT64 v)
+{
+    unsigned long long t0 = now_us();
+
+    while (*k->pq_fence < v) {
+        if (now_us() - t0 > 5000000ull)
+            return -ETIMEDOUT;
+        SwitchToThread();
+    }
+    return 0;
+}
+
+/* Every heap resident on the device (WDDM 2.x: a render may name only
+ * those; maliwddm docs/WDDM2.md 16.10). */
+static int make_resident(struct rkx_kmt *k, const KMT_HANDLE *h, UINT n)
+{
+    KMT_MAKERESIDENT mr;
+    UINT prio[MCDM_HEAPS_MAX];
+    UINT i;
+    LONG st;
+
+    if (n == 0)
+        return 0;
+    for (i = 0; i < n; i++)
+        prio[i] = KMT_PRIORITY_NORMAL;
+    memset(&mr, 0, sizeof(mr));
+    mr.hPagingQueue = k->pq;
+    mr.NumAllocations = n;
+    mr.AllocationList = h;
+    mr.PriorityList = prio;
+    st = kmt.MakeResident(&mr);
+    if (st == ST_PENDING)
+        return pq_wait(k, mr.PagingFenceValue);
+    return st < 0 ? err_of(st) : 0;
+}
+
+static int kmt_grow(void *ctx, unsigned long long size, struct mcdm_chunk *out)
+{
+    struct rkx_kmt *k = (struct rkx_kmt *)ctx;
+    rknpu_mcdm_alloc priv;
+    KMT_ALLOCATIONINFO2 ai;
+    KMT_CREATEALLOCATION ca;
+    KMT_LOCK2 lk;
+    rknpu_mcdm_alloc_in q;
+    rknpu_mcdm_alloc_out a;
+    unsigned int got;
+    LONG st;
+    int r;
+
+    memset(&priv, 0, sizeof(priv));
+    priv.magic = RKNPU_MCDM_ALLOC_MAGIC;
+    priv.flags = RKNPU_MCDM_ALLOC_HEAP;
+    priv.size = size;
+    memset(&ai, 0, sizeof(ai));
+    ai.pPrivateDriverData = &priv;
+    ai.PrivateDriverDataSize = sizeof(priv);
+    memset(&ca, 0, sizeof(ca));
+    ca.hDevice = k->device;
+    ca.NumAllocations = 1;
+    ca.pAllocationInfo2 = &ai;
+    st = kmt.CreateAllocation2(&ca);
+    if (st < 0)
+        return err_of(st);
+    r = make_resident(k, &ai.hAllocation, 1);
+    if (!r) {
+        memset(&lk, 0, sizeof(lk));
+        lk.hDevice = k->device;
+        lk.hAllocation = ai.hAllocation;
+        st = kmt.Lock2(&lk);
+        r = st < 0 ? err_of(st) : lk.pData ? 0 : -EIO;
+    }
+    if (!r) {
+        q.allocation = ai.hAllocation;
+        q.reserved = 0;
+        r = kmt_ioctl1(k, IOCTL_RKNPU_MCDM_ALLOC, &q, sizeof(q), &a, sizeof(a), &got);
+        if (!r && (got < sizeof(a) || a.npu_address == 0 || a.size < size))
+            r = -EIO;
+    }
+    if (r) {
+        KMT_DESTROYALLOCATION da;
+
+        memset(&da, 0, sizeof(da));
+        da.hDevice = k->device;
+        da.phAllocationList = &ai.hAllocation;
+        da.AllocationCount = 1;
+        (void)kmt.DestroyAllocation(&da);
+        return r;
+    }
+    out->alloc = ai.hAllocation;
+    out->cpu = (unsigned char *)lk.pData;
+    out->npu = a.npu_address;
+    k->heaps_made++;
+    return 0;
+}
+
+static void kmt_drop(void *ctx, struct mcdm_chunk *c)
+{
+    struct rkx_kmt *k = (struct rkx_kmt *)ctx;
+    KMT_UNLOCK2 ul;
+    KMT_DESTROYALLOCATION da;
+
+    if (!c->alloc)
+        return;
+    ul.hDevice = k->device;
+    ul.hAllocation = c->alloc;
+    (void)kmt.Unlock2(&ul);
+    memset(&da, 0, sizeof(da));
+    da.hDevice = k->device;
+    da.phAllocationList = &c->alloc;
+    da.AllocationCount = 1;
+    (void)kmt.DestroyAllocation(&da);
+}
+
+/* The status ring, in the first page of the first heap. Lock held. */
+static int status_ensure(struct rkx_kmt *k)
+{
+    struct mcdm_bo *b;
+    int r;
+
+    if (k->status_bo)
+        return 0;
+    r = mcdm_alloc(&k->heap, MCDM_STATUS_SLOTS * sizeof(rknpu_mcdm_status), &k->status_bo);
+    if (r)
+        return r;
+    b = mcdm_find(&k->heap, k->status_bo);
+    k->status_cpu = k->heap.heaps[b->chunk].cpu + b->off;
+    k->status_npu = k->heap.heaps[b->chunk].npu + (unsigned int)b->off;
+    memset((void *)k->status_cpu, 0, MCDM_STATUS_SLOTS * sizeof(rknpu_mcdm_status));
+    return 0;
+}
+
+/* --------------------------------------------- M1: contexts and fences */
+
+/* Core n's context and fence, made on its first job. Lock held. */
+static struct kmt_node *node_get(struct rkx_kmt *k, unsigned int n, int *err)
+{
+    struct kmt_node *d = &k->node[n];
+    KMT_CREATECONTEXT cc;
+    KMT_CREATESYNCOBJECT2 cs;
+    LONG st;
+
+    *err = 0;
+    if (d->ctx)
+        return d;
+    if (d->failed) {
+        *err = -EIO;
+        return NULL;
+    }
+    memset(&cc, 0, sizeof(cc));
+    cc.hDevice = k->device;
+    cc.NodeOrdinal = n;
+    cc.EngineAffinity = 1;
+    cc.ClientHint = KMT_CLIENTHINT_DX10;
+    st = kmt.CreateContext(&cc);
+    if (st < 0 || !cc.pCommandBuffer || cc.CommandBufferSize < sizeof(rknpu_mcdm_job) ||
+        cc.AllocationListSize == 0) {
+        fprintf(stderr, "charsiu: rknpumcdm: D3DKMTCreateContext on node %u: 0x%08lx, command buffer %u bytes, "
+                "%u allocation slots\n", n, (unsigned long)st, cc.CommandBufferSize, cc.AllocationListSize);
+        if (st >= 0) {
+            KMT_DESTROYCONTEXT dc = { cc.hContext };
+
+            (void)kmt.DestroyContext(&dc);
+        }
+        d->failed = 1;
+        *err = st < 0 ? err_of(st) : -EIO;
+        return NULL;
+    }
+    memset(&cs, 0, sizeof(cs));
+    cs.hDevice = k->device;
+    cs.Info.Type = KMT_MONITORED_FENCE;
+    cs.Info.u.MonitoredFence.InitialFenceValue = 0;
+    st = kmt.CreateSynchronizationObject2(&cs);
+    if (st >= 0 && cs.Info.u.MonitoredFence.FenceValueCPUVirtualAddress) {
+        d->fence = cs.hSyncObject;
+        d->fence_cpu = (volatile UINT64 *)cs.Info.u.MonitoredFence.FenceValueCPUVirtualAddress;
+    } else {
+        fprintf(stderr, "charsiu: rknpumcdm: no monitored fence for node %u (0x%08lx): WAIT polls\n", n,
+                (unsigned long)st);
+        d->no_signal = 1;
+    }
+    d->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    d->ctx = cc.hContext;
+    d->cmd = (unsigned char *)cc.pCommandBuffer;
+    d->cmd_size = cc.CommandBufferSize;
+    d->alist = cc.pAllocationList;
+    d->alist_size = cc.AllocationListSize;
+    d->plist = cc.pPatchLocationList;
+    d->plist_size = cc.PatchLocationListSize;
+    return d;
+}
+
+static void node_free(struct rkx_kmt *k, struct kmt_node *d)
+{
+    if (d->fence) {
+        KMT_DESTROYSYNCOBJECT ds = { d->fence };
+
+        (void)kmt.DestroySynchronizationObject(&ds);
+    }
+    if (d->ctx) {
+        KMT_DESTROYCONTEXT dc = { d->ctx };
+
+        (void)kmt.DestroyContext(&dc);
+    }
+    if (d->event)
+        CloseHandle(d->event);
+    (void)k;
+    memset(d, 0, sizeof(*d));
+}
+
+/* ------------------------------------------------------ M1: the IOCTLs */
+
+static int r_create_bo(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
+                       unsigned int *got)
+{
+    rknpu_create_bo c;
+    struct mcdm_bo *b;
+    unsigned int h;
+    int r;
+
+    if (inlen < sizeof(c) || outlen < sizeof(c))
+        return -EINVAL;
+    memcpy(&c, in, sizeof(c));
+    if (c.size == 0 || c.size > RKNPU_BO_MAX_SIZE || c.flags != 0)
+        return -EINVAL;
+    AcquireSRWLockExclusive(&k->lock);
+    r = status_ensure(k);
+    if (!r)
+        r = mcdm_alloc(&k->heap, c.size, &h);
+    if (!r) {
+        b = mcdm_find(&k->heap, h);
+        /* a new buffer reads as zeros, as rknpu.sys's do */
+        memset(k->heap.heaps[b->chunk].cpu + b->off, 0, (size_t)b->size);
+        c.size = (unsigned int)b->size;
+        c.flags = 0;                    /* write-combined: PREP and FINI have nothing to do */
+        c.handle = h;
+        c.dma_address = k->heap.heaps[b->chunk].npu + (unsigned int)b->off;
+    }
+    ReleaseSRWLockExclusive(&k->lock);
+    if (r)
+        return r == -ENOSPC ? -ENOSPC : r;
+    memcpy(out, &c, sizeof(c));
+    *got = sizeof(c);
+    return 0;
+}
+
+/* The buffer of a heap handle, its mapping and NPU address; NULL if not ours. Lock held. */
+static struct mcdm_bo *r_bo(struct rkx_kmt *k, unsigned int handle, unsigned char **cpu)
+{
+    struct mcdm_bo *b = mcdm_find(&k->heap, handle);
+
+    if (b && cpu)
+        *cpu = k->heap.heaps[b->chunk].cpu + b->off;
+    return b;
+}
+
+static int r_bo_io(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen, void *out,
+                   unsigned int outlen, unsigned int *got)
+{
+    rknpu_bo_io io;
+    struct mcdm_bo *b;
+    unsigned char *cpu = NULL;
+    int r = 0;
+
+    if (inlen < sizeof(io))
+        return -EINVAL;
+    memcpy(&io, in, sizeof(io));
+    AcquireSRWLockShared(&k->lock);
+    b = r_bo(k, io.handle, &cpu);
+    if (!b)
+        r = -EINVAL;
+    else if ((unsigned long long)io.offset + io.length > b->size || io.length > outlen ||
+             io.length > RKNPU_BO_IO_MAX)
+        r = -EINVAL;
+    else if (code == IOCTL_RKNPU_WRITE_BO)
+        memcpy(cpu + io.offset, out, io.length);
+    else
+        memcpy(out, cpu + io.offset, io.length);
+    ReleaseSRWLockShared(&k->lock);
+    if (!r)
+        *got = io.length;
+    return r;
+}
+
+static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
+                    unsigned int *got)
+{
+    rknpu_submit_in s;
+    rknpu_submit_out o;
+    struct kmt_node *d;
+    rknpu_mcdm_job *job;
+    KMT_RENDER rd;
+    KMT_SIGNALFROMGPU sg;
+    KMT_HANDLE heaps[MCDM_HEAPS_MAX];
+    unsigned int nheaps, i, slot, try, len;
+    unsigned long long seq, t0 = 0, t1 = 0;
+    UINT64 val;
+    LONG st = 0;
+    int r = 0;
+
+    if (inlen < sizeof(s) || outlen < sizeof(o))
+        return -EINVAL;
+    memcpy(&s, in, sizeof(s));
+    /* every buffer is write-combined, so RKNPU_SUBMIT_CLEAN's list has
+     * nothing to clean; crumbs and M7_PATH are the escape's */
+    if (s.core >= k->cores || s.task_count == 0 || s.task_count > RKNPU_MAX_TASKS ||
+        (s.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
+        return -EINVAL;
+
+    AcquireSRWLockExclusive(&k->lock);
+    r = status_ensure(k);
+    d = r ? NULL : node_get(k, s.core, &r);
+    if (!d) {
+        ReleaseSRWLockExclusive(&k->lock);
+        return r;
+    }
+    nheaps = mcdm_heap_list(&k->heap, heaps, MCDM_HEAPS_MAX);
+    if (nheaps > d->alist_size) {
+        ReleaseSRWLockExclusive(&k->lock);
+        return -E2BIG;
+    }
+    seq = ++k->seq;
+    slot = mcdm_status_slot(seq);
+    if (k->pend[slot].seq) {
+        /* a job 64 submissions old was never waited for: its record goes */
+        k->pend[slot].seq = 0;
+    }
+    *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) = 0;
+    for (try = 0; try < 2; try++) {
+        job = (rknpu_mcdm_job *)d->cmd;
+        len = rkx_mcdm_pack(job, &s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
+        for (i = 0; i < nheaps; i++) {
+            d->alist[i].hAllocation = heaps[i];
+            d->alist[i].Value = 1;      /* WriteOperation */
+        }
+        /* what charsiu wrote through its write-combined mappings is out of
+         * this CPU before the driver copies the streams and starts the job */
+        rkx_wmb();
+        memset(&rd, 0, sizeof(rd));
+        rd.hContext = d->ctx;
+        rd.CommandOffset = 0;
+        rd.CommandLength = len;
+        rd.AllocationCount = nheaps;
+        rd.PatchLocationCount = 0;
+        rd.NewCommandBufferSize = d->cmd_size;
+        rd.NewAllocationListSize = d->alist_size;
+        rd.NewPatchLocationListSize = d->plist_size;
+        t0 = now_us();
+        st = kmt.Render(&rd);
+        t1 = now_us();
+        if (st >= 0) {
+            /* the next submission goes in the buffers the runtime hands back */
+            if (rd.pNewCommandBuffer)
+                d->cmd = (unsigned char *)rd.pNewCommandBuffer;
+            if (rd.pNewAllocationList)
+                d->alist = rd.pNewAllocationList;
+            if (rd.pNewPatchLocationList)
+                d->plist = rd.pNewPatchLocationList;
+            break;
+        }
+        /* STATUS_INVALID_PARAMETER is also "a stream outside the device's
+         * mapped heaps": once, the heaps are made resident again (VidMm
+         * may have trimmed one) and the job tried again */
+        if (try == 0 && (unsigned int)st == 0xC000000Du && make_resident(k, heaps, nheaps) == 0) {
+            k->retries++;
+            continue;
+        }
+        break;
+    }
+    if (st < 0) {
+        ReleaseSRWLockExclusive(&k->lock);
+        return err_of(st);
+    }
+    k->renders++;
+    k->render_us += t1 - t0;
+    val = 0;
+    if (!d->no_signal) {
+        val = d->fence_value + 1;
+        memset(&sg, 0, sizeof(sg));
+        sg.hContext = d->ctx;
+        sg.ObjectCount = 1;
+        sg.ObjectHandleArray = &d->fence;
+        sg.u.MonitoredFenceValueArray = &val;
+        st = kmt.SignalSynchronizationObjectFromGpu(&sg);
+        if (st < 0) {
+            fprintf(stderr, "charsiu: rknpumcdm: D3DKMTSignalSynchronizationObjectFromGpu 0x%08lx: WAIT polls\n",
+                    (unsigned long)st);
+            d->no_signal = 1;
+            val = 0;
+        } else {
+            d->fence_value = val;
+        }
+        k->signal_us += now_us() - t1;
+    }
+    k->pend[slot].seq = seq;
+    k->pend[slot].core = s.core;
+    k->pend[slot].fence = val;
+    ReleaseSRWLockExclusive(&k->lock);
+
+    memset(&o, 0, sizeof(o));
+    o.seqno = seq;
+    o.core = s.core;
+    o.drv_us = (unsigned int)(t1 - t0);     /* the D3DKMTRender call */
+    memcpy(out, &o, sizeof(o));
+    *got = sizeof(o);
+    return 0;
+}
+
+static int status_ready(struct rkx_kmt *k, unsigned int slot, unsigned long long seq)
+{
+    return *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) == seq;
+}
+
+static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
+                  unsigned int *got)
+{
+    static long spin_us = -1;
+    rknpu_wait_in w;
+    rknpu_wait_out o;
+    rknpu_mcdm_status rec;
+    struct kmt_pending p;
+    struct kmt_node *d;
+    unsigned int slot, ms;
+    unsigned long long t0 = now_us(), el;
+    int done, slept = 0, timedout = 0;
+
+    if (inlen < sizeof(w) || outlen < sizeof(o))
+        return -EINVAL;
+    memcpy(&w, in, sizeof(w));
+    if (spin_us < 0) {
+        const char *e = getenv("CHARSIU_MCDM_SPIN_US");
+
+        spin_us = e ? atol(e) : 200;
+    }
+    slot = mcdm_status_slot(w.seqno);
+    AcquireSRWLockShared(&k->lock);
+    p = k->pend[slot];
+    ReleaseSRWLockShared(&k->lock);
+    memset(&o, 0, sizeof(o));
+    o.seqno = w.seqno;
+    if (w.seqno == 0 || p.seq != w.seqno || !k->status_cpu) {
+        o.result = RKNPU_JOB_UNKNOWN;
+        goto out;
+    }
+    d = &k->node[p.core];
+    done = status_ready(k, slot, w.seqno);
+    if (!done && (w.flags & RKNPU_WAIT_POLL)) {
+        o.core = p.core;
+        o.result = RKNPU_JOB_RUNNING;
+        goto out;
+    }
+    ms = w.timeout_ms ? w.timeout_ms : RKNPU_WAIT_DEFAULT_MS;
+    if (ms > RKNPU_WAIT_MAX_MS)
+        ms = RKNPU_WAIT_MAX_MS;
+    /* a short spin on the status, then sleep on the fence */
+    while (!done && now_us() - t0 < (unsigned long long)spin_us) {
+        YieldProcessor();
+        done = status_ready(k, slot, w.seqno);
+    }
+    if (done)
+        k->spun++;
+    if (!done && p.fence && d->fence_cpu && *d->fence_cpu < p.fence && d->event) {
+        KMT_WAITFROMCPU wf;
+        LONG st;
+
+        memset(&wf, 0, sizeof(wf));
+        wf.hDevice = k->device;
+        wf.ObjectCount = 1;
+        wf.ObjectHandleArray = &d->fence;
+        wf.FenceValueArray = &p.fence;
+        wf.hAsyncEvent = d->event;
+        st = kmt.WaitForSynchronizationObjectFromCpu(&wf);
+        if (st >= 0) {
+            el = (now_us() - t0) / 1000;
+            slept = 1;
+            if (WaitForSingleObject(d->event, el < ms ? (DWORD)(ms - el) : 0) == WAIT_TIMEOUT)
+                timedout = 1;
+        }
+    }
+    /* the fence passed (or there is none): the status follows the job's
+     * completion, so it is there or about to be */
+    for (;;) {
+        done = status_ready(k, slot, w.seqno);
+        el = now_us() - t0;
+        if (done || el > (unsigned long long)ms * 1000)
+            break;
+        if (p.fence && d->fence_cpu && *d->fence_cpu >= p.fence && el > 2000 + (unsigned long long)spin_us)
+            break;      /* fence passed 2 ms ago and still no status: there will be none */
+        if (el > 1000)
+            Sleep(0);
+        else
+            YieldProcessor();
+    }
+    o.core = p.core;
+    memcpy(&rec, (const void *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)), sizeof(rec));
+    switch (rkx_mcdm_wait_outcome(rec.seq, w.seqno, d->fence_cpu ? *d->fence_cpu : 0, p.fence, timedout)) {
+    case RKX_WAIT_DONE:
+        rknpu_mcdm_status_to_wait(&rec, &o);
+        break;
+    case RKX_WAIT_NORECORD:
+        /* finished (the fence says so) with no status: the driver could not
+         * write it; the job ran, its result is unknown here */
+        if (!k->norecord++)
+            fprintf(stderr, "charsiu: rknpumcdm: job %llu finished without its status record\n", w.seqno);
+        o.result = RKNPU_JOB_DONE;
+        break;
+    default:
+        k->timeouts++;
+        o.result = RKNPU_JOB_TIMEOUT;
+        break;
+    }
+    if (slept)
+        o.m7_flags |= RKNPU_WAIT_OUT_SLEPT, k->slept++;
+    if (w.flags & RKNPU_WAIT_PREP)
+        o.m7_flags |= RKNPU_WAIT_OUT_PREPPED;   /* write-combined: nothing to invalidate */
+    o.wait_us = (unsigned int)(now_us() - t0);
+    k->waits++;
+    k->wait_us += o.wait_us;
+    AcquireSRWLockExclusive(&k->lock);
+    if (k->pend[slot].seq == w.seqno && o.result != RKNPU_JOB_TIMEOUT)
+        k->pend[slot].seq = 0;
+    ReleaseSRWLockExclusive(&k->lock);
+out:
+    memcpy(out, &o, sizeof(o));
+    *got = sizeof(o);
+    return 0;
+}
+
+/* The Render path's IOCTLs; anything it does not take goes by escape. */
+static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
+                        void *out, unsigned int outlen, unsigned int *got)
+{
+    unsigned int h = 0;
+    int r;
+
+    *got = 0;
+    if (in && inlen >= sizeof(unsigned int))
+        memcpy(&h, in, sizeof(h));
+    switch (code) {
+    case IOCTL_RKNPU_GET_INFO:
+        r = kmt_ioctl1(k, code, in, inlen, out, outlen, got);
+        /* the heaps are write-combined: device_rknpu.c then does no PREP/FINI */
+        if (!r && *got >= offsetof(rknpu_info, bo_cached) + sizeof(unsigned int))
+            ((rknpu_info *)out)->bo_cached = 0;
+        return r;
+    case IOCTL_RKNPU_CREATE_BO:
+        return r_create_bo(k, in, inlen, out, outlen, got);
+    case IOCTL_RKNPU_SUBMIT:
+        return r_submit(k, in, inlen, out, outlen, got);
+    case IOCTL_RKNPU_WAIT:
+        return r_wait(k, in, inlen, out, outlen, got);
+    case IOCTL_RKNPU_FREE_BO:
+        if (h >= MCDM_BO_HANDLE_BASE) {
+            AcquireSRWLockExclusive(&k->lock);
+            r = mcdm_free(&k->heap, h);
+            ReleaseSRWLockExclusive(&k->lock);
+            return r == -ENOENT ? -EINVAL : r;
+        }
+        break;
+    case IOCTL_RKNPU_MAP_BO:
+        if (h >= MCDM_BO_HANDLE_BASE) {
+            rknpu_map_bo m;
+            unsigned char *cpu = NULL;
+
+            if (inlen < sizeof(m) || outlen < sizeof(m))
+                return -EINVAL;
+            memcpy(&m, in, sizeof(m));
+            AcquireSRWLockShared(&k->lock);
+            r = r_bo(k, h, &cpu) ? 0 : -EINVAL;
+            ReleaseSRWLockShared(&k->lock);
+            if (r)
+                return r;
+            m.user_va = (unsigned long long)(ULONG_PTR)cpu;
+            memcpy(out, &m, sizeof(m));
+            *got = sizeof(m);
+            return 0;
+        }
+        break;
+    case IOCTL_RKNPU_UNMAP_BO:
+    case IOCTL_RKNPU_PREP_BO:
+    case IOCTL_RKNPU_FINI_BO:
+        if (h >= MCDM_BO_HANDLE_BASE) {
+            AcquireSRWLockShared(&k->lock);
+            r = r_bo(k, h, NULL) ? 0 : -EINVAL;
+            ReleaseSRWLockShared(&k->lock);
+            if (!r)
+                rkx_wmb();
+            return r;
+        }
+        break;
+    case IOCTL_RKNPU_WRITE_BO:
+    case IOCTL_RKNPU_READ_BO:
+        if (h >= MCDM_BO_HANDLE_BASE && inlen >= sizeof(rknpu_bo_io))
+            return r_bo_io(k, code, in, inlen, out, outlen, got);
+        break;
+    default:
+        break;
+    }
+    return kmt_escape_ioctl(k, code, in, inlen, out, outlen, got);
+}
+
+/* ------------------------------------------------------- open, close */
+
+/* M1 on this device, if the driver and Windows have it. 0, or why not. */
+static const char *render_init(struct rkx_kmt *k)
+{
+    rknpu_mcdm_info mi;
+    KMT_CREATEPAGINGQUEUE pq;
+    unsigned int got = 0;
+    LONG st;
+
+    if (!kmt.render_ok)
+        return "this Windows lacks a D3DKMT thunk the Render path needs";
+    if (kmt_ioctl1(k, IOCTL_RKNPU_MCDM_INFO, NULL, 0, &mi, sizeof(mi), &got) || got < sizeof(mi))
+        return "the driver is M0 (no MCDM_INFO)";
+    if (mi.version < RKNPU_MCDM_VERSION || !(mi.caps & RKNPU_MCDM_CAP_RENDER))
+        return "the driver offers no Render path (bypass mode, M6Iommu = 0?)";
+    if (mi.job_size != sizeof(rknpu_mcdm_job) || mi.status_size != sizeof(rknpu_mcdm_status))
+        return "the driver's job layout is not this charsiu's";
+    memset(&pq, 0, sizeof(pq));
+    pq.hDevice = k->device;
+    pq.Priority = 0;
+    st = kmt.CreatePagingQueue(&pq);
+    if (st < 0 || !pq.FenceValueCPUVirtualAddress)
+        return "D3DKMTCreatePagingQueue failed";
+    k->pq = pq.hPagingQueue;
+    k->pq_sync = pq.hSyncObject;
+    k->pq_fence = (volatile UINT64 *)pq.FenceValueCPUVirtualAddress;
+    k->cores = mi.cores < RKNPU_NUM_CORES ? mi.cores : RKNPU_NUM_CORES;
+    mcdm_heap_init(&k->heap, RKNPU_BO_MAX_TOTAL_IOMMU, kmt_grow, kmt_drop, k);
+    /* the first heap and the status ring now: if VidMm, Lock2 or the
+     * driver refuse a heap, this device stays on the escape path */
+    if (status_ensure(k)) {
+        KMT_DESTROYPAGINGQUEUE dq = { k->pq };
+
+        mcdm_heap_fini(&k->heap);
+        (void)kmt.DestroyPagingQueue(&dq);
+        k->pq = 0;
+        k->status_bo = 0;
+        k->status_cpu = NULL;
+        return "the first heap could not be made (CreateAllocation2, MakeResident, Lock2 or MCDM_ALLOC)";
+    }
+    k->render = 1;
+    return NULL;
+}
+
+struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
+{
+    KMT_OPENADAPTERFROMLUID o;
+    KMT_CREATEDEVICE cd;
+    KMT_CLOSEADAPTER ca;
+    struct rkx_kmt *k;
+    LUID luid;
+    LONG st;
+
+    (void)InitOnceExecuteOnce(&kmt_once, kmt_init, NULL, NULL);
+    if (!kmt.ok) {
+        *err = -ENOSYS;
+        if (!quiet)
+            fprintf(stderr, "charsiu: this Windows has no D3DKMT thunks (win32u/gdi32), so no MCDM NPU\n");
+        return NULL;
+    }
+    *err = find_npu(&luid);
+    if (*err) {
+        if (!quiet)
+            fprintf(stderr, "charsiu: no rknpumcdm adapter answers RKNPU_ESCAPE_PING (tried "
+                    "D3DKMTEnumAdapters3 with compute-only adapters, DXCore's NPU and compute "
+                    "accelerator adapters, then D3DKMTEnumAdapters2): is rknpumcdm.sys installed "
+                    "and started? (npumcdmtest.exe shows what each method finds)\n");
+        return NULL;
+    }
+    memset(&o, 0, sizeof(o));
+    o.AdapterLuid = luid;
+    st = kmt.OpenAdapterFromLuid(&o);
+    if (st < 0) {
+        *err = err_of(st);
+        if (!quiet)
+            fprintf(stderr, "charsiu: D3DKMTOpenAdapterFromLuid 0x%08lx\n", (unsigned long)st);
+        return NULL;
+    }
+    memset(&cd, 0, sizeof(cd));
+    cd.u.hAdapter = o.hAdapter;
+    st = kmt.CreateDevice(&cd);
+    if (st < 0) {
+        ca.hAdapter = o.hAdapter;
+        (void)kmt.CloseAdapter(&ca);
+        *err = -EIO;
+        if (!quiet)
+            fprintf(stderr, "charsiu: D3DKMTCreateDevice on the NPU adapter 0x%08lx\n", (unsigned long)st);
+        return NULL;
+    }
+    k = calloc(1, sizeof(*k));
+    if (!k) {
+        KMT_DESTROYDEVICE dd = { cd.hDevice };
+
+        (void)kmt.DestroyDevice(&dd);
+        ca.hAdapter = o.hAdapter;
+        (void)kmt.CloseAdapter(&ca);
+        *err = -ENOMEM;
+        return NULL;
+    }
+    k->adapter = o.hAdapter;
+    k->device = cd.hDevice;
+    InitializeSRWLock(&k->lock);
+    if (render) {
+        static int said;
+        const char *why = render_init(k);
+
+        if (why && !said++)
+            fprintf(stderr, "charsiu: rknpumcdm: jobs go by escape, not D3DKMTRender: %s\n", why);
+        else if (!why && stats_on() && !said++)
+            fprintf(stderr, "charsiu: rknpumcdm: jobs go through D3DKMTRender (M1)\n");
+    }
+    return k;
+}
+
+void rkx_kmt_close(struct rkx_kmt *k)
+{
+    KMT_DESTROYDEVICE dd;
+    KMT_CLOSEADAPTER ca;
+    unsigned int n;
+
+    if (!k)
+        return;
+    if (k->render) {
+        if (stats_on())
+            fprintf(stderr, "charsiu: rknpumcdm render: %llu jobs, Render %.1f us, signal %.1f us; %llu waits "
+                    "%.1f us (%llu on the spin, %llu slept, %llu timed out, %llu without status); %llu heaps "
+                    "made, %.0f MiB at most, %llu retried after MakeResident\n",
+                    k->renders, k->renders ? (double)k->render_us / k->renders : 0.0,
+                    k->renders ? (double)k->signal_us / k->renders : 0.0, k->waits,
+                    k->waits ? (double)k->wait_us / k->waits : 0.0, k->spun, k->slept, k->timeouts,
+                    k->norecord, k->heaps_made, (double)k->heap.total / 1048576.0, k->retries);
+        for (n = 0; n < RKNPU_NUM_CORES; n++)
+            node_free(k, &k->node[n]);
+        mcdm_heap_fini(&k->heap);
+        if (k->pq) {
+            KMT_DESTROYPAGINGQUEUE dq = { k->pq };
+
+            (void)kmt.DestroyPagingQueue(&dq);
+        }
+    }
+    dd.hDevice = k->device;
+    (void)kmt.DestroyDevice(&dd);
+    ca.hAdapter = k->adapter;
+    (void)kmt.CloseAdapter(&ca);
+    free(k);
+}
+
+int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
+                  void *out, unsigned int outlen, unsigned int *got)
+{
+    if (k->render)
+        return render_ioctl(k, code, in, inlen, out, outlen, got);
+    return kmt_escape_ioctl(k, code, in, inlen, out, outlen, got);
+}
+
+int rkx_kmt_render(const struct rkx_kmt *k)
+{
+    return k && k->render;
 }

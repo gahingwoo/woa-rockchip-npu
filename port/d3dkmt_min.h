@@ -1,5 +1,5 @@
 /*
- * d3dkmt_min.h - the few D3DKMT thunks and structures xport_d3dkmt.c and
+ * d3dkmt_min.h - the D3DKMT thunks and structures xport_d3dkmt.c and
  * tools/npumcdmtest use, for llvm-mingw, whose headers have no d3dkmthk.h
  *
  * The layouts are the Windows SDK's (d3dkmthk.h, d3dukmdt.h) for 64-bit
@@ -115,7 +115,197 @@ typedef struct {
     UINT PrivateDriverDataSize;
 } KMT_QUERYADAPTERINFO;
 
+/* ---- M1: the Render path (include/rknpu_mcdm.h) ---------------------------
+ * Layouts from the WDK 10.0.26100 d3dkmthk.h and d3dukmdt.h, 64-bit; the
+ * sizes and the offsets that matter were read off those headers with
+ * llvm-mingw and are asserted below. */
+
+typedef struct {
+    KMT_HANDLE hAllocation;
+    UINT Value;                 /* WriteOperation is bit 0 */
+} KMT_ALLOCATIONLIST;
+
+typedef struct {
+    UINT AllocationIndex;
+    UINT Value;                 /* SlotId : 24 */
+    UINT DriverId;
+    UINT AllocationOffset;
+    UINT PatchOffset;
+    UINT SplitOffset;
+} KMT_PATCHLOCATIONLIST;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    UINT NodeOrdinal;
+    UINT EngineAffinity;
+    UINT Flags;                 /* D3DDDI_CREATECONTEXTFLAGS */
+    void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT ClientHint;            /* D3DKMT_CLIENTHINT */
+    KMT_HANDLE hContext;        /* out */
+    void *pCommandBuffer;       /* out */
+    UINT CommandBufferSize;     /* out */
+    KMT_ALLOCATIONLIST *pAllocationList;            /* out */
+    UINT AllocationListSize;    /* out */
+    KMT_PATCHLOCATIONLIST *pPatchLocationList;      /* out */
+    UINT PatchLocationListSize; /* out */
+    UINT64 CommandBuffer;       /* out, GPU VA (GpuMmu only) */
+} KMT_CREATECONTEXT;
+
+#define KMT_CLIENTHINT_DX10     10  /* what maliwddm's m5test creates its contexts with */
+
+typedef struct {
+    KMT_HANDLE hContext;
+} KMT_DESTROYCONTEXT;
+
+#define KMT_MAX_BROADCAST_CONTEXT   64
+
+typedef struct {
+    KMT_HANDLE hContext;        /* union with hDevice */
+    UINT CommandOffset;
+    UINT CommandLength;
+    UINT AllocationCount;
+    UINT PatchLocationCount;
+    void *pNewCommandBuffer;            /* out */
+    UINT NewCommandBufferSize;          /* in */
+    KMT_ALLOCATIONLIST *pNewAllocationList;         /* out */
+    UINT NewAllocationListSize;         /* in */
+    KMT_PATCHLOCATIONLIST *pNewPatchLocationList;   /* out */
+    UINT NewPatchLocationListSize;      /* in */
+    UINT Flags;                 /* D3DKMT_RENDERFLAGS */
+    UINT64 PresentHistoryToken;
+    ULONG BroadcastContextCount;
+    KMT_HANDLE BroadcastContext[KMT_MAX_BROADCAST_CONTEXT];
+    ULONG QueuedBufferCount;    /* out */
+    UINT64 NewCommandBuffer;    /* out */
+    void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+} KMT_RENDER;
+
+typedef struct {
+    KMT_HANDLE hAllocation;     /* out */
+    union {
+        HANDLE hSection;
+        const void *pSystemMem;
+    } u;
+    const void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT VidPnSourceId;
+    UINT Flags;
+    UINT64 GpuVirtualAddress;   /* out */
+    union {
+        UINT Priority;
+        ULONG_PTR Unused;
+    } p;
+    ULONG_PTR Reserved[5];
+} KMT_ALLOCATIONINFO2;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    KMT_HANDLE hResource;
+    KMT_HANDLE hGlobalShare;
+    const void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+    const void *pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+    UINT NumAllocations;
+    KMT_ALLOCATIONINFO2 *pAllocationInfo2;
+    UINT Flags;                 /* D3DKMT_CREATEALLOCATIONFLAGS */
+    HANDLE hPrivateRuntimeResourceHandle;
+} KMT_CREATEALLOCATION;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    KMT_HANDLE hResource;
+    const KMT_HANDLE *phAllocationList;
+    UINT AllocationCount;
+} KMT_DESTROYALLOCATION;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    KMT_HANDLE hAllocation;
+    UINT Flags;                 /* D3DDDICB_LOCK2FLAGS */
+    void *pData;                /* out */
+} KMT_LOCK2;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    KMT_HANDLE hAllocation;
+} KMT_UNLOCK2;
+
+#define KMT_MONITORED_FENCE         5   /* D3DDDI_MONITORED_FENCE */
+
+typedef struct {
+    UINT Type;                  /* D3DDDI_SYNCHRONIZATIONOBJECT_TYPE */
+    UINT Flags;
+    union {
+        struct {
+            UINT64 InitialFenceValue;
+            void *FenceValueCPUVirtualAddress;      /* out */
+            UINT64 FenceValueGPUVirtualAddress;     /* out */
+            UINT EngineAffinity;
+        } MonitoredFence;
+        UINT64 Reserved[8];
+    } u;
+    KMT_HANDLE SharedHandle;    /* out */
+} KMT_SYNCOBJECTINFO2;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    KMT_SYNCOBJECTINFO2 Info;
+    KMT_HANDLE hSyncObject;     /* out */
+} KMT_CREATESYNCOBJECT2;
+
+typedef struct {
+    KMT_HANDLE hSyncObject;
+} KMT_DESTROYSYNCOBJECT;
+
+typedef struct {
+    KMT_HANDLE hContext;
+    UINT ObjectCount;
+    const KMT_HANDLE *ObjectHandleArray;
+    union {
+        const UINT64 *MonitoredFenceValueArray;
+        UINT64 Reserved[8];
+    } u;
+} KMT_SIGNALFROMGPU;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    UINT ObjectCount;
+    const KMT_HANDLE *ObjectHandleArray;
+    const UINT64 *FenceValueArray;
+    HANDLE hAsyncEvent;
+    UINT Flags;
+} KMT_WAITFROMCPU;
+
+typedef struct {
+    KMT_HANDLE hDevice;
+    INT Priority;               /* D3DDDI_PAGINGQUEUE_PRIORITY, 0 normal */
+    KMT_HANDLE hPagingQueue;    /* out */
+    KMT_HANDLE hSyncObject;     /* out */
+    void *FenceValueCPUVirtualAddress;      /* out */
+    UINT PhysicalAdapterIndex;
+} KMT_CREATEPAGINGQUEUE;
+
+typedef struct {
+    KMT_HANDLE hPagingQueue;
+} KMT_DESTROYPAGINGQUEUE;
+
+typedef struct {
+    KMT_HANDLE hPagingQueue;
+    UINT NumAllocations;
+    const KMT_HANDLE *AllocationList;
+    const UINT *PriorityList;
+    UINT Flags;
+    UINT64 PagingFenceValue;    /* out */
+    UINT64 NumBytesToTrim;      /* out */
+} KMT_MAKERESIDENT;
+
+#define KMT_PRIORITY_NORMAL         0x78000000u     /* D3DDDI_ALLOCATIONPRIORITY_NORMAL */
+
 #define KMT_SIZE_CHECK(t, n) typedef char t##_size_check[sizeof(t) == (n) ? 1 : -1]
+#define KMT_OFF_CHECK(t, f, n) typedef char t##_##f##_off_check[__builtin_offsetof(t, f) == (n) ? 1 : -1]
 #if defined(_WIN64)
 KMT_SIZE_CHECK(KMT_ADAPTERINFO, 20);
 KMT_SIZE_CHECK(KMT_ENUMADAPTERS2, 16);
@@ -124,6 +314,41 @@ KMT_SIZE_CHECK(KMT_OPENADAPTERFROMLUID, 12);
 KMT_SIZE_CHECK(KMT_CREATEDEVICE, 64);
 KMT_SIZE_CHECK(KMT_ESCAPE, 32);
 KMT_SIZE_CHECK(KMT_QUERYADAPTERINFO, 24);
+KMT_SIZE_CHECK(KMT_ALLOCATIONLIST, 8);
+KMT_SIZE_CHECK(KMT_PATCHLOCATIONLIST, 24);
+KMT_SIZE_CHECK(KMT_CREATECONTEXT, 96);
+KMT_OFF_CHECK(KMT_CREATECONTEXT, pCommandBuffer, 40);
+KMT_OFF_CHECK(KMT_CREATECONTEXT, CommandBuffer, 88);
+KMT_SIZE_CHECK(KMT_RENDER, 368);
+KMT_OFF_CHECK(KMT_RENDER, pNewCommandBuffer, 24);
+KMT_OFF_CHECK(KMT_RENDER, Flags, 68);
+KMT_OFF_CHECK(KMT_RENDER, PresentHistoryToken, 72);
+KMT_OFF_CHECK(KMT_RENDER, QueuedBufferCount, 340);
+KMT_OFF_CHECK(KMT_RENDER, NewCommandBuffer, 344);
+KMT_OFF_CHECK(KMT_RENDER, pPrivateDriverData, 352);
+KMT_SIZE_CHECK(KMT_ALLOCATIONINFO2, 96);
+KMT_OFF_CHECK(KMT_ALLOCATIONINFO2, pPrivateDriverData, 16);
+KMT_OFF_CHECK(KMT_ALLOCATIONINFO2, Flags, 32);
+KMT_OFF_CHECK(KMT_ALLOCATIONINFO2, GpuVirtualAddress, 40);
+KMT_SIZE_CHECK(KMT_CREATEALLOCATION, 72);
+KMT_OFF_CHECK(KMT_CREATEALLOCATION, pAllocationInfo2, 48);
+KMT_OFF_CHECK(KMT_CREATEALLOCATION, Flags, 56);
+KMT_SIZE_CHECK(KMT_DESTROYALLOCATION, 24);
+KMT_SIZE_CHECK(KMT_LOCK2, 24);
+KMT_OFF_CHECK(KMT_LOCK2, pData, 16);
+KMT_SIZE_CHECK(KMT_UNLOCK2, 8);
+KMT_SIZE_CHECK(KMT_SYNCOBJECTINFO2, 80);
+KMT_SIZE_CHECK(KMT_CREATESYNCOBJECT2, 96);
+KMT_OFF_CHECK(KMT_CREATESYNCOBJECT2, Info, 8);
+KMT_OFF_CHECK(KMT_CREATESYNCOBJECT2, hSyncObject, 88);
+KMT_SIZE_CHECK(KMT_SIGNALFROMGPU, 80);
+KMT_SIZE_CHECK(KMT_WAITFROMCPU, 40);
+KMT_OFF_CHECK(KMT_WAITFROMCPU, hAsyncEvent, 24);
+KMT_OFF_CHECK(KMT_WAITFROMCPU, Flags, 32);
+KMT_SIZE_CHECK(KMT_CREATEPAGINGQUEUE, 32);
+KMT_OFF_CHECK(KMT_CREATEPAGINGQUEUE, FenceValueCPUVirtualAddress, 16);
+KMT_SIZE_CHECK(KMT_MAKERESIDENT, 48);
+KMT_OFF_CHECK(KMT_MAKERESIDENT, PagingFenceValue, 32);
 #endif
 
 typedef struct {
@@ -131,6 +356,11 @@ typedef struct {
            QueryAdapterInfo;
     KMT_FN EnumAdapters3;       /* optional: Windows 10 2004 and later */
     int ok;                     /* all but EnumAdapters3 resolved */
+    /* M1, the Render path: all of them, or the escape path only */
+    KMT_FN CreateContext, DestroyContext, CreateAllocation2, DestroyAllocation, Lock2, Unlock2, Render,
+           CreateSynchronizationObject2, DestroySynchronizationObject, SignalSynchronizationObjectFromGpu,
+           WaitForSynchronizationObjectFromCpu, CreatePagingQueue, DestroyPagingQueue, MakeResident;
+    int render_ok;
 } KMT_THUNKS;
 
 static KMT_FN kmt_resolve(const char *name)
@@ -162,6 +392,25 @@ static void kmt_resolve_all(KMT_THUNKS *t)
     t->EnumAdapters3 = kmt_resolve("EnumAdapters3");
     t->ok = t->EnumAdapters2 && t->OpenAdapterFromLuid && t->CloseAdapter && t->CreateDevice &&
             t->DestroyDevice && t->Escape && t->QueryAdapterInfo;
+    t->CreateContext = kmt_resolve("CreateContext");
+    t->DestroyContext = kmt_resolve("DestroyContext");
+    t->CreateAllocation2 = kmt_resolve("CreateAllocation2");
+    t->DestroyAllocation = kmt_resolve("DestroyAllocation");
+    t->Lock2 = kmt_resolve("Lock2");
+    t->Unlock2 = kmt_resolve("Unlock2");
+    t->Render = kmt_resolve("Render");
+    t->CreateSynchronizationObject2 = kmt_resolve("CreateSynchronizationObject2");
+    t->DestroySynchronizationObject = kmt_resolve("DestroySynchronizationObject");
+    t->SignalSynchronizationObjectFromGpu = kmt_resolve("SignalSynchronizationObjectFromGpu");
+    t->WaitForSynchronizationObjectFromCpu = kmt_resolve("WaitForSynchronizationObjectFromCpu");
+    t->CreatePagingQueue = kmt_resolve("CreatePagingQueue");
+    t->DestroyPagingQueue = kmt_resolve("DestroyPagingQueue");
+    t->MakeResident = kmt_resolve("MakeResident");
+    t->render_ok = t->ok && t->CreateContext && t->DestroyContext && t->CreateAllocation2 &&
+                   t->DestroyAllocation && t->Lock2 && t->Unlock2 && t->Render &&
+                   t->CreateSynchronizationObject2 && t->DestroySynchronizationObject &&
+                   t->SignalSynchronizationObjectFromGpu && t->WaitForSynchronizationObjectFromCpu &&
+                   t->CreatePagingQueue && t->DestroyPagingQueue && t->MakeResident;
 }
 
 /* One D3DKMT_ESCAPE_DRIVERPRIVATE escape; hDevice may be 0. */
