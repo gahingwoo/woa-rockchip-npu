@@ -1,9 +1,11 @@
 # MCDM driver for the RK3588 NPU (M3)
 
 Status: M0, M1 and M2 passed on the TaishanPi 4M on 2026-12-16 (burn exact
-on 3 cores, Task Manager NPU graphs, per-engine TDR recovery). M3 (charsiu
-inference over MCDM against KMDF, see "Test M3") is built by CI and **not
-board-tested**.
+on 3 cores, Task Manager NPU graphs, per-engine TDR recovery). M3, first
+board run (2026-12-16): day-one passes over MCDM on 3 cores and on 1, and
+the text matches KMDF. Prompt is 10% faster than KMDF, but decode is 38%
+slower (12.06 against 19.45 tok/s). The decode fixes below are built by CI
+and **not board-tested**.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only
 (MCDM) adapter. That is what Task Manager and DXCore list. It replaces
@@ -253,86 +255,94 @@ stays at 0 and almost all the work is listed as synchronous.
 
 ## Test M3: charsiu over MCDM against KMDF
 
-M3 adds three switches to charsiu's MCDM transport. All are off by
-default; `CHARSIU_MCDM_FAST=1` turns on all three, and each one still
-overrides it:
+Switches of charsiu's MCDM transport. All are off by default.
+`CHARSIU_MCDM_FAST=1` turns on the first three, and each switch still
+overrides it.
 
 | Variable | Default | FAST | Meaning |
 |---|---|---|---|
 | `CHARSIU_MCDM_QUEUE` | 1 | 4 | SUBMITs a device may have out before it waits. A job of more than 64 tasks goes out whole; a failure among the queued jobs is still reported |
-| `CHARSIU_MCDM_SIGNAL` | `always` | `lazy` | `lazy`: the fence signal is sent only when a WAIT has to sleep, so one D3DKMT call per job is saved |
+| `CHARSIU_MCDM_SIGNAL` | `always` | `lazy` | `lazy`: the fence signal is sent only when a WAIT has to sleep |
 | `CHARSIU_MCDM_SPIN_US` | 200 | `auto` | how long a WAIT spins before it sleeps; `auto` is about the recent job time (200 to 3000 us) |
+| `CHARSIU_MCDM_ALIST` | `all` | | `status`: a Render lists only the status ring's heap |
+| `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
+| `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
 
-With `CHARSIU_RKNPU_STATS=1` the transport ends with a `rknpumcdm stages`
-line, in microseconds per job. It shows the Render call, the driver's
-render work, the time from Render to SubmitCommand (dxgkrnl's scheduler),
-the queued time, the NPU time and the rest, and the overhead (everything
-but the NPU). The driver reports its own stages in the status record
-(`RKNPU_MCDM_CAP_STAGES`).
+With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
+lines, in microseconds per job: the Render call, the driver's render work,
+Render to SubmitCommand (dxgkrnl's scheduler), the queued time, the NPU
+time, the rest, and the same split by job size (1, 2-4, 5-16 and 17-64
+tasks). Escaped jobs get a line of their own. One buffer may be up to
+256 MiB (one heap).
 
-One buffer may now be up to 256 MiB (one heap). Qwen3-0.6B's int8
-`output.weight` is 148 MiB, so day-one also runs on one core.
+First board run (64 tokens, medians of 3; Qwen3-0.6B-Q4_0, 3 cores):
+
+| Arm | Prompt tok/s | Decode tok/s | Overhead a job |
+|---|---|---|---|
+| kmdf | 226.45 | 19.45 | |
+| mcdm | 248.71 | 11.57 | 209 us |
+| mcdm-fast | 250.74 | 12.06 | 179 us |
+
+Decode is about 113 rounds a token, and each round pays the Render path's
+overhead. The escape switch keeps decode's small jobs off that path.
 
 You need both artifacts of one `mcdm-m3` CI run unpacked into `C:\mcdm`,
-as in "Install". You also need the KMDF package in
-`C:\rknpu`, the model `C:\npu\Qwen3-0.6B-Q4_0.gguf`, and an administrator
-PowerShell. Close Task Manager before you switch drivers.
+as in "Install". You also need the KMDF package in `C:\rknpu`, the model
+`C:\npu\Qwen3-0.6B-Q4_0.gguf`, and an administrator PowerShell. Close Task
+Manager before you switch drivers. The live KMDF to MCDM switch
+bugchecked once (0x7E in rknpu.sys); this build carries the fix
+(rknpu-bigbuf 964b510).
 
 ```
 cd C:\mcdm
 .\npu-driver.ps1 -Use kmdf
-.\day-one.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Cores 3
-.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect kmdf -Out C:\mcdm\m3
+.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect kmdf -Out C:\mcdm\m3b
 .\npu-driver.ps1 -Use mcdm
 .\day-one.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Cores 3
-.\day-one.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Cores 1
-.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect mcdm -Out C:\mcdm\m3
+.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect mcdm -Out C:\mcdm\m3b
 ```
 
-Open Task Manager on the NPU 0 page during the MCDM bench.
-`npu-driver.ps1` switches drivers with pnputil and a device restart. If
-Windows will not let go of the old driver, the script prints `RESTART
-NEEDED` and exits 2. Then restart and run `npu-driver.ps1 -Use show`.
-`mcdm-bench.ps1` runs only the arms of the bound driver, and `-Expect`
-makes it refuse (exit 3) when the other driver is bound. Both runs write
-to `C:\mcdm\m3\results.csv`, and the second run prints the comparison.
+Open Task Manager on the NPU 0 page during the MCDM bench. If
+`npu-driver.ps1` prints `RESTART NEEDED`, restart, then run
+`npu-driver.ps1 -Use show`. The bench runs only the arms of the bound
+driver, and `-Expect` makes it refuse (exit 3) when the other driver is
+bound. The arms are kmdf, mcdm, mcdm-fast, mcdm-lean (FAST plus
+`ALIST=status`), mcdm-hybrid (lean plus `ESCAPE_TASKS=16`), mcdm-escape
+(every job by escape) and mcdm-m0 (the M0 escape transport).
 
 PASS:
 
-- day-one says `steps 1 to 3 PASS` on both drivers (the logits fnv64 is
-  `9363d6e93c06e3ac`), and on MCDM also with `-Cores 1`.
+- day-one says `steps 1 to 3 PASS` over MCDM.
 - Every bench arm shows `PASS fnv64 9363d6e93c06e3ac` with 0 refused, and
   the bench shows `text: 1 distinct`.
-- The bench prints `engines: 3 core engine(s) busy ... PASS`, and the three
-  core graphs move in Task Manager.
-- The bench prints `multi-process: PASS`: two burns at once, both exact.
-- The bench prints `M3 speed: PASS`: an exact MCDM arm is within 5% of
-  `kmdf` for prompt and decode tok/s.
+- `engines: 3 core engine(s) busy ... PASS` (Render arms only).
+- `one-process rule: PASS`: a second charsiu says the NPU is in use, and a
+  third waits, then runs exact on the NPU.
+- `M3 speed: PASS`: an exact MCDM arm is within 5% of `kmdf` for prompt
+  and decode. For the escape arms, also note how far the Task Manager
+  graph drops during decode.
 
-If MCDM is more than 5% behind, try the one driver-side switch: set
-`PatchList` to 0 (the table above), restart the device (`pnputil
-/restart-device "ACPI\RKCP3588\0"`), and run the bench again with
-`-Arms mcdm-fast -Out C:\mcdm\m3-nopatch`. Check that the burn still
-passes.
+Send back `C:\mcdm\m3b`. The `rknpumcdm stages by tasks` lines in the
+`run-mcdm-fast-1.txt` log show how big decode's jobs are. If the hybrid
+arm is close but not within 5%, its threshold (16) is the first thing to
+tune. The second is `PatchList` 0 (the table above): restart the device
+and run `-Arms mcdm-lean`.
 
-Send back `C:\mcdm\m3` (results.csv, summary-*.txt, log-*). For the
-first reading, compare the `overhead` column and the `rknpumcdm stages`
-lines in the run logs with the KMDF arms' `charsiu rknpu dev N timing`
-lines.
+## One process at a time, and GpuMmu
 
-## Several processes, and GpuMmu
+In physical mode dxgkrnl lets one process at a time have a device on the
+adapter. On the board a second process got
+`STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER` (0xC01E0000) from
+D3DKMTCreateDevice; the driver itself never refuses one. charsiu now says
+the NPU is in use by another process and waits for it, as its NPU lock does
+on Linux; `CHARSIU_NPU_WAIT=0` gives up at once. A tool that only reads
+counters (`npumcdmtest stats`) also needs a device, so run it in the same
+window after charsiu, not beside it.
 
-Physical mode does not stop two processes from using the NPU at once.
-Each D3DKMT device owns its heaps, and the driver checks every stream
-against the heaps of the device that submits it (m3.c). So one process
-cannot reach another's buffers, and dxgkrnl interleaves their jobs per
-core. All processes share one 32-bit NPU address window (the IOMMU total).
-Microsoft's docs say a "prototype" adapter serves one process at a time.
-The bench's multi-process step checks whether 26300 enforces that.
-
-GpuMmu (a page table per process on the RK IOMMU) stays out of M3. It is
-needed only if the board refuses a second process, or if hardware
-isolation or a 4 GiB window per process becomes a requirement. The plan:
+GpuMmu (a page table per process on the RK IOMMU) would lift that limit.
+It is not planned for now: charsiu runs one process, and rknpu.sys never
+shared a core between processes either. Do it only if several NPU
+processes become a requirement. The plan:
 
 1. Caps: `GpuMmuSupported`, `DXGK_GPUMMUCAPS` with 2 levels (a
    1024-entry directory and 1024 x 4 KiB tables, the RK IOMMU v2 format),
@@ -343,8 +353,7 @@ isolation or a 4 GiB window per process becomes a requirement. The plan:
    UpdatePageTable through the paging node (BuildPagingBuffer
    `UPDATE_PAGE_TABLE`, `FLUSH_TLB`), and SubmitCommandVirtual.
 3. Job start: write the context's DTE and zap the TLB, which `iommu.c`
-   already does for every job. Keep the driver's own table for the
-   stream ring slots, or map them into every process.
+   already does for every job.
 4. Transport: CreateContextVirtual, MapGpuVirtualAddress per heap, and
    SubmitCommand with no allocation list.
 5. Tests: host tests for the page table writer against the v2 format; on
