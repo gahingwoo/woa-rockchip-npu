@@ -115,11 +115,19 @@ $(B)/win/rk3588_gemm_bench.exe: $(CHARSIU)/tools/rk3588_gemm_bench.c $(CHARSIU)/
                                 $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
-# MCDM M0 (docs/mcdm.md): the rknpumcdm adapter as D3DKMT and DXCore see it,
-# and one escaped GET_INFO; D3DKMT thunks and dxcore.dll resolved at run time
+# MCDM (docs/mcdm.md): the rknpumcdm adapter as D3DKMT and DXCore see it, one
+# escaped GET_INFO, M1's counters, and `npumcdmtest burn`, which runs
+# charsiu's rk3588_gemm_bench (built in with its main renamed) over the device
+# layer and the D3DKMT transport; thunks and dxcore.dll resolved at run time
+$(B)/win/rk3588_gemm_bench-lib.o: $(CHARSIU)/tools/rk3588_gemm_bench.c | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -Dmain=rk3588_bench_main -c -o $@ $<
+
 $(B)/win/npumcdmtest.exe: $(TOP)/tools/npumcdmtest/npumcdmtest.c d3dkmt_min.h xport_d3dkmt.h \
-                          $(TOP)/include/rknpu_escape.h $(B)/win/utf8.o | $(B)/win
-	$(WCC) $(CFLAGS_C) -I$(TOP)/include -I. -o $@ $(TOP)/tools/npumcdmtest/npumcdmtest.c $(B)/win/utf8.o -static
+                          $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_mcdm.h \
+                          $(B)/win/rk3588_gemm_bench-lib.o $(CHARSIU)/src/job_rk3588.c \
+                          $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $(TOP)/tools/npumcdmtest/npumcdmtest.c $(B)/win/rk3588_gemm_bench-lib.o \
+	    $(CHARSIU)/src/job_rk3588.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o $(WLDFLAGS)
 
 # The math must come from libm.o, not from UCRT: no exe may import these.
 win: $(WIN_EXE)
