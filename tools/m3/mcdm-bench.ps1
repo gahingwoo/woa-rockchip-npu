@@ -13,11 +13,18 @@
 # Arms (CHARSIU_NPU_TRANSPORT pins the path; nothing else from the
 # environment reaches them):
 #
-#   kmdf             rknpu.sys, as day-one.ps1
-#   kmdf-async       the same, CHARSIU_RKNPU_ASYNC=1 (SUBMIT threads)
-#   mcdm             rknpumcdm.sys, the Render path as M2 left it
-#   mcdm-fast        CHARSIU_MCDM_FAST=1: queued SUBMITs, lazy signal, auto spin
-#   mcdm-fast-async  the same with the SUBMIT threads
+#   kmdf          rknpu.sys, as day-one.ps1
+#   mcdm          rknpumcdm.sys, the Render path as M2 left it
+#   mcdm-fast     CHARSIU_MCDM_FAST=1: queued SUBMITs, lazy signal, auto spin
+#   mcdm-lean     mcdm-fast and CHARSIU_MCDM_ALIST=status (one heap a Render)
+#   mcdm-hybrid   mcdm-lean and CHARSIU_MCDM_ESCAPE_TASKS=16: jobs of up to
+#                 16 tasks by escape (KMDF's path), larger ones by Render
+#   mcdm-escape   every job by escape, in the heaps (ESCAPE_TASKS=64)
+#   mcdm-m0       CHARSIU_NPU_TRANSPORT=mcdm-escape: M0, everything by
+#                 escape in the driver's own buffers (a reference)
+#
+# Jobs that go by escape are not seen by dxgkrnl: the engine check counts
+# only the Render arms (mcdm, mcdm-fast, mcdm-lean).
 #
 # Each arm: charsiu_ppl -n 64 on -Corpus, whose logits fnv64 must be
 # 9363d6e93c06e3ac with NPU calls > 0 and 0 refused (day-one step 3), then
@@ -25,8 +32,10 @@
 # --ignore-eos, greedy), interleaved across arms, whose text must agree.
 # During the first speed run of each MCDM arm the GPU Engine counters of the
 # NPU adapter are sampled: every core engine must show work. With rknpumcdm
-# bound, two npumcdmtest burns run at once at the end (two processes on the
-# NPU in physical mode; -NoMulti skips it).
+# bound, the one-process rule is checked at the end (-NoMulti skips it):
+# while one charsiu_run holds the NPU, a second charsiu with
+# CHARSIU_NPU_WAIT=0 must say the NPU is in use, and a third without it must
+# wait and then run exact on the NPU.
 #
 # Out\summary-<driver>.txt has every row; results.csv every run's. Windows
 # PowerShell 5.1 and PowerShell 7. Run as administrator.
@@ -80,14 +89,19 @@ if ($Expect -and $Expect -ne $driver) {
 }
 
 $all = [ordered]@{
-    'kmdf'            = @{ drv = 'kmdf'; env = @{ CHARSIU_NPU_TRANSPORT = 'kmdf' } }
-    'kmdf-async'      = @{ drv = 'kmdf'; env = @{ CHARSIU_NPU_TRANSPORT = 'kmdf'; CHARSIU_RKNPU_ASYNC = '1' } }
-    'mcdm'            = @{ drv = 'mcdm'; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm' } }
-    'mcdm-fast'       = @{ drv = 'mcdm'; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1' } }
-    'mcdm-fast-async' = @{ drv = 'mcdm'; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_RKNPU_ASYNC = '1' } }
+    'kmdf'        = @{ drv = 'kmdf'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'kmdf' } }
+    'mcdm'        = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm' } }
+    'mcdm-fast'   = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1' } }
+    'mcdm-lean'   = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_MCDM_ALIST = 'status' } }
+    'mcdm-hybrid' = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_MCDM_ALIST = 'status'; CHARSIU_MCDM_ESCAPE_TASKS = '16' } }
+    'mcdm-escape' = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_ESCAPE_TASKS = '64' } }
+    'mcdm-m0'     = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm-escape' } }
 }
+# the arm names in order, as a plain array (no dictionary key collections
+# in pipelines: Windows PowerShell 5.1 handles those differently)
+$names = @('kmdf', 'mcdm', 'mcdm-fast', 'mcdm-lean', 'mcdm-hybrid', 'mcdm-escape', 'mcdm-m0')
 $run = @()
-foreach ($k in $all.Keys) {
+foreach ($k in $names) {
     if ($Arms.Count -and $Arms -notcontains $k) { continue }
     if ($all[$k].drv -ne $driver) { Say "  skip ${k}: needs the $($all[$k].drv) driver bound"; continue }
     $run += $k
@@ -147,8 +161,9 @@ function Run([string]$exe, [string[]]$a, [hashtable]$envs, [string]$out, [bool]$
             if ($c) {
                 foreach ($s in $c.CounterSamples) {
                     # one instance a process and node: node N is eng_N (0..2 the cores, 3 paging)
-                    if ($s.InstanceName -notmatch '_eng_(\d+)_') { continue }
-                    $n = "eng$($Matches[1])"
+                    $mi = [regex]::Match("$($s.InstanceName)", '_eng_(\d+)_')
+                    if (-not $mi.Success) { continue }
+                    $n = 'eng' + $mi.Groups[1].Value
                     if (-not $eng.ContainsKey($n)) { $eng[$n] = 0.0 }
                     if ($s.CookedValue -gt $eng[$n]) { $eng[$n] = $s.CookedValue }
                 }
@@ -185,7 +200,9 @@ foreach ($arm in $run) {
     $h = [regex]::Matches($t, 'logits fnv64 ([0-9a-f]{16})')
     $hv = if ($h.Count) { $h[$h.Count - 1].Groups[1].Value } else { 'none' }
     $cr = Calls $t
-    $bad = $t -match 'OFF after a failure|TIMED OUT|IOMMU FAULT|DMA ERROR|SUBMIT of .* failed'
+    # case-sensitive: the stats lines say "timeouts" and "dma errors" (counts),
+    # a failure says TIMED OUT, DMA ERROR, IOMMU FAULT
+    $bad = $t -cmatch 'OFF after a failure|TIMED OUT|IOMMU FAULT|DMA ERROR|SUBMIT of .* failed'
     $ok[$arm] = ($r.Code -eq 0 -and $hv -eq $Want -and $cr[0] -gt 0 -and $cr[1] -eq 0 -and -not $bad)
     Say ("  {0,-16} {1} fnv64 {2}, {3} NPU calls, {4} refused{5}" -f $arm, $(if ($ok[$arm]) { 'PASS' } else { 'FAIL' }), $hv, $cr[0], $cr[1], $(if ($bad) { ', a job failed' } else { '' }))
 }
@@ -196,7 +213,7 @@ Say "== charsiu_run, $Tokens tokens, $Reps rep(s)"
 for ($i = 1; $i -le $Reps; $i++) {
     foreach ($arm in $run) {
         $o = Join-Path $Log "run-$arm-$i.txt"
-        $r = Run 'charsiu_run.exe' @($Model, '-f', $prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') (Arm-Env $arm) $o ($i -eq 1 -and $driver -eq 'mcdm')
+        $r = Run 'charsiu_run.exe' @($Model, '-f', $prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') (Arm-Env $arm) $o ($i -eq 1 -and $all[$arm].render)
         $t = [IO.File]::ReadAllText($o)
         $mp = [regex]::Match($t, 'prompt (\d+) tok in (\d+) ms, ([0-9.]+) tok/s')
         $mg = [regex]::Match($t, 'gen (\d+) tok in (\d+) ms, ([0-9.]+) tok/s')
@@ -208,7 +225,10 @@ for ($i = 1; $i -le $Reps; $i++) {
         $md5 = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-', '').Substring(0, 8)
         $cr = Calls $t
         $eng = ''
-        if ($r.Engines.Count) { $eng = (($r.Engines.Keys | Sort-Object | ForEach-Object { '{0}={1:N0}%' -f $_, $r.Engines[$_] }) -join ' ') }
+        if ($r.Engines.Count) {
+            $inv = [Globalization.CultureInfo]::InvariantCulture
+            $eng = ((@($r.Engines.Keys) | Sort-Object | ForEach-Object { $_ + '=' + ([double]$r.Engines[$_]).ToString('F1', $inv) + '%' }) -join ' ')
+        }
         $row = [pscustomobject]@{
             stamp = $Stamp; driver = $driver; arm = $arm; rep = $i; rc = $r.Code; exact = $ok[$arm]
             prompt_tok = if ($mp.Success) { [int]$mp.Groups[1].Value } else { 0 }
@@ -230,30 +250,59 @@ $rows | Format-Table -AutoSize | Out-String -Width 300 | Set-Content -Encoding A
 $texts = @($rows | ForEach-Object md5 | Sort-Object -Unique)
 Say ("text: {0} distinct over {1} runs{2}" -f $texts.Count, $rows.Count, $(if ($texts.Count -eq 1) { ' (all agree)' } else { ' (DIFFERENT)' }))
 
-# Three engines busy: every core engine of the NPU showed work in some MCDM arm.
+# Three engines busy: every core engine of the NPU showed work in a Render arm.
 if ($driver -eq 'mcdm') {
     if (-not $luid) { Say 'engines: no AdapterLuidLow/High in the driver trace, not sampled' }
     else {
-        $seen = @{}
-        foreach ($r in $rows) { if ($r.engines) { foreach ($p in $r.engines -split ' ') { if ($p -match '^(.+)=([0-9]+)%$' -and [int]$Matches[2] -gt 0) { $seen[$Matches[1]] = 1 } } } }
-        $cores = @($seen.Keys | Where-Object { $_ -match '^eng([0-9]+)$' -and [int]$Matches[1] -lt 3 } | Sort-Object)
-        Say ("engines: {0} core engine(s) busy ({1}){2}" -f $cores.Count, ($cores -join ', '), $(if ($cores.Count -ge $Cores) { ' PASS' } else { ' FAIL' }))
+        $seen = New-Object 'System.Collections.Generic.SortedSet[int]'
+        foreach ($r in $rows) {
+            if (-not $all[$r.arm].render -or -not $r.engines) { continue }
+            foreach ($p in ("$($r.engines)" -split ' ')) {
+                $m = [regex]::Match($p, '^eng(\d+)=([0-9.]+)%$')
+                if ($m.Success -and [double]::Parse($m.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture) -gt 0 -and
+                    [int]$m.Groups[1].Value -lt 3) { [void]$seen.Add([int]$m.Groups[1].Value) }
+            }
+        }
+        $list = @($seen | ForEach-Object { "core $_" }) -join ', '
+        Say ("engines: {0} core engine(s) busy ({1}){2}" -f $seen.Count, $list, $(if ($seen.Count -ge $Cores) { ' PASS' } else { ' FAIL' }))
     }
 }
 
-# Two processes at once (physical mode), MCDM only.
+# The one-process rule (physical mode): dxgkrnl lets one process have a
+# device on the adapter. While A holds the NPU, B (CHARSIU_NPU_WAIT=0) must
+# say it is in use, and C must wait, then run exact on the NPU.
 if ($driver -eq 'mcdm' -and -not $NoMulti) {
-    $t = Join-Path $Bin 'npumcdmtest.exe'
-    if (-not (Test-Path $t)) { Say 'multi-process: no npumcdmtest.exe, skipped' }
-    else {
-        Say '== two npumcdmtest burns at once (20 s)'
-        $p1 = Start-Process -FilePath $t -ArgumentList 'burn', '20' -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Log 'multi-1.txt')
-        $p2 = Start-Process -FilePath $t -ArgumentList 'burn', '20' -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Log 'multi-2.txt')
-        $p1.WaitForExit(); $p2.WaitForExit()
-        $m1 = Select-String -Path (Join-Path $Log 'multi-1.txt') -Pattern 'RESULT: burn PASS' -Quiet
-        $m2 = Select-String -Path (Join-Path $Log 'multi-2.txt') -Pattern 'RESULT: burn PASS' -Quiet
-        Say ("multi-process: {0}" -f $(if ($m1 -and $m2) { 'PASS (both burns exact)' } else { "FAIL (exit $($p1.ExitCode), $($p2.ExitCode); multi-1.txt, multi-2.txt)" }))
+    Say '== one process at a time'
+    $envA = Arm-Env 'mcdm'
+    $envB = Arm-Env 'mcdm'; $envB['CHARSIU_NPU_WAIT'] = '0'
+    $envC = Arm-Env 'mcdm'
+    function Start-Bg([string]$exe, [string[]]$a, [hashtable]$envs, [string]$out) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $Bin $exe
+        $psi.Arguments = (@($a) | ForEach-Object { Quote-Arg $_ }) -join ' '
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.WorkingDirectory = $Log
+        foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'CHARSIU_*') { $psi.EnvironmentVariables.Remove($k) } }
+        foreach ($k in $envs.Keys) { $psi.EnvironmentVariables[$k] = $envs[$k] }
+        $p = [System.Diagnostics.Process]::Start($psi)
+        return [pscustomobject]@{ P = $p; O = $p.StandardOutput.ReadToEndAsync(); E = $p.StandardError.ReadToEndAsync(); Out = $out }
     }
+    function End-Bg($b) { $b.P.WaitForExit(); [IO.File]::WriteAllText($b.Out, $b.O.Result + $b.E.Result); return [IO.File]::ReadAllText($b.Out) }
+    $A = Start-Bg 'charsiu_run.exe' @($Model, '-f', $prompt, '-n', '256', '--ignore-eos', '-c', '1024', '-t', '4') $envA (Join-Path $Log 'one-A.txt')
+    Start-Sleep -Seconds 8
+    $B = Start-Bg 'charsiu_ppl.exe' @($Model, $Corpus, '-n', '16') $envB (Join-Path $Log 'one-B.txt')
+    $C = Start-Bg 'charsiu_ppl.exe' @($Model, $Corpus, '-n', '64') $envC (Join-Path $Log 'one-C.txt')
+    $tA = End-Bg $A; $tB = End-Bg $B; $tC = End-Bg $C
+    $aOk = $A.P.ExitCode -eq 0 -and $tA -notmatch 'in use by another process'
+    $bOk = $tB -match 'the NPU is in use by another process'
+    $hc = [regex]::Matches($tC, 'logits fnv64 ([0-9a-f]{16})')
+    $cc = Calls $tC
+    $cOk = $tC -match 'waiting for it to finish' -and $tC -match 'the NPU is free' -and $hc.Count -and
+           $hc[$hc.Count - 1].Groups[1].Value -eq $Want -and $cc[0] -gt 0 -and $cc[1] -eq 0
+    Say ("  A holds the NPU: {0}; B told it is in use: {1}; C waited, then exact on the NPU ({2} calls): {3}" -f $aOk, $bOk, $cc[0], $cOk)
+    Say ("one-process rule: {0}" -f $(if ($aOk -and $bOk -and $cOk) { 'PASS' } else { 'FAIL (one-A.txt, one-B.txt, one-C.txt)' }))
 }
 
 # ---- the comparison, once both drivers have rows in results.csv
@@ -270,11 +319,12 @@ foreach ($g in ($every | Group-Object arm)) {
     }
 }
 Say '== medians (newest run of each arm)'
-foreach ($a in $all.Keys) { if ($med[$a]) { $m = $med[$a]; Say ("  {0,-16} prompt {1,7:N2} tok/s  gen {2,6:N2} tok/s  {3} calls  exact {4}{5}" -f $a, $m.prompt, $m.gen, $m.calls, $m.exact, $(if ($m.overhead) { "  overhead $($m.overhead) us a job" } else { '' })) } }
+foreach ($a in $names) { if ($med[$a]) { $m = $med[$a]; Say ("  {0,-16} prompt {1,7:N2} tok/s  gen {2,6:N2} tok/s  {3} calls  exact {4}{5}" -f $a, $m.prompt, $m.gen, $m.calls, $m.exact, $(if ($m.overhead) { "  overhead $($m.overhead) us a job" } else { '' })) } }
 $k = $med['kmdf']
 if ($k -and $k.gen -gt 0) {
     $best = $null
-    foreach ($a in 'mcdm', 'mcdm-fast', 'mcdm-fast-async') {
+    foreach ($a in $names) {
+        if ($a -eq 'kmdf') { continue }
         $m = $med[$a]
         if (-not $m -or $m.gen -le 0) { continue }
         $dp = 100.0 * ($m.prompt - $k.prompt) / [Math]::Max($k.prompt, 0.01)
