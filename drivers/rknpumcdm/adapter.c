@@ -232,6 +232,11 @@ NmQueryParam(
  *                      DXGK_ENGINE_TYPE): 3D belongs on one core at most.
  *   NodePerfData       1 (the default): answer QAI 24 to 27 (clock, no
  *                      sensors); 0: STATUS_NOT_SUPPORTED, as before
+ *   PagingOnNode       1 (the default): the paging work runs while the
+ *                      paging node's packet runs, so the node's running
+ *                      time (Task Manager's Copy graph) is that work;
+ *                      0: it runs while the paging buffer is built and the
+ *                      node completes at once, as before (command.c)
  */
 static VOID
 NmReadKnobs(
@@ -251,6 +256,8 @@ NmReadKnobs(
     A->FaultReport = NmQueryParam(A, L"FaultReport", 0) != 0;
     A->ResetStrict = NmQueryParam(A, L"ResetEngineStrict", 0) != 0;
     A->NpuTemp = NmQueryParam(A, L"NpuTemp", 1) != 0;
+    A->PagingOnNode = NmQueryParam(A, L"PagingOnNode", 1) != 0;
+    NmLog(A, L"KnobPagingOnNode", A->PagingOnNode);
     NmLog(A, L"KnobNpuTemp", A->NpuTemp);
     NmLog(A, L"KnobFaultReport", A->FaultReport);
     NmLog(A, L"KnobResetEngineStrict", A->ResetStrict);
@@ -265,6 +272,7 @@ NmFree(
 {
     NpuM3FreeAll(&A->Npu);
     NpuMmuFree(&A->Npu);
+    NpuMcdmLockDelete(&A->PageLock);
     NpuMcdmLockDelete(&A->Npu.JobLock);
     NpuMcdmLockDelete(&A->Npu.BoLock);
     if (A->Npu.CrumbKey)
@@ -297,6 +305,11 @@ NmAddDevice(
     for (n = 0; n < RKNPU_NUM_CORES; n++)
         KeInitializeSpinLock(&a->Npu.Core[n].IntLock);
     NmQueueInit(a);
+    status = NmPageInit(a);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(a, NM_TAG);
+        return status;
+    }
 
     /* Locks, Device Parameters, the IOMMU page directory: rknpu.sys's
      * device add, the same code */
@@ -523,6 +536,7 @@ NmStartDevice(
     NmTsadcStart(a);
     a->Npu.InterruptsConnected = TRUE;
     a->Started = TRUE;
+    NmPageStart(a);
     /* the "RK3576 NPU" counter sets, as rknpu.sys registers them (perf.c) */
     NpuPerfRegister(&a->Npu);
     NmLog(a, L"Started", 1);
@@ -537,6 +551,7 @@ NmStopDevice(
     NM_ADAPTER *a = (NM_ADAPTER *)Context;
 
     NmLog(a, L"Stopped", 1);
+    NmPageStop(a);      /* what was recorded runs while the IOMMU is still there */
     if (a->Started) {
         a->Npu.InterruptsConnected = FALSE;
         NpuM3D0Exit(&a->Npu);       /* a running job stopped, IOMMU paging off */
@@ -809,6 +824,7 @@ C_ASSERT(sizeof(DXGK_QUERYSEGMENTOUT4) == 0x28);
 
 static NTSTATUS
 NmQuerySegment4(
+    _In_ NM_ADAPTER *A,
     _In_ const DXGKARG_QUERYADAPTERINFO *Info
     )
 {
@@ -843,7 +859,8 @@ NmQuerySegment4(
     out->NbSegment = 1;
     out->PagingBufferSegmentId = NM_SEGMENT_ID;
     out->PagingBufferSize = 10 * PAGE_SIZE;
-    out->PagingBufferPrivateDataSize = 0;
+    /* PagingOnNode: a record per paging operation (nmpage.h) */
+    out->PagingBufferPrivateDataSize = A->PagingOnNode ? NMP_PRIV_BYTES : 0;
     return STATUS_SUCCESS;
 }
 
@@ -1019,7 +1036,7 @@ NmQueryAdapterInfo(
         st = NmDriverCaps(a, Info);
         break;
     case DXGKQAITYPE_QUERYSEGMENT4:
-        st = NmQuerySegment4(Info);
+        st = NmQuerySegment4(a, Info);
         break;
     case DXGKQAITYPE_PHYSICALADAPTERCAPS:
         st = NmPhysicalAdapterCaps(a, Info);

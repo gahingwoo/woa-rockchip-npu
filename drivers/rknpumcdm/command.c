@@ -13,12 +13,16 @@
  * the core's own (NpuIntLock), in that order, as in the ISR.
  *
  * Heaps get their NPU address when they are created and their pages in the
- * NPU IOMMU when VidMm maps them into the aperture (BuildPagingBuffer, on
+ * NPU IOMMU when VidMm maps them into the aperture (a paging operation, on
  * the CPU, as maliwddm memory.c and viogpu3d do), so the address a stream
  * holds stays right across eviction.
  *
- * The paging node completes everything at once, as at M0 (maliwddm
- * wddm2x.c MwCopyNodeSubmit; same author, GPL-2.0). The core nodes' queues
+ * The paging node (node 3, a COPY engine) runs the heaps' mapping work on
+ * a worker thread while its packet runs, and completes the packet when the
+ * work is done (PagingOnNode 1, nmpage.h); with PagingOnNode 0 the work is
+ * done while the paging buffer is built and the node completes everything
+ * at once, as at M0 (maliwddm wddm2x.c MwCopyNodeSubmit; same author,
+ * GPL-2.0). The core nodes' queues
  * and fences are nmqueue.h (host-tested). M2: a preemption is answered at
  * the DMA buffer boundary (the running job finishes, the queued ones go
  * back to dxgkrnl); a timeout is recovered per engine (the TDR section
@@ -273,42 +277,45 @@ NmHeapUnmap(
  * VidMm maps a heap into the aperture: the same pages go into the NPU
  * IOMMU at the heap's address, and into the kernel, write-combined, for
  * the stream copy and the status write. VidMm keeps the pages until the
- * unmap returns (maliwddm memory.c). The view is an MDL of our own that
+ * unmap has run (maliwddm memory.c). The view is an MDL of our own that
  * lists VidMm's page frames: VidMm's MDL may already be mapped to system
  * space, and a partial MDL of it (IoBuildPartialMdl) would inherit that
  * mapping and its cache type, so it is neither mapped nor changed here.
  * The frames stay locked by VidMm while the heap is mapped; ours only
  * says so (MDL_PAGES_LOCKED), and is cleared before the MDL is freed.
+ *
+ * Two halves: the frames are copied while the paging buffer is built
+ * (VidMm's MDL is only promised for that call), the mapping is done when
+ * the operation runs (NmPageRun: on the paging node with PagingOnNode 1).
  */
-static VOID
-NmHeapMap(
+static PMDL
+NmHeapMapPrepare(
     _In_ NM_ADAPTER *A,
-    _In_ const DXGKARG_BUILDPAGINGBUFFER *Arg
+    _In_ const DXGKARG_BUILDPAGINGBUFFER *Arg,
+    _Out_ ULONG *Pages
     )
 {
     NM_ALLOCATION *al = (NM_ALLOCATION *)Arg->MapApertureSegment.hAllocation;
     PMDL src = Arg->MapApertureSegment.pMdl, mdl;
-    PUCHAR srcVa, va;
+    PUCHAR srcVa;
     SIZE_T pages, bytes;
-    NTSTATUS status;
 
+    *Pages = 0;
     if (al == NULL || al->Iova == 0 || src == NULL || !A->Started)
-        return;
+        return NULL;
     pages = Arg->MapApertureSegment.NumberOfPages;
     if (pages > (al->Size >> PAGE_SHIFT))
         pages = al->Size >> PAGE_SHIFT;
     if (pages == 0 || MmGetMdlByteOffset(src) != 0) {
         NmLog(A, L"Fail_HeapMapMdl", (ULONG)MmGetMdlByteOffset(src));
-        return;
+        return NULL;
     }
     if (pages < (al->Size >> PAGE_SHIFT))
         NmLog(A, L"HeapMapPartial", (ULONG)pages);     /* the rest faults if a stream names it */
-    if (al->Mdl)
-        NmHeapUnmap(A, al);     /* mapped again without an unmap */
     if ((SIZE_T)Arg->MapApertureSegment.MdlOffset + pages > ADDRESS_AND_SIZE_TO_SPAN_PAGES(
             MmGetMdlVirtualAddress(src), MmGetMdlByteCount(src))) {
         NmLog(A, L"Fail_HeapMapRange", (ULONG)pages);
-        return;
+        return NULL;
     }
     bytes = pages << PAGE_SHIFT;
     /* page aligned, so the new MDL has no byte offset and exactly `pages` frames */
@@ -317,16 +324,41 @@ NmHeapMap(
     mdl = IoAllocateMdl(srcVa, (ULONG)bytes, FALSE, FALSE, NULL);
     if (!mdl) {
         NmLog(A, L"Fail_HeapMapAlloc", (ULONG)pages);
-        return;
+        return NULL;
     }
     RtlCopyMemory(MmGetMdlPfnArray(mdl), MmGetMdlPfnArray(src) + Arg->MapApertureSegment.MdlOffset,
                   pages * sizeof(PFN_NUMBER));
     mdl->MdlFlags |= MDL_PAGES_LOCKED;
-    va = (PUCHAR)MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+    *Pages = (ULONG)pages;
+    return mdl;
+}
+
+/* The mapping itself: the kernel view, the cache maintenance, the IOMMU
+ * entries and their TLB zap (iommu.c). Takes the MDL. PASSIVE_LEVEL. */
+static VOID
+NmHeapMapRun(
+    _In_ NM_ADAPTER *A,
+    _Inout_ NM_ALLOCATION *Al,
+    _In_ PMDL Mdl,
+    _In_ ULONG Pages
+    )
+{
+    SIZE_T bytes = (SIZE_T)Pages << PAGE_SHIFT;
+    PUCHAR va;
+    NTSTATUS status;
+
+    if (!A->Started) {
+        NmMdlFree(Mdl);
+        return;
+    }
+    if (Al->Mdl)
+        NmHeapUnmap(A, Al);     /* mapped again without an unmap */
+    va = (PUCHAR)MmMapLockedPagesSpecifyCache(Mdl, KernelMode, MmWriteCombined, NULL, FALSE,
                                               NormalPagePriority | MdlMappingNoExecute);
     if (!va) {
-        NmMdlFree(mdl);
-        NmLog(A, L"Fail_HeapMapView", (ULONG)pages);
+        NmMdlFree(Mdl);
+        InterlockedIncrement(&A->PageMapFails);
+        NmLog(A, L"Fail_HeapMapView", Pages);
         return;
     }
     /* Whatever VidMm left in the CPU caches for these pages (it may have
@@ -335,26 +367,29 @@ NmHeapMap(
     RknpuDcCleanInvalidate(va, bytes);
 
     NpuLockAcquire(A->Npu.BoLock);
-    al->Bo.Kva = va;
-    al->Bo.Mdl = mdl;
-    al->Bo.Size = bytes;
-    status = NpuMmuMapAtLocked(&A->Npu, al->Iova, al->Size, MmGetMdlPfnArray(mdl), (ULONG)pages, TRUE, &al->Bo);
+    Al->Bo.Kva = va;
+    Al->Bo.Mdl = Mdl;
+    Al->Bo.Size = bytes;
+    status = NpuMmuMapAtLocked(&A->Npu, Al->Iova, Al->Size, MmGetMdlPfnArray(Mdl), Pages, TRUE, &Al->Bo);
     if (NT_SUCCESS(status)) {
-        al->Mdl = mdl;
-        al->MappedPages = (ULONG)pages;
+        Al->Mdl = Mdl;
+        Al->MappedPages = Pages;
     } else {
-        al->Bo.Kva = NULL;
-        al->Bo.Mdl = NULL;
+        Al->Bo.Kva = NULL;
+        Al->Bo.Mdl = NULL;
     }
     NpuLockRelease(A->Npu.BoLock);
     if (!NT_SUCCESS(status)) {
-        MmUnmapLockedPages(va, mdl);
-        NmMdlFree(mdl);
+        MmUnmapLockedPages(va, Mdl);
+        NmMdlFree(Mdl);
+        InterlockedIncrement(&A->PageMapFails);
         NmLog(A, L"Fail_HeapMapIommu", (ULONG)status);
         return;
     }
     InterlockedIncrement(&A->Maps);
 }
+
+static VOID NmPageFlush(_In_ NM_ADAPTER *A);
 
 static VOID
 NmAllocFree(
@@ -363,6 +398,9 @@ NmAllocFree(
     )
 {
     if (Al->Iova) {
+        /* an operation recorded for it and not yet run runs now (VidMm
+         * waits for the paging fence first, so there should be none) */
+        NmPageFlush(A);
         if (Al->Mdl)
             NmHeapUnmap(A, Al);
         NpuLockAcquire(A->Npu.BoLock);
@@ -599,14 +637,141 @@ NmAllocInfo(
     return STATUS_SUCCESS;
 }
 
+/* --------------------------------------------------------------- paging */
+
 /*
- * Paging, on the CPU while the buffer is built: a heap's map and unmap
- * (above); nothing else needs doing with one aperture segment. dxgmms2
- * accepts only STATUS_SUCCESS or STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
+ * The paging node's work (nmpage.h). BuildPagingBuffer records each
+ * operation on the ring; it runs here, in the order it was built, either
+ * at once (PagingOnNode 0, or no DMA buffer to hand over) or when the
+ * worker takes the packet that covers it. What runs is the mapping
+ * (NmHeapMapRun) or the unmapping (NmHeapUnmap), cache maintenance and TLB
+ * zaps included, timed one operation at a time. PageLock keeps one runner
+ * at a time; the ring's indices are under PageRingLock. PASSIVE_LEVEL.
+ */
+static VOID
+NmPageOpRun(
+    _In_ NM_ADAPTER *A,
+    _In_ const NM_PAGE_OP *Op
+    )
+{
+    switch (Op->Op) {
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+        NmHeapMapRun(A, Op->Al, Op->Mdl, Op->Pages);
+        break;
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+        if (Op->Al->Mdl != NULL) {
+            NmHeapUnmap(A, Op->Al);
+            InterlockedIncrement(&A->Unmaps);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static VOID
+NmPageRun(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONGLONG UpTo,
+    _In_ BOOLEAN OnNode
+    )
+{
+    NpuLockAcquire(A->PageLock);
+    for (;;) {
+        NM_PAGE_OP op;
+        ULONGLONG seq;
+        LARGE_INTEGER t0, t1;
+        KIRQL irql;
+        BOOLEAN more;
+
+        KeAcquireSpinLock(&A->PageRingLock, &irql);
+        seq = A->PageRing.Done + 1;
+        more = seq <= UpTo && seq <= A->PageRing.Built;
+        if (more)
+            op = A->PageOps[nmp_ring_slot(seq)];
+        KeReleaseSpinLock(&A->PageRingLock, irql);
+        if (!more)
+            break;
+        t0 = KeQueryPerformanceCounter(NULL);
+        NmPageOpRun(A, &op);
+        t1 = KeQueryPerformanceCounter(NULL);
+        KeAcquireSpinLock(&A->PageRingLock, &irql);
+        A->PageRing.Done = seq;
+        KeReleaseSpinLock(&A->PageRingLock, irql);
+        if (OnNode) {
+            InterlockedIncrement(&A->PageOpsNode);
+            InterlockedAdd64(&A->PageWorkQpcNode, t1.QuadPart - t0.QuadPart);
+        } else {
+            InterlockedIncrement(&A->PageOpsSync);
+            InterlockedAdd64(&A->PageWorkQpcSync, t1.QuadPart - t0.QuadPart);
+        }
+    }
+    NpuLockRelease(A->PageLock);
+}
+
+/* Every operation recorded so far runs now, here. PASSIVE_LEVEL. */
+static VOID
+NmPageFlush(
+    _In_ NM_ADAPTER *A
+    )
+{
+    NmPageRun(A, ~0ull, FALSE);
+}
+
+static ULONGLONG
+NmPageBuilt(
+    _In_ NM_ADAPTER *A
+    )
+{
+    ULONGLONG built;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&A->PageRingLock, &irql);
+    built = A->PageRing.Built;
+    KeReleaseSpinLock(&A->PageRingLock, irql);
+    return built;
+}
+
+/* An operation onto the ring: its number. A full ring (more operations
+ * built than submitted packets have run) is emptied here first. */
+static ULONGLONG
+NmPageRecord(
+    _In_ NM_ADAPTER *A,
+    _In_ const NM_PAGE_OP *Op
+    )
+{
+    for (;;) {
+        ULONGLONG seq = 0;
+        KIRQL irql;
+
+        KeAcquireSpinLock(&A->PageRingLock, &irql);
+        if (nmp_ring_room(&A->PageRing)) {
+            seq = ++A->PageRing.Built;
+            A->PageOps[nmp_ring_slot(seq)] = *Op;
+        }
+        KeReleaseSpinLock(&A->PageRingLock, irql);
+        if (seq != 0)
+            return seq;
+        InterlockedIncrement(&A->PageRingFull);
+        NmPageFlush(A);
+    }
+}
+
+/*
+ * dxgmms2 accepts only STATUS_SUCCESS or STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER
  * here (anything else is bugcheck 0x10E), and a DMA buffer handed over gets
  * an 8-byte marker so no paging submission is empty; with no room for it,
  * the new buffer is asked for before anything is done, so nothing is done
- * twice (maliwddm memory.c and wddm2x.c Mw2xPagingFill).
+ * twice (maliwddm memory.c and wddm2x.c Mw2xPagingFill). A heap's map and
+ * unmap are the only operations with work, with one aperture segment.
+ *
+ * With PagingOnNode 1 the operation is recorded and its number goes into
+ * the private data, for SubmitCommand; it runs when the paging node's
+ * packet does. It runs here, at once, without a DMA buffer to hand over
+ * (nothing would be submitted for it) and with PagingOnNode 0, as before.
+ * When the private data is full the buffer is submitted and a new one
+ * asked for: a record left out would let the packet complete before its
+ * operation ran.
  */
 NTSTATUS APIENTRY
 NmBuildPagingBuffer(
@@ -615,31 +780,285 @@ NmBuildPagingBuffer(
     )
 {
     NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
+    BOOLEAN dma = Arg->pDmaBuffer != NULL && Arg->DmaSize != 0;
+    BOOLEAN onNode = a->PageAsync && dma;
+    BOOLEAN work = FALSE;
+    NM_PAGE_OP op;
+    ULONGLONG seq = 0;
 
-    if (Arg->pDmaBuffer != NULL && Arg->DmaSize != 0 && Arg->DmaSize < 8)
+    if (dma && Arg->DmaSize < 8)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    if (onNode && Arg->pDmaBufferPrivateData != NULL && Arg->pDmaBufferPrivateData == a->PagePrivEnd &&
+        Arg->DmaBufferPrivateDataSize < sizeof(nmp_rec))
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    RtlZeroMemory(&op, sizeof(op));
     switch (Arg->Operation) {
     case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
-        NmHeapMap(a, Arg);
-        break;
-    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT: {
-        NM_ALLOCATION *al = (NM_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
-
-        if (al != NULL && al->Iova != 0 && al->Mdl != NULL) {
-            NmHeapUnmap(a, al);
-            InterlockedIncrement(&a->Unmaps);
+        op.Mdl = NmHeapMapPrepare(a, Arg, &op.Pages);
+        if (op.Mdl != NULL) {
+            op.Op = DXGK_OPERATION_MAP_APERTURE_SEGMENT;
+            op.Al = (NM_ALLOCATION *)Arg->MapApertureSegment.hAllocation;
+            work = TRUE;
         }
         break;
-    }
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+        op.Al = (NM_ALLOCATION *)Arg->UnmapApertureSegment.hAllocation;
+        if (op.Al != NULL && op.Al->Iova != 0) {
+            op.Op = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;
+            work = TRUE;
+        }
+        break;
     default:
         break;
     }
-    if (Arg->pDmaBuffer == NULL || Arg->DmaSize == 0)
+    if (work)
+        seq = NmPageRecord(a, &op);
+    if (!onNode) {
+        if (seq != 0)
+            NmPageRun(a, seq, FALSE);
+    } else if (nmp_rec_put(&Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize, (unsigned int)Arg->Operation,
+                           seq != 0 ? seq : NmPageBuilt(a))) {
+        /* an operation with no work says how far the ring was: its packet
+         * then completes after what was built before it */
+        Arg->DmaBufferPrivateDataSize -= (UINT)sizeof(nmp_rec);
+        a->PagePrivEnd = Arg->pDmaBufferPrivateData;
+    }
+    if (!dma)
         return STATUS_SUCCESS;
-    *(ULONG64 *)Arg->pDmaBuffer = NM_DMA_MARKER;
+    *(ULONG64 *)Arg->pDmaBuffer = NM_DMA_MARKER | (seq << 32);
     Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + 8;
     Arg->DmaSize -= 8;
     return STATUS_SUCCESS;
+}
+
+/* ---- the paging node's queue and its worker (nmpage.h) ---- */
+
+typedef struct _NM_PAGE_SYNC {
+    NM_ADAPTER *A;
+    ULONG Fence;
+    ULONG Epoch;
+    ULONGLONG UpTo;
+    BOOLEAN Adapter;
+    LONG Got;               /* out */
+    nmp_pkt Pkt;            /* out */
+} NM_PAGE_SYNC;
+
+/* dxgkrnl's interrupt lock held (NmSync) for all of these. */
+static VOID
+NmPageNotify(
+    _In_ NM_ADAPTER *A,
+    _In_reads_(Count) const NM_NOTE *Notes,
+    _In_ ULONG Count
+    )
+{
+    if (Count == 0)
+        return;
+    NmNotify(A, Notes, Count);
+    InterlockedExchange(&A->LastFence[NM_NODE_PAGING], (LONG)A->PageQ.LastCompleted);
+    A->Dxgk.DxgkCbQueueDpc(A->Dxgk.DeviceHandle);
+}
+
+static BOOLEAN
+NmSyncPagePush(
+    _In_ PVOID Context
+    )
+{
+    NM_PAGE_SYNC *p = (NM_PAGE_SYNC *)Context;
+
+    p->Got = nmp_push(&p->A->PageQ, p->Fence, p->UpTo) == 0;
+    return TRUE;
+}
+
+static BOOLEAN
+NmSyncPageTake(
+    _In_ PVOID Context
+    )
+{
+    NM_PAGE_SYNC *p = (NM_PAGE_SYNC *)Context;
+    unsigned int epoch = 0;
+
+    p->Got = nmp_take(&p->A->PageQ, &p->Pkt, &epoch);
+    p->Epoch = epoch;
+    return TRUE;
+}
+
+static BOOLEAN
+NmSyncPageDone(
+    _In_ PVOID Context
+    )
+{
+    NM_PAGE_SYNC *p = (NM_PAGE_SYNC *)Context;
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
+
+    p->Got = nmp_done(&p->A->PageQ, p->Epoch, notes, &count);
+    NmPageNotify(p->A, notes, count);
+    return TRUE;
+}
+
+static BOOLEAN
+NmSyncPagePreempt(
+    _In_ PVOID Context
+    )
+{
+    NM_PAGE_SYNC *p = (NM_PAGE_SYNC *)Context;
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
+
+    InterlockedIncrement(&p->A->PagingPreempts);
+    nmp_preempt(&p->A->PageQ, p->Fence, notes, &count);
+    NmPageNotify(p->A, notes, count);
+    return TRUE;
+}
+
+static BOOLEAN
+NmSyncPageAbort(
+    _In_ PVOID Context
+    )
+{
+    NM_PAGE_SYNC *p = (NM_PAGE_SYNC *)Context;
+
+    p->Fence = nmp_abort(&p->A->PageQ, p->Adapter);
+    InterlockedExchange(&p->A->LastFence[NM_NODE_PAGING], (LONG)p->A->PageQ.LastCompleted);
+    return TRUE;
+}
+
+static BOOLEAN
+NmSyncPageResetDone(
+    _In_ PVOID Context
+    )
+{
+    NM_PAGE_SYNC *p = (NM_PAGE_SYNC *)Context;
+
+    nmp_reset_done(&p->A->PageQ);
+    return TRUE;
+}
+
+static KSTART_ROUTINE NmPageWorker;
+
+/*
+ * The worker: packets in order, each one's operations run, then
+ * DMA_COMPLETED. From take to completion is the node's busy time as the
+ * driver sees it; dxgkrnl's running time for the node should match it.
+ */
+static VOID
+NmPageWorker(
+    _In_ PVOID Context
+    )
+{
+    NM_ADAPTER *a = (NM_ADAPTER *)Context;
+
+    for (;;) {
+        (VOID)KeWaitForSingleObject(&a->PageWake, Executive, KernelMode, FALSE, NULL);
+        if (a->PageStop)
+            break;
+        for (;;) {
+            NM_PAGE_SYNC p;
+            LARGE_INTEGER t0, t1;
+            ULONG us;
+
+            RtlZeroMemory(&p, sizeof(p));
+            p.A = a;
+            (VOID)NmSync(a, NmSyncPageTake, &p);
+            if (!p.Got || a->PageStop)
+                break;
+            t0 = KeQueryPerformanceCounter(NULL);
+            NmPageRun(a, p.Pkt.UpTo, TRUE);
+            t1 = KeQueryPerformanceCounter(NULL);
+            (VOID)NmSync(a, NmSyncPageDone, &p);
+            InterlockedAdd64(&a->PageBusyQpc, t1.QuadPart - t0.QuadPart);
+            us = a->Npu.QpcFreq.QuadPart ? (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / a->Npu.QpcFreq.QuadPart) : 0;
+            if ((LONG)us > a->PageMaxUs)
+                InterlockedExchange(&a->PageMaxUs, (LONG)us);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* From NmAddDevice. */
+NTSTATUS
+NmPageInit(
+    _In_ NM_ADAPTER *A
+    )
+{
+    nmp_init(&A->PageQ, NM_NODE_PAGING);
+    KeInitializeSpinLock(&A->PageRingLock);
+    KeInitializeEvent(&A->PageWake, SynchronizationEvent, FALSE);
+    return NpuMcdmLockCreate(&A->PageLock);
+}
+
+/* From NmStartDevice: the worker, if PagingOnNode. Without it the paging
+ * node works as with PagingOnNode 0. */
+VOID
+NmPageStart(
+    _In_ NM_ADAPTER *A
+    )
+{
+    HANDLE h;
+    PVOID thread = NULL;
+    NTSTATUS status;
+
+    A->PageAsync = FALSE;
+    if (!A->PagingOnNode || A->PageThread != NULL)
+        return;
+    A->PageStop = 0;
+    status = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, NmPageWorker, A);
+    if (!NT_SUCCESS(status)) {
+        NmLog(A, L"Fail_PageWorker", (ULONG)status);
+        return;
+    }
+    status = ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &thread, NULL);
+    ZwClose(h);
+    if (!NT_SUCCESS(status)) {
+        /* it cannot be waited for: it ends now */
+        InterlockedExchange(&A->PageStop, 1);
+        KeSetEvent(&A->PageWake, IO_NO_INCREMENT, FALSE);
+        NmLog(A, L"Fail_PageWorkerRef", (ULONG)status);
+        return;
+    }
+    A->PageThread = (PKTHREAD)thread;
+    A->PageAsync = TRUE;
+    NmLog(A, L"PageWorker", 1);
+}
+
+/* From NmStopDevice, while the hardware is still there: the worker ends,
+ * and what was recorded runs. */
+VOID
+NmPageStop(
+    _In_ NM_ADAPTER *A
+    )
+{
+    A->PageAsync = FALSE;
+    if (A->PageThread != NULL) {
+        InterlockedExchange(&A->PageStop, 1);
+        KeSetEvent(&A->PageWake, IO_NO_INCREMENT, FALSE);
+        (VOID)KeWaitForSingleObject(A->PageThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(A->PageThread);
+        A->PageThread = NULL;
+    }
+    if (A->PageLock != NULL)
+        NmPageFlush(A);
+}
+
+/* A reset of the paging node (engine or adapter): the running packet is
+ * the aborted one, every operation recorded runs before the node takes
+ * packets again. PASSIVE_LEVEL. */
+static ULONG
+NmPageReset(
+    _In_ NM_ADAPTER *A,
+    _In_ BOOLEAN Adapter
+    )
+{
+    NM_PAGE_SYNC p;
+
+    RtlZeroMemory(&p, sizeof(p));
+    p.A = A;
+    p.Adapter = Adapter;
+    (VOID)NmSync(A, NmSyncPageAbort, &p);
+    NmPageFlush(A);
+    (VOID)NmSync(A, NmSyncPageResetDone, &p);
+    KeSetEvent(&A->PageWake, IO_NO_INCREMENT, FALSE);
+    return p.Fence;
 }
 
 /* ------------------------------------------------------- building a job */
@@ -1105,7 +1524,7 @@ typedef struct _NM_DONE {
     UINT Fence;
 } NM_DONE;
 
-/* The paging node: done at once. dxgkrnl's interrupt lock held (NmSync). */
+/* The paging node with PagingOnNode 0: done at once. dxgkrnl's interrupt lock held (NmSync). */
 static BOOLEAN
 NmSyncDone(
     _In_ PVOID Context
@@ -1156,7 +1575,8 @@ NmSyncQueue(
 /*
  * A job goes on its core's queue; a submission with no job on a core node
  * goes there too, as an empty entry, so the node's fences complete in
- * order. The paging node completes at once (M0). A buffer dxgkrnl
+ * order. The paging node's packet waits for its paging work (nmpage.h), or
+ * with PagingOnNode 0 completes at once (M0). A buffer dxgkrnl
  * resubmits after a preemption or a reset comes here again with a new
  * fence and the same record, slot and generation. DISPATCH_LEVEL.
  */
@@ -1179,6 +1599,24 @@ NmSubmitCommand(
         NM_DONE d;
 
         InterlockedIncrement(&a->OtherSubmits);
+        if (a->PageAsync) {
+            NM_PAGE_SYNC p;
+            int exact = 0;
+
+            RtlZeroMemory(&p, sizeof(p));
+            p.A = a;
+            p.Fence = Arg->SubmissionFenceId;
+            p.UpTo = nmp_upto(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
+                              Arg->DmaBufferPrivateDataSubmissionStartOffset,
+                              Arg->DmaBufferPrivateDataSubmissionEndOffset, NmPageBuilt(a), &exact);
+            if (!exact)
+                InterlockedIncrement(&a->PageUnexact);
+            status = NmSync(a, NmSyncPagePush, &p);
+            KeSetEvent(&a->PageWake, IO_NO_INCREMENT, FALSE);
+            if (!NT_SUCCESS(status))
+                return status;
+            return p.Got ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+        }
         d.A = a;
         d.Node = Arg->NodeOrdinal;
         d.Fence = Arg->SubmissionFenceId;
@@ -1232,7 +1670,7 @@ typedef struct _NM_PREEMPT {
     UINT Fence;
 } NM_PREEMPT;
 
-/* The paging node: nothing is ever in flight there. */
+/* The paging node with PagingOnNode 0: nothing is ever in flight there. */
 static BOOLEAN
 NmSyncPreemptPaging(
     _In_ PVOID Context
@@ -1295,6 +1733,14 @@ NmPreemptCommand(
     p.A = a;
     p.Node = Arg->NodeOrdinal;
     p.Fence = Arg->PreemptionFenceId;
+    if (Arg->NodeOrdinal >= NM_CORE_NODES && a->PageAsync) {
+        NM_PAGE_SYNC ps;
+
+        RtlZeroMemory(&ps, sizeof(ps));
+        ps.A = a;
+        ps.Fence = Arg->PreemptionFenceId;
+        return NmSync(a, NmSyncPagePreempt, &ps);
+    }
     return NmSync(a, Arg->NodeOrdinal >= NM_CORE_NODES ? NmSyncPreemptPaging : NmSyncPreemptCore, &p);
 }
 
@@ -1476,6 +1922,8 @@ NmResetFromTimeout(
     InterlockedIncrement(&a->AdapterResets);
     for (n = 0; n < NM_CORE_NODES; n++)
         (VOID)NmNodeRecover(a, n, TRUE, &fence);
+    if (a->PageAsync)
+        (VOID)NmPageReset(a, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -1508,8 +1956,11 @@ NmResetEngine(
         return STATUS_INVALID_PARAMETER;
     InterlockedIncrement(&a->Resets);
     if (Arg->NodeOrdinal >= NM_CORE_NODES) {
-        /* the paging node completes everything at once: nothing to abort */
-        Arg->LastAbortedFenceId = (UINT)a->LastFence[Arg->NodeOrdinal];
+        /* PagingOnNode 1: the running packet is the aborted one, and what
+         * was recorded runs before the node goes on (NmPageReset). 0: the
+         * node completes everything at once, nothing to abort. */
+        Arg->LastAbortedFenceId = a->PageAsync ? NmPageReset(a, FALSE) : (UINT)a->LastFence[Arg->NodeOrdinal];
+        NmLog(a, L"ResetEnginePagingFence", Arg->LastAbortedFenceId);
         return STATUS_SUCCESS;
     }
     status = NmNodeRecover(a, Arg->NodeOrdinal, FALSE, &fence);
@@ -1561,7 +2012,7 @@ NmQueryEngineStatus(
 }
 
 /* The three cores reset one at a time (one _DSM function per core); the
- * paging node runs nothing. */
+ * paging node's reset touches no core. */
 NTSTATUS APIENTRY
 NmQueryDependentEngineGroup(
     IN_CONST_HANDLE hAdapter,
@@ -1571,6 +2022,18 @@ NmQueryDependentEngineGroup(
     UNREFERENCED_PARAMETER(hAdapter);
     Arg->DependentNodeOrdinalMask = 0;
     return STATUS_SUCCESS;
+}
+
+static ULONGLONG
+NmQpcToUs64(
+    _In_ NM_ADAPTER *A,
+    _In_ LONGLONG Ticks
+    )
+{
+    if (Ticks <= 0 || A->Npu.QpcFreq.QuadPart == 0)
+        return 0;
+    return (ULONGLONG)(Ticks / A->Npu.QpcFreq.QuadPart) * 1000000ull +
+           (ULONGLONG)((Ticks % A->Npu.QpcFreq.QuadPart) * 1000000 / A->Npu.QpcFreq.QuadPart);
 }
 
 /* IOCTL_RKNPU_MCDM_INFO (escape.c) */
@@ -1624,6 +2087,25 @@ NmMcdmInfo(
     Info->reset_strict = A->ResetStrict;
     Info->cancels = (unsigned int)A->Cancels;
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
+    /* the paging node's work (nmpage.h) */
+    Info->caps |= RKNPU_MCDM_CAP_PAGING;
+    Info->paging_on_node = A->PageAsync ? 1u : 0u;
+    Info->paging_packets = A->PageQ.Completed;
+    Info->paging_ops_node = (unsigned int)A->PageOpsNode;
+    Info->paging_ops_sync = (unsigned int)A->PageOpsSync;
+    Info->paging_work_us_node = NmQpcToUs64(A, A->PageWorkQpcNode);
+    Info->paging_work_us_sync = NmQpcToUs64(A, A->PageWorkQpcSync);
+    Info->paging_busy_us = NmQpcToUs64(A, A->PageBusyQpc);
+    Info->paging_last_completed = A->PageQ.LastCompleted;
+    Info->paging_last_submitted = A->PageQ.LastSubmitted;
+    Info->paging_last_aborted = A->PageQ.LastAborted;
+    Info->paging_engine_resets = A->PageQ.EngineResets;
+    Info->paging_dropped = A->PageQ.Dropped;
+    Info->paging_ring_full = (unsigned int)A->PageRingFull;
+    Info->paging_unexact = (unsigned int)A->PageUnexact;
+    Info->paging_max_us = (unsigned int)A->PageMaxUs;
+    Info->paging_map_fails = (unsigned int)A->PageMapFails;
+    Info->paging_queue_max = A->PageQ.QueueMax;
     /* a fresh reading, as Task Manager's would be */
     (VOID)NmNpuTempDeciC(A);
     Info->caps |= RKNPU_MCDM_CAP_TEMP;

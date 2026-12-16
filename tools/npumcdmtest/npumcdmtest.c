@@ -23,6 +23,9 @@
  *                        and the NPU memory Task Manager shows (PDH GPU
  *                        Adapter Memory) beside the driver's live heaps.
  *                        --hold H keeps H MiB of NPU buffers for the burn.
+ *                        At the end: the paging node's (Copy) running
+ *                        time beside the driver's measured paging work,
+ *                        the --hold maps and unmaps included.
  *
  *   npumcdmtest stats    dxgkrnl's statistics for the NPU adapter now
  *                        (totals since boot), as burn prints them.
@@ -165,6 +168,12 @@ static int mcdm_m2(const rknpu_mcdm_info *mi, unsigned int got)
     return got >= RKNPU_MCDM_INFO_V2_SIZE && (mi->caps & RKNPU_MCDM_CAP_TDR);
 }
 
+/* The paging node's counters are there (PagingOnNode). */
+static int mcdm_paging(const rknpu_mcdm_info *mi, unsigned int got)
+{
+    return got >= RKNPU_MCDM_INFO_V4_SIZE && (mi->caps & RKNPU_MCDM_CAP_PAGING);
+}
+
 static void print_mcdm_info(KMT_HANDLE adapter)
 {
     rknpu_mcdm_info mi;
@@ -207,6 +216,17 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     if (got >= RKNPU_MCDM_INFO_V3_SIZE)
         printf("  QueryEngineStatus: asked %u/%u/%u, not responsive %u/%u/%u\n", mi.status_asks[0],
                mi.status_asks[1], mi.status_asks[2], mi.unresponsive[0], mi.unresponsive[1], mi.unresponsive[2]);
+    if (mcdm_paging(&mi, got)) {
+        printf("  paging node %u: PagingOnNode %s, %u packets (longest %u us, deepest queue %u), operations %u on "
+               "the node (%.1f ms) and %u synchronous (%.1f ms), node busy %.1f ms\n", mi.paging_node,
+               mi.paging_on_node ? "on" : "off (work done while the paging buffer is built)", mi.paging_packets,
+               mi.paging_max_us, mi.paging_queue_max, mi.paging_ops_node, mi.paging_work_us_node / 1000.0,
+               mi.paging_ops_sync, mi.paging_work_us_sync / 1000.0, mi.paging_busy_us / 1000.0);
+        printf("  paging node %u: fences completed %u submitted %u, engine resets %u (last aborted %u), handed "
+               "back %u, ring full %u, packets without a record %u, maps failed %u\n", mi.paging_node,
+               mi.paging_last_completed, mi.paging_last_submitted, mi.paging_engine_resets, mi.paging_last_aborted,
+               mi.paging_dropped, mi.paging_ring_full, mi.paging_unexact, mi.paging_map_fails);
+    }
     print_temp(adapter, &mi, got);
 }
 
@@ -874,6 +894,43 @@ static void keeper_close(KEEPER *k)
     memset(k, 0, sizeof(*k));
 }
 
+/*
+ * The paging node (Task Manager's "Copy" on the NPU page) over the burn:
+ * dxgkrnl's running time for it beside the driver's own measure of the
+ * paging work (MCDM_INFO). With PagingOnNode 1 the node's packets last as
+ * long as their work, so the two should be close (dxgkrnl's includes the
+ * worker's wake-up and the interrupt path); with 0 the work is done while
+ * the paging buffer is built and dxgkrnl sees almost nothing.
+ */
+static void paging_print(const KQS_SNAP *s, const rknpu_mcdm_info *m0, unsigned int got0, const rknpu_mcdm_info *m1,
+                         unsigned int got1, double seconds)
+{
+    unsigned int pn = m1->paging_node;
+    double node_ms, work_node, work_sync, busy;
+
+    if (!mcdm_paging(m0, got0) || !mcdm_paging(m1, got1) || pn >= KQS_NODES) {
+        printf("paging node: no paging counters (a driver before PagingOnNode)\n");
+        return;
+    }
+    work_node = (m1->paging_work_us_node - m0->paging_work_us_node) / 1000.0;
+    work_sync = (m1->paging_work_us_sync - m0->paging_work_us_sync) / 1000.0;
+    busy = (m1->paging_busy_us - m0->paging_busy_us) / 1000.0;
+    printf("paging node %u (Copy) over %.1f s, PagingOnNode %s:\n", pn, seconds, m1->paging_on_node ? "on" : "off");
+    if (s->st_ok[0][pn]) {
+        node_ms = s->run[0][pn].total / 1e4;
+        printf("  dxgkrnl's running time (NODE): %.1f ms (%.2f%%)\n", node_ms,
+               seconds > 0 ? node_ms / 10.0 / seconds : 0.0);
+    } else {
+        node_ms = -1;
+        printf("  dxgkrnl's running time (NODE): not reported (0x%08lx)\n", (unsigned long)s->st[0][pn]);
+    }
+    printf("  the driver's paging work: %.1f ms on the node (%u operations in %u packets, node busy %.1f ms), "
+           "%.1f ms synchronous (%u operations)\n", work_node, m1->paging_ops_node - m0->paging_ops_node,
+           m1->paging_packets - m0->paging_packets, busy, work_sync, m1->paging_ops_sync - m0->paging_ops_sync);
+    if (node_ms >= 0 && work_node > 0)
+        printf("  running time / work on the node: %.2f\n", node_ms / work_node);
+}
+
 static int burn(KMT_HANDLE adapter, int argc, char **argv)
 {
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
@@ -887,7 +944,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     KQS_THREAD kt;
     HANDLE self, sampler;
     KEEPER keep;
-    ULONGLONG t0, now;
+    ULONGLONG t0, ts, now;
     int i, bargc, rc;
 
     if (argc > 0 && argv[0][0] != '-')
@@ -923,14 +980,19 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
            "Task Manager, NPU 0\n", seconds, k, n, m, cores, reps, getenv("CHARSIU_NPU_TRANSPORT"));
     self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     keeper_open(adapter, RKNPU_NUM_CORES, &keep);
-    if (atoi(hold) > 0)
-        holder = hold_open((unsigned int)atoi(hold), &held);
+    /* sampled from before --hold maps its buffers to after it unmaps them,
+     * so the paging node's work for them is in the window */
     kqs_start(&ks, self);
     ks.adapter = adapter;
     kqs_sample(burn_luid, &ks);
     kt.s = &ks;
     kt.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     sampler = kt.stop ? CreateThread(NULL, 0, kqs_thread, &kt, 0, NULL) : NULL;
+    ts = GetTickCount64();
+    if (mcdm_info(adapter, &mp))
+        m0 = mp;
+    if (atoi(hold) > 0)
+        holder = hold_open((unsigned int)atoi(hold), &held);
     mp = m0;
     t0 = GetTickCount64();
     do {
@@ -960,6 +1022,8 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         }
     } while (now - t0 < (ULONGLONG)seconds * 1000 && bad < 3);
 
+    if (holder)
+        rkx_kmt_close(holder);
     if (sampler) {
         SetEvent(kt.stop);
         WaitForSingleObject(sampler, INFINITE);
@@ -969,14 +1033,13 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         CloseHandle(kt.stop);
     kqs_sample(burn_luid, &ks);
     keeper_close(&keep);
-    if (holder)
-        rkx_kmt_close(holder);
     if (!(got1 = mcdm_info(adapter, &m1))) {
         printf("FAIL: MCDM_INFO after the burn\n");
         return 2;
     }
     printf("burn: %u rounds in %.1f s, %u failed\n", round, (GetTickCount64() - t0) / 1000.0, bad);
-    kqs_print(&ks, (GetTickCount64() - t0) / 1000.0);
+    kqs_print(&ks, (GetTickCount64() - ts) / 1000.0);
+    paging_print(&ks, &m0, got0, &m1, got1, (GetTickCount64() - ts) / 1000.0);
     if (self)
         CloseHandle(self);
     print_mcdm_info(adapter);

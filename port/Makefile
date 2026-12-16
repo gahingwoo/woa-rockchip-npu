@@ -172,7 +172,7 @@ $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_esca
 $(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h $(TOP)/include/rknpu_mcdm.h \
                     $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_ioctl.h \
                     $(TOP)/drivers/rknpumcdm/nmpriv.h $(TOP)/drivers/rknpumcdm/nmqueue.h \
-                    $(TOP)/drivers/rknpumcdm/nmtemp.h | $(B)/host
+                    $(TOP)/drivers/rknpumcdm/nmtemp.h $(TOP)/drivers/rknpumcdm/nmpage.h | $(B)/host
 	$(CC) $(HCFLAGS) -I$(TOP)/drivers/rknpumcdm -pedantic -fsanitize=address,undefined -o $@ test/mcdmtest.c
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \

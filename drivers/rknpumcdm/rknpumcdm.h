@@ -34,6 +34,7 @@
 #define NM_SLOT_CAS(p, n, o)    InterlockedCompareExchange((p), (n), (o))
 #define NM_SLOT_INC(p)          InterlockedIncrement(p)
 #include "nmqueue.h"
+#include "nmpage.h"
 #include "nmtemp.h"
 
 #define NM_TAG                  'MPNR'
@@ -45,10 +46,12 @@
 
 /*
  * Nodes. 0..2 are the NPU cores (engine type OTHER: DXGK_ENGINE_TYPE has no
- * NPU value), 3 is a copy node that is the paging node and does its work
- * on the CPU when the paging buffer is built. maliwddm's WDDM 2.x shape 0
- * (wddm2x.c) is the same arrangement with one engine node: the paging node
- * must be a node of its own, a copy engine (the WinMali findings it cites).
+ * NPU value), 3 is a copy node that is the paging node; its work is done on
+ * the CPU, by a worker thread while its packet runs (PagingOnNode 1,
+ * nmpage.h) or while the paging buffer is built (PagingOnNode 0).
+ * maliwddm's WDDM 2.x shape 0 (wddm2x.c) is the same arrangement with one
+ * engine node: the paging node must be a node of its own, a copy engine
+ * (the WinMali findings it cites).
  */
 #define NM_CORE_NODES           3u
 #define NM_NODE_PAGING          3u
@@ -133,6 +136,14 @@ typedef struct _NM_CONTEXT {
 
 /* NM_DMA_PRIV, the job record from Render to SubmitCommand: nmpriv.h */
 
+/* A paging operation as BuildPagingBuffer recorded it (nmpage.h's ring). */
+typedef struct _NM_PAGE_OP {
+    ULONG Op;               /* DXGK_OPERATION_MAP/UNMAP_APERTURE_SEGMENT */
+    ULONG Pages;            /* MAP: frames in Mdl */
+    NM_ALLOCATION *Al;
+    PMDL Mdl;               /* MAP: VidMm's frames, copied at build time (NmHeapMapPrepare) */
+} NM_PAGE_OP;
+
 /*
  * A core node's queue, its fences and what dxgkrnl is told: nmqueue.h,
  * plain C so the host test runs it. Under the core's interrupt lock
@@ -184,8 +195,25 @@ struct _NM_ADAPTER {
     ULONG TsadcState;       /* RKNPU_MCDM_TEMP_* */
     volatile LONG TempReads, TempLastCode, TempLastMilliC;
 
-    /* The paging node completes at once (command.c): its last fence, for
-     * preemption and engine reset. The core nodes keep theirs in Node[]. */
+    /* The paging node on the node (command.c, nmpage.h). PagingOnNode is
+     * the switch; PageAsync says the worker runs, so packets wait for it. */
+    ULONG PagingOnNode;
+    BOOLEAN PageAsync;
+    nmp_node PageQ;                 /* dxgkrnl's interrupt lock */
+    KSPIN_LOCK PageRingLock;        /* PageRing, PageOps */
+    nmp_ring PageRing;
+    NM_PAGE_OP PageOps[NMP_RING];
+    NPU_LOCK PageLock;              /* runs operations; taken before BoLock */
+    KEVENT PageWake;
+    PKTHREAD PageThread;
+    volatile LONG PageStop;
+    PVOID PagePrivEnd;              /* where BuildPagingBuffer's last record ended */
+    volatile LONG PageOpsNode, PageOpsSync, PageRingFull, PageUnexact, PageMaxUs, PageMapFails;
+    volatile LONG64 PageWorkQpcNode, PageWorkQpcSync, PageBusyQpc;
+
+    /* With PagingOnNode 0 the paging node completes at once: its last
+     * fence, for preemption and engine reset. The core nodes keep theirs
+     * in Node[]. */
     volatile LONG LastFence[NM_NODES];
     volatile LONG Submits[NM_NODES];
     volatile LONG Preempts;
@@ -216,6 +244,9 @@ BOOLEAN NmCallerAdmitted(_In_ NM_ADAPTER *A);
 
 /* command.c */
 VOID NmQueueInit(_In_ NM_ADAPTER *A);
+NTSTATUS NmPageInit(_In_ NM_ADAPTER *A);
+VOID NmPageStart(_In_ NM_ADAPTER *A);
+VOID NmPageStop(_In_ NM_ADAPTER *A);
 ULONG NmNodeIsrLocked(_In_ NM_ADAPTER *A, _In_ ULONG N, _Out_writes_(NM_NOTES_MAX) NM_NOTE *Notes);
 VOID NmNotify(_In_ NM_ADAPTER *A, _In_reads_(Count) const NM_NOTE *Notes, _In_ ULONG Count);
 VOID NmNodeKick(_In_ NM_ADAPTER *A, _In_ ULONG N);

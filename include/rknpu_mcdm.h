@@ -56,6 +56,7 @@
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
 #define RKNPU_MCDM_CAP_TDR      0x00000002u /* M2: the reset, preemption and fault counters are there */
 #define RKNPU_MCDM_CAP_TEMP     0x00000004u /* M2: the temperature fields are there */
+#define RKNPU_MCDM_CAP_PAGING   0x00000008u /* the paging node's fields are there (RKNPU_MCDM_INFO_V4_SIZE) */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -71,6 +72,7 @@
 #define RKNPU_MCDM_INFO_V1_SIZE 176u
 #define RKNPU_MCDM_INFO_V2_SIZE 384u
 #define RKNPU_MCDM_INFO_V3_SIZE 424u    /* the temperature (RKNPU_MCDM_CAP_TEMP), engine status asks */
+#define RKNPU_MCDM_INFO_V4_SIZE 504u    /* the paging node's work (RKNPU_MCDM_CAP_PAGING) */
 typedef struct rknpu_mcdm_info {
     unsigned int version;               /* RKNPU_MCDM_VERSION */
     unsigned int caps;                  /* RKNPU_MCDM_CAP_* */
@@ -139,6 +141,28 @@ typedef struct rknpu_mcdm_info {
     /* QueryEngineStatus per core node: asked, answered "not responsive" */
     unsigned int status_asks[RKNPU_NUM_CORES];
     unsigned int unresponsive[RKNPU_NUM_CORES];
+    /* RKNPU_MCDM_CAP_PAGING: the paging node (PagingOnNode). Its operations
+     * (a heap's view, cache maintenance, IOMMU entries, TLB zaps) run on the
+     * node while its packet runs, or synchronously: while the paging buffer
+     * is built (PagingOnNode 0, no DMA buffer), on a reset, a full ring or a
+     * heap's destruction. The work times are the operations' own. */
+    unsigned int paging_on_node;        /* 1: packets wait for their work (the worker runs) */
+    unsigned int paging_packets;        /* packets the worker completed */
+    unsigned int paging_ops_node;       /* operations run on the node ... */
+    unsigned int paging_ops_sync;       /* ... and synchronously */
+    unsigned long long paging_work_us_node;
+    unsigned long long paging_work_us_sync;
+    unsigned long long paging_busy_us;  /* the node busy, from a packet's take to its completion */
+    unsigned int paging_last_completed; /* fences on the paging node */
+    unsigned int paging_last_submitted;
+    unsigned int paging_last_aborted;
+    unsigned int paging_engine_resets;
+    unsigned int paging_dropped;        /* packets handed back (preemption, reset) */
+    unsigned int paging_ring_full;      /* the ring was emptied in BuildPagingBuffer */
+    unsigned int paging_unexact;        /* packets with no record in their private data */
+    unsigned int paging_max_us;         /* the longest packet */
+    unsigned int paging_map_fails;      /* maps that could not be done when they ran */
+    unsigned int paging_queue_max;
 } rknpu_mcdm_info;
 
 /* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */
@@ -288,7 +312,7 @@ RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wa
     o->fault_status = s->fault_status;
 }
 
-typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == RKNPU_MCDM_INFO_V3_SIZE ? 1 : -1];
+typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == RKNPU_MCDM_INFO_V4_SIZE ? 1 : -1];
 typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];

@@ -47,8 +47,16 @@ its error, as at M1, unless `FaultReport` is 1. One process at a time.
 |---|---|---|
 | `FaultReport` | 0 | 1: a faulting job is reported as `DXGK_INTERRUPT_DMA_FAULTED` and dxgkrnl resets the engine |
 | `ResetEngineStrict` | 0 | 1: ResetEngine fails when the `_DSM` reset fails, so dxgkrnl resets the whole adapter |
+| `PagingOnNode` | 1 | 0: map and unmap heaps while VidMm builds the paging buffer, and complete the paging node at once (before this switch) |
 
-Both are read when the device starts.
+All are read when the device starts.
+
+The paging node (node 3, Task Manager's "Copy") does real work: mapping a
+heap means its kernel view, a cache clean, its IOMMU entries and the TLB
+zap. With `PagingOnNode` 1 that work runs on a worker thread while the
+node's packet runs, and the packet completes when it is done, so the Copy
+graph shows how long VidMm's paging takes. Operations with no DMA buffer
+to hand over still run at once.
 
 The NPU temperature is the TSADC's channel 6, which the firmware leaves
 sampling; the driver only reads it (`NpuTemp` 0 turns that off) and only
@@ -223,6 +231,23 @@ minute: Windows bugchecks (0x117) after 5 TDRs in 60 s. `npumcdmtest` and
 
 If the core stays hung (`NO status` after 30 s), restart Windows and send
 the output.
+
+## Test: the Copy engine moves with paging
+
+As administrator, with Task Manager open on the NPU 0 page and the Copy
+graph shown:
+
+```
+C:\mcdm\npumcdmtest.exe burn 30 --hold 1024
+```
+
+PASS: Copy rises while the 1 GiB is mapped at the start and unmapped at
+the end, and blips once a round (each round maps and unmaps its 16 MiB
+heap). The burn's last lines print `paging node 3 (Copy)`: dxgkrnl's
+running time and the driver's paging work on the node should be close
+(`running time / work on the node` near 1), and the burn still passes. To
+compare, set `PagingOnNode` to 0, restart the device, run it again: Copy
+stays at 0 and almost all the work is listed as synchronous.
 
 ## Back out to rknpu.sys
 

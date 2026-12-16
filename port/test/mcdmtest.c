@@ -15,6 +15,12 @@
  * preemption answered, LastAbortedFenceId in range after an engine reset,
  * slots freed once.
  *
+ * PagingOnNode: the paging node's queue and its operation ring
+ * (drivers/rknpumcdm/nmpage.h) against a stand-in for the worker that
+ * runs operations on a clock: every operation runs once and in order, no
+ * packet completes before its operations ran, the node's busy time is the
+ * operations' time, and preemption and resets keep the fence rules.
+ *
  * And the driver's job record from DxgkDdiRender to DxgkDdiSubmitCommand
  * (drivers/rknpumcdm/nmpriv.h) through a stand-in for dxgkrnl that hands
  * SubmitCommand the extent the render advanced the private-data cursor by,
@@ -37,6 +43,7 @@
 #include "mcdm_heap.h"
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 #include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
+#include "nmpage.h"         /* drivers/rknpumcdm: the paging node's work, run on the node */
 #include "nmtemp.h"         /* drivers/rknpumcdm: the TSADC code to a temperature */
 
 static int fails;
@@ -817,6 +824,274 @@ static void test_queue(void)
 
 /* ---- the NPU temperature (nmtemp.h) -------------------------------------- */
 
+
+/* ---- the paging node: operations run on the node (nmpage.h) ------------- */
+
+/*
+ * A stand-in for command.c's paging half: BuildPagingBuffer records on the
+ * ring and into a paging buffer's private data, SubmitCommand pushes a
+ * packet, the worker takes it, runs the ring up to its UpTo on a clock
+ * (each operation costs its own time) and completes it. dxgkrnl's view
+ * (fake_vidsch) checks the fences; the test checks the work.
+ */
+struct fake_pager {
+    nmp_node q;
+    nmp_ring ring;
+    unsigned long long cost[NMP_RING];  /* each operation's time, by ring slot */
+    unsigned int runs[NMP_RING];        /* how often each operation ran */
+    unsigned long long clock;           /* the CPU's time */
+    unsigned long long work_node, work_sync, busy;
+    unsigned int ops_node, ops_sync;
+    /* a paging buffer being built */
+    unsigned char priv[NMP_PRIV_BYTES];
+    void *cursor;
+    unsigned int room;
+    /* the worker's packet */
+    int running;
+    nmp_pkt pkt;
+    unsigned int epoch;
+    unsigned long long t_take;
+};
+
+static void fp_init(struct fake_pager *p)
+{
+    memset(p, 0, sizeof(*p));
+    nmp_init(&p->q, 3);
+}
+
+static void fp_begin(struct fake_pager *p)
+{
+    memset(p->priv, 0xCC, sizeof(p->priv));     /* whatever the last buffer left */
+    p->cursor = p->priv;
+    p->room = sizeof(p->priv);
+}
+
+/* the ring up to `upto`, as NmPageRun */
+static void fp_run(struct fake_pager *p, unsigned long long upto, int on_node)
+{
+    while (p->ring.Done < upto && p->ring.Done < p->ring.Built) {
+        unsigned long long seq = p->ring.Done + 1, c = p->cost[nmp_ring_slot(seq)];
+
+        p->runs[nmp_ring_slot(seq)]++;
+        p->clock += c;
+        if (on_node)
+            p->work_node += c, p->ops_node++;
+        else
+            p->work_sync += c, p->ops_sync++;
+        p->ring.Done = seq;
+    }
+}
+
+/* BuildPagingBuffer: an operation costing `cost` (0: one with no work) */
+static void fp_build(struct fake_pager *p, unsigned long long cost)
+{
+    unsigned long long seq = 0;
+
+    if (cost) {
+        if (!nmp_ring_room(&p->ring))
+            fp_run(p, ~0ull, 0);            /* NmPageRecord's full ring */
+        CHECK(nmp_ring_room(&p->ring));
+        seq = ++p->ring.Built;
+        p->cost[nmp_ring_slot(seq)] = cost;
+        p->runs[nmp_ring_slot(seq)] = 0;
+    }
+    if (nmp_rec_put(&p->cursor, p->room, 1, seq ? seq : p->ring.Built))
+        p->room -= sizeof(nmp_rec);
+}
+
+/* SubmitCommand: the packet of the buffer built since fp_begin; `empty`
+ * hands over an empty extent, as a dxgkrnl that ignores the cursor would */
+static unsigned long long fp_submit(struct fake_pager *p, unsigned int fence, int empty)
+{
+    unsigned int end = empty ? 0 : (unsigned int)((unsigned char *)p->cursor - p->priv);
+    int exact = 0;
+    unsigned long long upto = nmp_upto(p->priv, sizeof(p->priv), 0, end, p->ring.Built, &exact);
+
+    CHECK(exact == !empty || end == 0);
+    CHECK(nmp_push(&p->q, fence, upto) == 0);
+    return upto;
+}
+
+/* the worker takes the next packet; 1 if there was one */
+static int fp_take(struct fake_pager *p)
+{
+    if (p->running || !nmp_take(&p->q, &p->pkt, &p->epoch))
+        return 0;
+    p->running = 1;
+    p->t_take = p->clock;
+    fp_run(p, p->pkt.UpTo, 1);
+    return 1;
+}
+
+/* the worker's packet is done: no completion is said before its work ran */
+static void fp_done(struct fake_pager *p, struct fake_vidsch *v)
+{
+    nmq_note n[NMQ_NOTES_MAX];
+    unsigned int count = 0, i;
+
+    CHECK(p->running);
+    p->running = 0;
+    p->busy += p->clock - p->t_take;
+    CHECK(p->ring.Done >= p->pkt.UpTo);
+    if (nmp_done(&p->q, p->epoch, n, &count))
+        CHECK(count >= 1 && n[0].Type == NMQ_NOTE_COMPLETED && n[0].Fence == p->pkt.Fence);
+    for (i = 0; i < count; i++)
+        CHECK(n[i].Node == 3);
+    fq_notes(v, n, count);
+}
+
+static void fp_drain(struct fake_pager *p, struct fake_vidsch *v)
+{
+    while (fp_take(p))
+        fp_done(p, v);
+}
+
+/* NmPageReset: abort, every operation recorded runs, the node goes on */
+static unsigned int fp_reset(struct fake_pager *p, struct fake_vidsch *v, int adapter)
+{
+    unsigned int fence, before = v->completed;
+
+    fence = nmp_abort(&p->q, adapter);
+    CHECK(fence >= before && fence <= p->q.LastSubmitted);
+    CHECK(p->q.Resetting && !p->q.Running && p->q.Count == 0);
+    CHECK(!nmp_take(&p->q, &p->pkt, &p->epoch));      /* nothing to take while resetting */
+    fp_run(p, ~0ull, 0);
+    CHECK(p->ring.Done == p->ring.Built);
+    nmp_reset_done(&p->q);
+    v->completed = p->q.LastCompleted;
+    return fence;
+}
+
+static void test_paging(void)
+{
+    static struct fake_pager p;
+    struct fake_vidsch v;
+    nmq_note n[NMQ_NOTES_MAX];
+    unsigned char buf[64];
+    void *cur;
+    unsigned int count, i, fence;
+    int exact;
+
+    /* the record and its reader */
+    cur = buf;
+    CHECK(nmp_rec_put(&cur, 16, 1, 7) && cur == buf + 16);
+    CHECK(!nmp_rec_put(&cur, 15, 1, 8) && cur == buf + 16);
+    CHECK(nmp_rec_put(&cur, 48, 2, 9) && cur == buf + 32);
+    CHECK(nmp_upto(buf, sizeof(buf), 0, 32, 20, &exact) == 9 && exact);
+    CHECK(nmp_upto(buf, sizeof(buf), 0, 16, 20, &exact) == 7 && exact);
+    CHECK(nmp_upto(buf, sizeof(buf), 16, 32, 20, &exact) == 9 && exact);
+    CHECK(nmp_upto(buf, sizeof(buf), 0, 32, 8, &exact) == 7 && exact);    /* not built yet: not trusted */
+    CHECK(nmp_upto(buf, sizeof(buf), 0, 0, 20, &exact) == 20 && !exact);  /* empty extent: everything built */
+    CHECK(nmp_upto(buf, sizeof(buf), 0, 72, 20, &exact) == 20 && !exact); /* past the private data */
+    CHECK(nmp_upto(NULL, 0, 0, 0, 5, &exact) == 5 && !exact);
+    memset(buf, 0xCC, sizeof(buf));
+    CHECK(nmp_upto(buf, sizeof(buf), 0, 64, 5, &exact) == 5 && !exact);   /* garbage */
+
+    /* in order, once, never completed before the work; busy time is work */
+    fp_init(&p);
+    memset(&v, 0, sizeof(v));
+    for (fence = 1; fence <= 40; fence++) {
+        fp_begin(&p);
+        for (i = 0; i < fence % 5; i++)
+            fp_build(&p, 100 + fence * 10 + i);
+        if (fence % 7 == 0)
+            fp_build(&p, 0);                    /* an operation with no work */
+        (void)fp_submit(&p, fence, 0);
+        if (fence % 3 == 0)
+            fp_drain(&p, &v);
+    }
+    fp_drain(&p, &v);
+    CHECK(v.completed == 40 && p.q.LastCompleted == 40 && p.q.Completed == 40);
+    CHECK(p.ring.Done == p.ring.Built);
+    for (i = 1; i <= p.ring.Built; i++)
+        CHECK(p.runs[nmp_ring_slot(i)] == 1);
+    CHECK(p.busy == p.work_node && p.work_sync == 0 && p.ops_node == p.ring.Built);
+    printf("mcdmtest: paging node: %u packets, %u operations, busy %llu = work %llu\n", p.q.Completed,
+           p.ops_node, p.busy, p.work_node);
+
+    /* an empty extent takes everything built: early, never late */
+    fp_begin(&p);
+    fp_build(&p, 50);
+    fp_build(&p, 60);
+    CHECK(fp_submit(&p, 41, 1) == p.ring.Built);
+    fp_drain(&p, &v);
+    CHECK(v.completed == 41 && p.ring.Done == p.ring.Built);
+    /* a packet whose operations already ran completes with nothing to do */
+    fp_begin(&p);
+    fp_build(&p, 0);
+    (void)fp_submit(&p, 42, 0);
+    i = p.ops_node;
+    fp_drain(&p, &v);
+    CHECK(v.completed == 42 && p.ops_node == i);
+
+    /* preemption, nothing running: answered at once, the queued go back */
+    fp_begin(&p); fp_build(&p, 10); (void)fp_submit(&p, 43, 0);
+    fp_begin(&p); fp_build(&p, 10); (void)fp_submit(&p, 44, 0);
+    count = 0;
+    nmp_preempt(&p.q, 900, n, &count);
+    CHECK(count == 1 && n[0].Type == NMQ_NOTE_PREEMPTED && n[0].Fence == 900 && n[0].LastCompleted == 42);
+    fq_notes(&v, n, count);
+    CHECK(p.q.Count == 0 && p.q.Dropped == 2);
+    /* dxgkrnl resubmits them with new fences and the same private data */
+    CHECK(nmp_push(&p.q, 45, p.ring.Built - 1) == 0);
+    CHECK(nmp_push(&p.q, 46, p.ring.Built) == 0);
+    /* preemption with one running: answered with its completion */
+    CHECK(fp_take(&p));
+    count = 0;
+    nmp_preempt(&p.q, 901, n, &count);
+    CHECK(count == 0 && p.q.Count == 1 && p.q.PreemptPending);
+    fp_done(&p, &v);
+    CHECK(v.completed == 45 && v.last_preempt_fence == 901 && v.last_preempt_completed == 45);
+    CHECK(p.q.Count == 0 && !p.q.Running);
+    CHECK(nmp_push(&p.q, 47, p.ring.Built) == 0);
+    fp_drain(&p, &v);
+    CHECK(v.completed == 47 && p.ring.Done == p.ring.Built);
+
+    /* engine reset with a packet running: it is the aborted one, its work
+     * still finishes, its completion is never sent, and every operation
+     * recorded has run before the node goes on */
+    fp_begin(&p); fp_build(&p, 500); (void)fp_submit(&p, 48, 0);
+    fp_begin(&p); fp_build(&p, 70); (void)fp_submit(&p, 49, 0);
+    fp_begin(&p); fp_build(&p, 80); fp_build(&p, 90);      /* built, not yet submitted */
+    CHECK(fp_take(&p));
+    fence = fp_reset(&p, &v, 0);
+    CHECK(fence == 48 && p.q.LastAborted == 48 && p.q.LastCompleted == 48 && p.q.EngineResets == 1);
+    fp_done(&p, &v);                            /* the worker comes back: nothing said */
+    CHECK(v.completed == 48 && p.q.Completed == 44);
+    /* 49 comes back and completes with nothing left to do; the buffer being
+     * built is submitted later and finds its work done */
+    CHECK(nmp_push(&p.q, 50, p.ring.Built - 2) == 0);
+    (void)fp_submit(&p, 51, 0);
+    i = p.ops_node;
+    fp_drain(&p, &v);
+    CHECK(v.completed == 51 && p.ops_node == i);
+    for (i = 1; i <= p.ring.Built; i++)
+        CHECK(p.runs[nmp_ring_slot(i)] == 1);
+
+    /* engine reset, idle: LastAbortedFenceId is the last completed */
+    fence = fp_reset(&p, &v, 0);
+    CHECK(fence == 51);
+    /* adapter reset: the last submitted counts as completed */
+    fp_begin(&p); fp_build(&p, 5); (void)fp_submit(&p, 52, 0);
+    fp_begin(&p); fp_build(&p, 5); (void)fp_submit(&p, 53, 0);
+    CHECK(fp_take(&p));
+    fence = fp_reset(&p, &v, 1);
+    CHECK(fence == 52 && p.q.LastCompleted == 53 && p.q.AdapterResets == 1);
+    fp_done(&p, &v);
+    CHECK(v.completed == 53 && p.ring.Done == p.ring.Built);
+
+    /* a full queue refuses, a full ring runs everything synchronously */
+    for (i = 0; i < NMP_DEPTH; i++)
+        CHECK(nmp_push(&p.q, 100 + i, p.ring.Built) == 0);
+    CHECK(nmp_push(&p.q, 999, p.ring.Built) == -1 && p.q.Full == 1);
+    fp_drain(&p, &v);
+    CHECK(v.completed == 100 + NMP_DEPTH - 1);
+    i = p.ops_sync;
+    for (fence = 0; fence < NMP_RING + 3; fence++)
+        fp_build(&p, 1);
+    CHECK(p.ops_sync > i && nmp_ring_room(&p.ring));
+}
+
 /* rk_tsadcv2_code_to_temp with rk3588_code_table, as mainline computes it */
 static long mainline_code_to_temp(unsigned int code)
 {
@@ -875,11 +1150,12 @@ int main(void)
     test_status();
     test_heap();
     test_queue();
+    test_paging();
     test_temp();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;
     }
-    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue and the temperature OK\n");
+    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue, the paging node and the temperature OK\n");
     return 0;
 }
