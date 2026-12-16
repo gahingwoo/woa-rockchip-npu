@@ -1585,6 +1585,13 @@ NmMcdmInfo(
     Info->reset_strict = A->ResetStrict;
     Info->cancels = (unsigned int)A->Cancels;
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
+    /* a fresh reading, as Task Manager's would be */
+    (VOID)NmNpuTempDeciC(A);
+    Info->caps |= RKNPU_MCDM_CAP_TEMP;
+    Info->temp_mc = (int)A->TempLastMilliC;
+    Info->temp_code = (unsigned int)A->TempLastCode;
+    Info->temp_state = A->TsadcState;
+    Info->temp_reads = (unsigned int)A->TempReads;
     Info->heaps = (unsigned int)A->Heaps;
     Info->heap_kib = (unsigned int)A->HeapKib;
     Info->maps = (unsigned int)A->Maps;

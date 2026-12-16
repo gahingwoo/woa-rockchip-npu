@@ -55,6 +55,14 @@
 /* rknpu_mcdm_info.caps */
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
 #define RKNPU_MCDM_CAP_TDR      0x00000002u /* M2: the reset, preemption and fault counters are there */
+#define RKNPU_MCDM_CAP_TEMP     0x00000004u /* M2: the temperature fields are there */
+
+/* rknpu_mcdm_info.temp_state */
+#define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
+#define RKNPU_MCDM_TEMP_OK          1   /* the TSADC runs and is read */
+#define RKNPU_MCDM_TEMP_GATED       2   /* the CRU has the TSADC gated or in reset: never read */
+#define RKNPU_MCDM_TEMP_NOT_AUTO    3   /* the TSADC is not sampling (AUTO_EN 0) */
+#define RKNPU_MCDM_TEMP_NO_MAP      4   /* the page could not be mapped */
 
 /* MCDM_INFO, out (no input). The counters are the driver's since start.
  * The driver answers a buffer of at least RKNPU_MCDM_INFO_V1_SIZE bytes (the
@@ -62,6 +70,7 @@
  * RKNPU_MCDM_INFO_V2_SIZE (RKNPU_MCDM_CAP_TDR). */
 #define RKNPU_MCDM_INFO_V1_SIZE 176u
 #define RKNPU_MCDM_INFO_V2_SIZE 384u
+#define RKNPU_MCDM_INFO_V3_SIZE 400u    /* and the temperature (RKNPU_MCDM_CAP_TEMP) */
 typedef struct rknpu_mcdm_info {
     unsigned int version;               /* RKNPU_MCDM_VERSION */
     unsigned int caps;                  /* RKNPU_MCDM_CAP_* */
@@ -122,6 +131,11 @@ typedef struct rknpu_mcdm_info {
     unsigned int reset_strict;          /* ResetEngineStrict switch */
     unsigned int cancels;               /* CancelCommand that freed a job's slot */
     unsigned int paging_preempts;       /* preemption requests on the paging node */
+    /* RKNPU_MCDM_CAP_TEMP: the NPU's TSADC channel (6), read when asked */
+    int temp_mc;                        /* millidegrees C at the last reading; 0 with none */
+    unsigned int temp_code;             /* the raw data word */
+    unsigned int temp_state;            /* RKNPU_MCDM_TEMP_* */
+    unsigned int temp_reads;            /* readings so far (Task Manager's included) */
 } rknpu_mcdm_info;
 
 /* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */
@@ -271,7 +285,7 @@ RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wa
     o->fault_status = s->fault_status;
 }
 
-typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == RKNPU_MCDM_INFO_V2_SIZE ? 1 : -1];
+typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == RKNPU_MCDM_INFO_V3_SIZE ? 1 : -1];
 typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];

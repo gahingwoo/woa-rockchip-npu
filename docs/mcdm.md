@@ -50,6 +50,13 @@ its error, as at M1, unless `FaultReport` is 1. One process at a time.
 
 Both are read when the device starts.
 
+The NPU temperature is the TSADC's channel 6, which the firmware leaves
+sampling; the driver only reads it (`NpuTemp` 0 turns that off) and only
+if the CRU says the TSADC is clocked and out of reset. It goes to dxgkrnl
+as the adapter's temperature, which Task Manager shows on the NPU page.
+`npumcdmtest` and `npumcdmtest stats` print it both as dxgkrnl reports it
+and as the driver read it.
+
 ## What you need
 
 From one CI run of this repository's `mcdm-m2` branch (or `main` for M1):
@@ -175,6 +182,10 @@ PASS looks like:
   has successfully recovered") or none, but no bugcheck;
 - `RESULT: hang recovered by one engine reset on that core only`, then
   `RESULT: burn PASS`, and the engine graphs move again.
+
+Temperature: Task Manager's NPU 0 page should show a temperature close to
+the ACPI zone `\_SB.TZ06`, and `npumcdmtest stats` a line `temperature:
+dxgkrnl's ADAPTERPERFDATA ... Task Manager shows it`.
 
 Note `_DSM failed` and the last reset status: the `_DSM` reset runs here
 for the first time through dxgkrnl. Do not run `hang` more than 4 times a

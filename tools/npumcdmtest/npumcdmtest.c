@@ -124,6 +124,38 @@ static unsigned int mcdm_info(KMT_HANDLE adapter, rknpu_mcdm_info *mi)
     return !r && got >= RKNPU_MCDM_INFO_V1_SIZE ? got : 0;
 }
 
+/*
+ * The NPU temperature two ways: what dxgkrnl hands Task Manager
+ * (D3DKMTQueryAdapterInfo KMTQAITYPE_ADAPTERPERFDATA, 62: dxgkrnl asks the
+ * driver's QAI 25; D3DKMT_ADAPTER_PERFDATA, Temperature in deci-Celsius at
+ * offset 56) and the driver's own last TSADC reading (MCDM_INFO).
+ */
+#define KMTQAI_ADAPTERPERFDATA      62
+static void print_temp(KMT_HANDLE adapter, const rknpu_mcdm_info *mi, unsigned int got)
+{
+    static const char *states[] = { "off", "read", "gated or in reset (never read)", "not sampling",
+                                    "not mapped" };
+    KMT_QUERYADAPTERINFO q;
+    ULONGLONG pd[8];
+    ULONG dc;
+    LONG st;
+
+    memset(pd, 0, sizeof(pd));
+    memset(&q, 0, sizeof(q));
+    q.hAdapter = adapter;
+    q.Type = KMTQAI_ADAPTERPERFDATA;
+    q.pPrivateDriverData = pd;
+    q.PrivateDriverDataSize = sizeof(pd);
+    st = kmt.QueryAdapterInfo(&q);
+    memcpy(&dc, (const unsigned char *)pd + 56, sizeof(dc));
+    printf("  temperature: dxgkrnl's ADAPTERPERFDATA 0x%08lx: %lu (%.1f C), Task Manager shows %s\n",
+           (unsigned long)st, (unsigned long)dc, dc / 10.0, st >= 0 && dc / 10 != 0 ? "it" : "nothing");
+    if (got >= RKNPU_MCDM_INFO_V3_SIZE && (mi->caps & RKNPU_MCDM_CAP_TEMP))
+        printf("  temperature: the driver's TSADC channel 6: %s, code %u = %.1f C, %u readings\n",
+               mi->temp_state < sizeof(states) / sizeof(states[0]) ? states[mi->temp_state] : "?",
+               mi->temp_code, mi->temp_mc / 1000.0, mi->temp_reads);
+}
+
 /* The M2 counters are there. */
 static int mcdm_m2(const rknpu_mcdm_info *mi, unsigned int got)
 {
@@ -169,6 +201,7 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     printf("  adapter: ResetFromTimeout %u, RestartFromTimeout %u, cancels %u, paging-node preemptions %u; "
            "switches FaultReport %u, ResetEngineStrict %u\n", mi.adapter_resets, mi.adapter_restarts, mi.cancels,
            mi.paging_preempts, mi.fault_report, mi.reset_strict);
+    print_temp(adapter, &mi, got);
 }
 
 /* the NPU adapter: identity, a device, GET_INFO */

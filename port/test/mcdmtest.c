@@ -37,6 +37,7 @@
 #include "mcdm_heap.h"
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 #include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
+#include "nmtemp.h"         /* drivers/rknpumcdm: the TSADC code to a temperature */
 
 static int fails;
 
@@ -814,6 +815,59 @@ static void test_queue(void)
     CHECK(nm_slot_free(c.slots, NM_SLOTS, 0, gen) && !nm_slot_free(c.slots, NM_SLOTS, 0, gen));
 }
 
+/* ---- the NPU temperature (nmtemp.h) -------------------------------------- */
+
+/* rk_tsadcv2_code_to_temp with rk3588_code_table, as mainline computes it */
+static long mainline_code_to_temp(unsigned int code)
+{
+    static const struct { unsigned int code; long temp; } id[] = {
+        { 0, -40000 }, { 215, -40000 }, { 285, 25000 }, { 350, 85000 }, { 395, 125000 }, { 0x1FF, 125000 },
+    };
+    unsigned int low = 1, high = 5, mid = 3;
+    long num, denom;
+
+    while (low <= high) {
+        if (code <= id[mid].code && code > id[mid - 1].code)
+            break;
+        else if (code > id[mid].code)
+            low = mid + 1;
+        else
+            high = mid - 1;
+        mid = (low + high) / 2;
+    }
+    num = id[mid].temp - id[mid - 1].temp;
+    num *= labs((long)id[mid - 1].code - (long)code);
+    denom = labs((long)id[mid - 1].code - (long)id[mid].code);
+    return id[mid - 1].temp + num / denom;
+}
+
+static void test_temp(void)
+{
+    unsigned int code;
+    long mc;
+
+    CHECK(!nm_tsadc_to_millic(0, &mc) && mc == 0);
+    CHECK(!nm_tsadc_to_millic(214, &mc));
+    CHECK(!nm_tsadc_to_millic(0x200, &mc));           /* bits above 9: no reading */
+    CHECK(!nm_tsadc_to_millic(0xFFFFFFFFu, &mc));
+    CHECK(nm_tsadc_to_millic(215, &mc) && mc == -40000);
+    CHECK(nm_tsadc_to_millic(285, &mc) && mc == 25000);
+    CHECK(nm_tsadc_to_millic(350, &mc) && mc == 85000);
+    CHECK(nm_tsadc_to_millic(395, &mc) && mc == 125000);
+    CHECK(nm_tsadc_to_millic(0x1FF, &mc) && mc == 125000);
+    /* 308 K on the board's ACPI zones is about 35 C: code 296 */
+    CHECK(nm_tsadc_to_millic(296, &mc) && mc == 35153);
+    for (code = 216; code <= 0x1FF; code++) {
+        CHECK(nm_tsadc_to_millic(code, &mc) && mc == mainline_code_to_temp(code));
+        if (mc != mainline_code_to_temp(code))
+            break;
+    }
+    CHECK(nm_temp_deci_c(0, 50000) == 0);
+    CHECK(nm_temp_deci_c(1, 35153) == 352);
+    CHECK(nm_temp_deci_c(1, -40000) == 10);
+    CHECK(nm_temp_deci_c(1, 125000) == 1250);
+}
+
 int main(void)
 {
     test_job();
@@ -821,10 +875,11 @@ int main(void)
     test_status();
     test_heap();
     test_queue();
+    test_temp();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;
     }
-    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps and the M2 queue OK\n");
+    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue and the temperature OK\n");
     return 0;
 }

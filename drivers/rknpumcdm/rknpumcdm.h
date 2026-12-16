@@ -34,6 +34,7 @@
 #define NM_SLOT_CAS(p, n, o)    InterlockedCompareExchange((p), (n), (o))
 #define NM_SLOT_INC(p)          InterlockedIncrement(p)
 #include "nmqueue.h"
+#include "nmtemp.h"
 
 #define NM_TAG                  'MPNR'
 
@@ -174,6 +175,11 @@ struct _NM_ADAPTER {
     ULONG ResetStrict;      /* ResetEngineStrict: 1 fails ResetEngine when the _DSM reset fails */
     nmq_ops QOps;           /* the queue's way back into the driver (command.c NmQueueInit) */
     volatile LONG AdapterResets, AdapterRestarts, Cancels, PagingPreempts;
+    /* The NPU temperature (adapter.c, nmtemp.h): the TSADC page, read only */
+    ULONG NpuTemp;          /* NpuTemp: 1 (default) read the TSADC, 0 never */
+    PUCHAR TsadcVa;         /* mapped once the CRU says the TSADC runs */
+    ULONG TsadcState;       /* RKNPU_MCDM_TEMP_* */
+    volatile LONG TempReads, TempLastCode, TempLastMilliC;
 
     /* The paging node completes at once (command.c): its last fence, for
      * preemption and engine reset. The core nodes keep theirs in Node[]. */
@@ -197,6 +203,7 @@ struct _NM_ADAPTER {
 };
 
 /* adapter.c */
+ULONG NmNpuTempDeciC(_In_ NM_ADAPTER *A);
 VOID NmLog(_In_opt_ NM_ADAPTER *A, _In_ PCWSTR Name, _In_ ULONG Value);
 NTSTATUS NmSync(_In_ NM_ADAPTER *A, _In_ PKSYNCHRONIZE_ROUTINE Routine, _In_ PVOID Context);
 

@@ -250,6 +250,8 @@ NmReadKnobs(
     /* M2 (command.c, the TDR section) */
     A->FaultReport = NmQueryParam(A, L"FaultReport", 0) != 0;
     A->ResetStrict = NmQueryParam(A, L"ResetEngineStrict", 0) != 0;
+    A->NpuTemp = NmQueryParam(A, L"NpuTemp", 1) != 0;
+    NmLog(A, L"KnobNpuTemp", A->NpuTemp);
     NmLog(A, L"KnobFaultReport", A->FaultReport);
     NmLog(A, L"KnobResetEngineStrict", A->ResetStrict);
     NmLog(A, L"KnobEngineTypes", A->CoreEngineType[0] | A->CoreEngineType[1] << 8 | A->CoreEngineType[2] << 16);
@@ -388,6 +390,95 @@ NmUnmapHardware(
     }
 }
 
+/* ------------------------------------------------- the NPU temperature */
+
+/*
+ * The TSADC (nmtemp.h): the firmware's, read only. The CRU page is mapped
+ * for two reads and let go; the TSADC page stays mapped while the device
+ * runs, and only if its clocks are on, its resets released and it samples
+ * (AUTO_EN). Nothing here writes either block. PASSIVE_LEVEL.
+ */
+static VOID
+NmTsadcStart(
+    _In_ NM_ADAPTER *A
+    )
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR cru, ts;
+    ULONG gate, rst, autocon;
+
+    A->TsadcState = RKNPU_MCDM_TEMP_OFF;
+    if (!A->NpuTemp || A->TsadcVa != NULL)
+        return;
+    pa.QuadPart = NM_CRU_PA;
+    cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cru == NULL) {
+        A->TsadcState = RKNPU_MCDM_TEMP_NO_MAP;
+        return;
+    }
+    gate = READ_REGISTER_ULONG((PULONG)(cru + NM_CRU_CLKGATE_CON12));
+    rst = READ_REGISTER_ULONG((PULONG)(cru + NM_CRU_SOFTRST_CON12));
+    MmUnmapIoSpace(cru, PAGE_SIZE);
+    NmLog(A, L"TsadcCruGate", gate);
+    NmLog(A, L"TsadcCruReset", rst);
+    if ((gate & NM_CRU_TSADC_BITS) != 0 || (rst & NM_CRU_TSADC_BITS) != 0) {
+        A->TsadcState = RKNPU_MCDM_TEMP_GATED;
+        return;
+    }
+    pa.QuadPart = NM_TSADC_PA;
+    ts = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (ts == NULL) {
+        A->TsadcState = RKNPU_MCDM_TEMP_NO_MAP;
+        return;
+    }
+    autocon = READ_REGISTER_ULONG((PULONG)(ts + NM_TSADC_AUTO_CON));
+    NmLog(A, L"TsadcAutoCon", autocon);
+    if (!(autocon & 1u)) {
+        MmUnmapIoSpace(ts, PAGE_SIZE);
+        A->TsadcState = RKNPU_MCDM_TEMP_NOT_AUTO;
+        return;
+    }
+    A->TsadcVa = ts;
+    A->TsadcState = RKNPU_MCDM_TEMP_OK;
+    NmLog(A, L"TsadcNpuCode", READ_REGISTER_ULONG((PULONG)(ts + NM_TSADC_DATA(NM_TSADC_NPU_CHANNEL))));
+}
+
+static VOID
+NmTsadcStop(
+    _In_ NM_ADAPTER *A
+    )
+{
+    PUCHAR ts = A->TsadcVa;
+
+    A->TsadcVa = NULL;
+    if (A->TsadcState == RKNPU_MCDM_TEMP_OK)
+        A->TsadcState = RKNPU_MCDM_TEMP_OFF;
+    if (ts != NULL)
+        MmUnmapIoSpace(ts, PAGE_SIZE);
+}
+
+/* The NPU channel now, in deci-Celsius (DXGK_ADAPTER_PERFDATA.Temperature);
+ * 0 without a reading. Any IRQL up to DISPATCH_LEVEL. */
+ULONG
+NmNpuTempDeciC(
+    _In_ NM_ADAPTER *A
+    )
+{
+    PUCHAR ts = A->TsadcVa;
+    ULONG code;
+    long mc = 0;
+    int valid;
+
+    if (ts == NULL || !A->Started)
+        return 0;
+    code = READ_REGISTER_ULONG((PULONG)(ts + NM_TSADC_DATA(NM_TSADC_NPU_CHANNEL)));
+    valid = nm_tsadc_to_millic(code, &mc);
+    InterlockedIncrement(&A->TempReads);
+    InterlockedExchange(&A->TempLastCode, (LONG)code);
+    InterlockedExchange(&A->TempLastMilliC, valid ? (LONG)mc : 0);
+    return (ULONG)nm_temp_deci_c(valid, mc);
+}
+
 static NTSTATUS APIENTRY
 NmStartDevice(
     IN_CONST_PVOID Context,
@@ -429,6 +520,7 @@ NmStartDevice(
     NmLog(a, L"Dsu0Hz", c.dsu0_hz);
     a->NpuHz = clocks ? c.dsu0_hz : 0;
     NmLog(a, L"Core0Version", NpuRd(&a->Npu, NpuCoreBase(&a->Npu, 0) + PC_VERSION));
+    NmTsadcStart(a);
     a->Npu.InterruptsConnected = TRUE;
     a->Started = TRUE;
     /* the "RK3576 NPU" counter sets, as rknpu.sys registers them (perf.c) */
@@ -452,6 +544,7 @@ NmStopDevice(
     }
     NpuPerfUnregister();
     KeFlushQueuedDpcs();
+    NmTsadcStop(a);
     NmUnmapHardware(a);
     return STATUS_SUCCESS;
 }
@@ -469,6 +562,7 @@ NmRemoveDevice(
         (VOID)NmStopDevice(a);
     NpuPerfUnregister();
     KeFlushQueuedDpcs();
+    NmTsadcStop(a);
     NmUnmapHardware(a);
     NmFree(a);
     return STATUS_SUCCESS;
@@ -830,7 +924,8 @@ NmQuery3xCaps(
  * bytes for 24 (no MaxTransitionLatency) and 53 for 25, so at least those
  * are taken and at most what fits is written. 24's input is the physical
  * adapter in 31:16 and the node in 15:0; 25's the physical adapter.
- * The NPU clock is the firmware's (dsu0); no temperature, fan or power.
+ * The NPU clock is the firmware's (dsu0); the temperature is the TSADC's
+ * NPU channel (NmNpuTempDeciC); no fan or power.
  */
 #define NM_PERF_NODE_MIN        44u
 #define NM_PERF_ADAPTER_MIN     53u
@@ -882,6 +977,7 @@ NmPerfData(
         if (in != 0)
             return STATUS_INVALID_PARAMETER;
         RtlZeroMemory(&d, sizeof(d));
+        d.Temperature = NmNpuTempDeciC(A);     /* deci-Celsius; 0 hides the row */
         d.PowerStateOverride = A->Started ? 1 : 0;
         return NmPerfOut(Info, &d, sizeof(d), NM_PERF_ADAPTER_MIN);
     }
@@ -889,6 +985,10 @@ NmPerfData(
         DXGK_ADAPTER_PERFDATACAPS d;
 
         RtlZeroMemory(&d, sizeof(d));
+        if (A->TsadcVa != NULL) {
+            d.TemperatureWarning = NM_TEMP_WARNING_DC;
+            d.TemperatureMax = NM_TEMP_MAX_DC;
+        }
         return NmPerfOut(Info, &d, sizeof(d), NM_PERF_CAPS_MIN);
     }
     case DXGKQAITYPE_GPUVERSION: {
