@@ -12,25 +12,36 @@
 #   2  rk3588_gemm_test --i32 64 32, --i32 1024 256: every w = 1 row PASS;
 #      --i32 --tiled 2048 2048: every row PASS
 #   3  charsiu_ppl, Qwen3-0.6B-Q4_0 (md5 45f23a28...), long.txt, -n 64: the
-#      logits fnv64 is f0073e7c9771faf8 on the CPU and on the NPU (one core,
+#      logits fnv64 is 9363d6e93c06e3ac on the CPU and on the NPU (one core,
 #      token loop and --batch), the NPU arms with calls > 0 and 0 refused.
 #      -Cores 2 or 3 repeats the NPU arms on that many cores (charsiu's
 #      step 4, by hand on Linux).
+#
+# 9363d6e93c06e3ac is the CPU reference the board gives on Linux and on
+# Windows alike (charsiu's rk3588_day_one.sh still says f0073e7c9771faf8, its
+# desk simulator's). Runs under Windows PowerShell 5.1 and PowerShell 7: the
+# programs' output goes to the logs through .NET, not PowerShell's
+# redirection, which in 5.1 wraps stderr lines at the console width (100
+# columns) and broke the patterns below; and the script's folder is found
+# after param(), where 5.1 can leave $PSScriptRoot empty.
 #
 # Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0-only
 
 param(
     [Parameter(Mandatory = $true)][string]$Model,
-    [string]$Corpus = (Join-Path $PSScriptRoot 'long.txt'),
+    [string]$Corpus = '',
     [int]$Cores = 1,
-    [string]$Bin = $PSScriptRoot
+    [string]$Bin = ''
 )
 
 $ErrorActionPreference = 'Continue'
-$Want = 'f0073e7c9771faf8'       # charsiu's desk CPU reference (rk3588_day_one.sh)
+$Here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Bin) { $Bin = $Here }
+if (-not $Corpus) { $Corpus = Join-Path $Here 'long.txt' }
+$Want = '9363d6e93c06e3ac'       # the CPU reference, the same on the board under Linux and Windows
 $ModelMd5 = '45f23a28'
-$Log = Join-Path $PSScriptRoot ('log-rk3588-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$Log = Join-Path $Here ('log-rk3588-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force -Path $Log | Out-Null
 
 function Say([string]$t) { $t | Tee-Object -FilePath (Join-Path $Log 'summary.txt') -Append }
@@ -43,9 +54,36 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'CHARSIU_*' -and $_.Name -ne '
 }
 $env:CHARSIU_KV16 = '0'; $env:CHARSIU_ATTN_PV_FMA = '0'; $env:CHARSIU_NPU3588_LATTN = '0'
 
+# One argument as the C runtime splits a command line back into argv.
+function Quote-Arg([string]$s) {
+    if ($s -ne '' -and $s -notmatch '[\s"]') { return $s }
+    $r = '"'
+    $bs = 0
+    foreach ($ch in $s.ToCharArray()) {
+        if ($ch -eq [char]'\') { $bs++; continue }
+        if ($ch -eq [char]'"') { $r += ('\' * ($bs * 2 + 1)) + '"'; $bs = 0; continue }
+        $r += ('\' * $bs) + $ch
+        $bs = 0
+    }
+    return $r + ('\' * ($bs * 2)) + '"'
+}
+
+# The program's stdout, then its stderr, into $out, line for line (no
+# console-width wrapping, no "NativeCommandError" decoration); its exit code.
 function Run([string]$exe, [string[]]$a, [string]$out) {
-    & (Join-Path $Bin $exe) @a > $out 2>&1
-    return $LASTEXITCODE
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $Bin $exe
+    $psi.Arguments = (@($a) | ForEach-Object { Quote-Arg $_ }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = (Get-Location).Path
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $err = $p.StandardError.ReadToEndAsync()
+    $o = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    [System.IO.File]::WriteAllText($out, $o + $err.Result)
+    return $p.ExitCode
 }
 
 if (-not (Test-Path $Model)) { Stop-At 0 "no model at $Model" }
