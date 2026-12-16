@@ -178,6 +178,15 @@ struct _NM_ADAPTER {
     BOOLEAN UserAccess;     /* Device Parameters\UserAccess, as rknpu.sys reads it */
     LUID Luid;
 
+    /* A/B switches for dxgkrnl's running-time accounting, read once from
+     * Device Parameters when the adapter is added (adapter.c NmReadKnobs);
+     * the defaults are the behaviour before they existed. */
+    ULONG CoreEngineType[NM_CORE_NODES];    /* CoreEngineType, CoreNEngineType: DXGK_ENGINE_TYPE */
+    ULONG NodePerfData;     /* NodePerfData: 1 answers QAI 24 to 27, 0 STATUS_NOT_SUPPORTED */
+    ULONG NpuHz;            /* the NPU clock the firmware left (dsu0), 0 if not known */
+    volatile LONG PerfAsks[4];      /* QAI 24 to 27: how often dxgkrnl asked */
+    volatile LONG PerfStatus[4];    /* and the last answer */
+
     /* The paging node completes at once (command.c): its last fence, for
      * preemption and engine reset. The core nodes keep theirs in Node[]. */
     volatile LONG LastFence[NM_NODES];

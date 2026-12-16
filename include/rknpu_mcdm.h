@@ -55,7 +55,10 @@
 /* rknpu_mcdm_info.caps */
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
 
-/* MCDM_INFO, out (no input). The counters are the driver's since start. */
+/* MCDM_INFO, out (no input). The counters are the driver's since start.
+ * The driver answers a buffer of at least RKNPU_MCDM_INFO_V1_SIZE bytes (the
+ * structure up to empty_renders) with as much as fits. */
+#define RKNPU_MCDM_INFO_V1_SIZE 176u
 typedef struct rknpu_mcdm_info {
     unsigned int version;               /* RKNPU_MCDM_VERSION */
     unsigned int caps;                  /* RKNPU_MCDM_CAP_* */
@@ -88,6 +91,16 @@ typedef struct rknpu_mcdm_info {
     unsigned int last_priv_end;
     unsigned int last_priv_magic;
     unsigned int empty_renders[RKNPU_NUM_CORES];   /* renders with no command, so no job */
+    /* the driver's A/B switches as read at start (Device Parameters) */
+    unsigned int engine_type[RKNPU_NUM_CORES];     /* CoreEngineType: each core node's DXGK_ENGINE_TYPE */
+    unsigned int node_perf_data;        /* NodePerfData: 1 = QAI 24 to 27 answered */
+    unsigned int npu_hz;                /* what NODEPERFDATA reports as the clock */
+    /* dxgkrnl's performance queries, DXGKQAITYPE_NODEPERFDATA (24),
+     * ADAPTERPERFDATA (25), ADAPTERPERFDATA_CAPS (26), GPUVERSION (27):
+     * how often asked, and the last status (D3DKMTQueryStatistics NODE asks
+     * 24 and fails with what the driver answered) */
+    unsigned int perf_asks[4];
+    unsigned int perf_status[4];
 } rknpu_mcdm_info;
 
 /* MCDM_ALLOC, in: a heap's D3DKMT handle, as D3DKMTCreateAllocation2 gave it. */
@@ -237,7 +250,7 @@ RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wa
     o->fault_status = s->fault_status;
 }
 
-typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == 176 ? 1 : -1];
+typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == 228 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];

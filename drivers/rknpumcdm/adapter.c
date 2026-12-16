@@ -214,6 +214,43 @@ NmQueryParam(
     return NT_SUCCESS(NpuKeyQueryULong(A->Npu.CrumbKey, &n, &v)) ? v : Default;
 }
 
+/*
+ * The A/B switches (rknpumcdm.h), once, from Device Parameters. What they
+ * are for (docs/mcdm.md): dxgkrnl ran 52059 jobs per core through the core
+ * nodes on 26H2 (TaishanPi 4M, 2026-12-16) and Task Manager's NPU graph
+ * stayed flat, while D3DKMTQueryStatistics NODE came back
+ * STATUS_NOT_SUPPORTED for every node. dxgkrnl answers that query, from
+ * WDDM 2.4 on, through DXGKQAITYPE_NODEPERFDATA (maliwddm's
+ * docs/PERFDATA.md, read from dxgkrnl 22621 with its symbols), which this
+ * driver did not answer; maliwddm does, and its 3D engine moves in Task
+ * Manager. The engine type is the other difference from maliwddm.
+ *
+ *   CoreEngineType     DXGK_ENGINE_TYPE of every core node: 0 OTHER (the
+ *                      default), 1 3D, 2 VIDEO_DECODE, ... 9 VIDEO_CODEC
+ *   Core0EngineType .. Core2EngineType  the same for one core, over it.
+ *                      "Exactly one 3D engine per adapter" (Microsoft's
+ *                      DXGK_ENGINE_TYPE): 3D belongs on one core at most.
+ *   NodePerfData       1: answer QAI 24 to 27 (clock, no sensors); 0 (the
+ *                      default) STATUS_NOT_SUPPORTED, as before
+ */
+static VOID
+NmReadKnobs(
+    _In_ NM_ADAPTER *A
+    )
+{
+    ULONG all = NmQueryParam(A, L"CoreEngineType", DXGK_ENGINE_TYPE_OTHER), n;
+    static const PCWSTR names[NM_CORE_NODES] = { L"Core0EngineType", L"Core1EngineType", L"Core2EngineType" };
+
+    for (n = 0; n < NM_CORE_NODES; n++) {
+        ULONG t = NmQueryParam(A, names[n], all);
+
+        A->CoreEngineType[n] = t < DXGK_ENGINE_TYPE_MAX ? t : DXGK_ENGINE_TYPE_OTHER;
+    }
+    A->NodePerfData = NmQueryParam(A, L"NodePerfData", 0) == 1;
+    NmLog(A, L"KnobEngineTypes", A->CoreEngineType[0] | A->CoreEngineType[1] << 8 | A->CoreEngineType[2] << 16);
+    NmLog(A, L"KnobNodePerfData", A->NodePerfData);
+}
+
 static VOID
 NmFree(
     _In_ NM_ADAPTER *A
@@ -263,6 +300,7 @@ NmAddDevice(
     /* who may use the NPU: rknpu.sys's rule (driver.c NpuEvtDeviceAdd) */
     a->UserAccess = NmQueryParam(a, L"UserAccess", 0) == 1 && NmQueryParam(a, L"M6Iommu", 1) != 0 &&
                     NmQueryParam(a, L"M4AllowUnlisted", 0) != 1;
+    NmReadKnobs(a);
     NmLog(a, L"Build", NM_BUILD);
     NmLog(a, L"AddDevice", 1);
     *Context = a;
@@ -383,6 +421,7 @@ NmStartDevice(
     }
     NmLog(a, L"ClocksValid", clocks);
     NmLog(a, L"Dsu0Hz", c.dsu0_hz);
+    a->NpuHz = clocks ? c.dsu0_hz : 0;
     NmLog(a, L"Core0Version", NpuRd(&a->Npu, NpuCoreBase(&a->Npu, 0) + PC_VERSION));
     a->Npu.InterruptsConnected = TRUE;
     a->Started = TRUE;
@@ -776,6 +815,89 @@ NmQuery3xCaps(
     }
 }
 
+/*
+ * DXGKQAITYPE_NODEPERFDATA (24), ADAPTERPERFDATA (25), ADAPTERPERFDATA_CAPS
+ * (26), GPUVERSION (27), "optional" for an MCDM driver (Microsoft's MCDM
+ * KMD implementation guidelines), answered with NodePerfData 1 the way
+ * maliwddm answers them (adapter.c MwQueryPerfData, docs/PERFDATA.md):
+ * the structures are byte-packed (d3dkmdt.h), dxgkrnl 22621 passed 44
+ * bytes for 24 (no MaxTransitionLatency) and 53 for 25, so at least those
+ * are taken and at most what fits is written. 24's input is the physical
+ * adapter in 31:16 and the node in 15:0; 25's the physical adapter.
+ * The NPU clock is the firmware's (dsu0); no temperature, fan or power.
+ */
+#define NM_PERF_NODE_MIN        44u
+#define NM_PERF_ADAPTER_MIN     53u
+#define NM_PERF_CAPS_MIN        28u
+#define NM_PERF_VERSION_MIN     128u
+
+static NTSTATUS
+NmPerfOut(
+    _In_ const DXGKARG_QUERYADAPTERINFO *Info,
+    _In_reads_bytes_(Size) const VOID *Src,
+    _In_ ULONG Size,
+    _In_ ULONG Need
+    )
+{
+    if (Info->pOutputData == NULL || Info->OutputDataSize < Need)
+        return STATUS_BUFFER_TOO_SMALL;
+    RtlZeroMemory(Info->pOutputData, Info->OutputDataSize);
+    RtlCopyMemory(Info->pOutputData, Src, Info->OutputDataSize < Size ? Info->OutputDataSize : Size);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+NmPerfData(
+    _In_ NM_ADAPTER *A,
+    _In_ const DXGKARG_QUERYADAPTERINFO *Info
+    )
+{
+    ULONG in = 0;
+
+    if (!A->NodePerfData)
+        return STATUS_NOT_SUPPORTED;
+    if (Info->pInputData != NULL && Info->InputDataSize >= sizeof(ULONG))
+        in = *(const ULONG UNALIGNED *)Info->pInputData;
+    switch (Info->Type) {
+    case DXGKQAITYPE_NODEPERFDATA: {
+        DXGK_NODE_PERFDATA d;
+
+        if ((in >> 16) != 0 || (in & 0xFFFF) >= NM_NODES)
+            return STATUS_INVALID_PARAMETER;
+        RtlZeroMemory(&d, sizeof(d));
+        d.Frequency = A->NpuHz;
+        d.MaxFrequency = A->NpuHz;      /* this driver never changes it */
+        d.MaxFrequencyOC = A->NpuHz;
+        return NmPerfOut(Info, &d, sizeof(d), NM_PERF_NODE_MIN);
+    }
+    case DXGKQAITYPE_ADAPTERPERFDATA: {
+        DXGK_ADAPTER_PERFDATA d;
+
+        if (in != 0)
+            return STATUS_INVALID_PARAMETER;
+        RtlZeroMemory(&d, sizeof(d));
+        d.PowerStateOverride = A->Started ? 1 : 0;
+        return NmPerfOut(Info, &d, sizeof(d), NM_PERF_ADAPTER_MIN);
+    }
+    case DXGKQAITYPE_ADAPTERPERFDATA_CAPS: {
+        DXGK_ADAPTER_PERFDATACAPS d;
+
+        RtlZeroMemory(&d, sizeof(d));
+        return NmPerfOut(Info, &d, sizeof(d), NM_PERF_CAPS_MIN);
+    }
+    case DXGKQAITYPE_GPUVERSION: {
+        DXGK_GPUVERSION d;
+
+        RtlZeroMemory(&d, sizeof(d));
+        (VOID)RtlStringCbCopyW(d.BiosVersion, sizeof(d.BiosVersion), L"none (SoC NPU)");
+        (VOID)RtlStringCbCopyW(d.GpuArchitecture, sizeof(d.GpuArchitecture), L"RK3588 RKNPU");
+        return NmPerfOut(Info, &d, sizeof(d), NM_PERF_VERSION_MIN);
+    }
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+
 static NTSTATUS APIENTRY
 NmQueryAdapterInfo(
     IN_CONST_HANDLE hAdapter,
@@ -846,6 +968,14 @@ NmQueryAdapterInfo(
     case DXGKQAITYPE_HARDWARERESERVEDRANGES:
     case DXGKQAITYPE_HARDWARERESERVEDRANGES2:
         st = NmQuery3xCaps(Info);
+        break;
+    case DXGKQAITYPE_NODEPERFDATA:
+    case DXGKQAITYPE_ADAPTERPERFDATA:
+    case DXGKQAITYPE_ADAPTERPERFDATA_CAPS:
+    case DXGKQAITYPE_GPUVERSION:
+        st = NmPerfData(a, Info);
+        InterlockedIncrement(&a->PerfAsks[t - DXGKQAITYPE_NODEPERFDATA]);
+        InterlockedExchange(&a->PerfStatus[t - DXGKQAITYPE_NODEPERFDATA], (LONG)st);
         break;
     default:
         /* QUERYSEGMENT3, DISPLAY_DRIVERCAPS_EXTENSION and the other display

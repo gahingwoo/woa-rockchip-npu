@@ -133,6 +133,12 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     printf("  last submission's private data: %u bytes, this submission %u..%u, first word 0x%08x%s\n",
            mi.last_priv_size, mi.last_priv_start, mi.last_priv_end, mi.last_priv_magic,
            mi.last_priv_magic == 0x31504D4Eu ? " (a job)" : "");
+    printf("  switches (Device Parameters): CoreEngineType %u/%u/%u (0 OTHER, 1 3D, 6 COPY), NodePerfData %u, "
+           "NPU clock %u Hz\n", mi.engine_type[0], mi.engine_type[1], mi.engine_type[2], mi.node_perf_data,
+           mi.npu_hz);
+    printf("  dxgkrnl's perf queries: NODEPERFDATA %u asks (last 0x%08x), ADAPTERPERFDATA %u (0x%08x), "
+           "CAPS %u (0x%08x), GPUVERSION %u (0x%08x)\n", mi.perf_asks[0], mi.perf_status[0], mi.perf_asks[1],
+           mi.perf_status[1], mi.perf_asks[2], mi.perf_status[2], mi.perf_asks[3], mi.perf_status[3]);
 }
 
 /* the NPU adapter: identity, a device, GET_INFO */
@@ -277,9 +283,24 @@ static void dxcore_list(void)
  *   (RunningTime first for the node answers; NbSegments, NodeCount for the
  *   adapter), the query's node at 0x320. The buffer is 8-byte aligned: the
  *   first burn readout used a byte array and every query came back "not
- *   reported".
+ *   reported". win32u's NtGdiDdDDIQueryStatistics first, gdi32's
+ *   D3DKMTQueryStatistics if that fails.
  *   PDH: "\GPU Engine(*luid_<ours>*)\Running Time", every instance (one per
  *   process and engine), raw 100 ns counts: exactly Task Manager's source.
+ *
+ * Both are per process as well as per node, and a process's numbers exist
+ * only while it has a device on the adapter: charsiu opens and closes its
+ * device every round, so a snapshot before and after the burn (the first
+ * board readouts, 2026-12-16) saw this process with no device, PROCESS_NODE
+ * 0xC000000D and no instance for the core nodes. So the burn keeps a device
+ * of its own with a context on every core node for its whole length, and a
+ * thread samples everything once a second; each series adds up its rises,
+ * and a fall (an instance made again) counts from 0. A series first seen
+ * during the burn starts from 0.
+ *
+ * NODE and NODE2 ask the driver for DXGKQAITYPE_NODEPERFDATA (24) at WDDM
+ * 2.4 and up (maliwddm docs/PERFDATA.md): with rknpumcdm's NodePerfData 0
+ * they fail with STATUS_NOT_SUPPORTED, the driver's own answer.
  */
 #define KQS_SIZE            0x328
 #define KQS_ADAPTER         0
@@ -287,33 +308,52 @@ static void dxcore_list(void)
 #define KQS_PROCESS_NODE    6
 #define KQS_NODE2           18
 #define KQS_NODES           4
+#define KQS_TYPES           3
+#define PDH_SERIES          128
 
 static LUID burn_luid;     /* the adapter burn runs on (open_npu) */
+
+/* a counter that only rises, sampled: what it rose by */
+typedef struct {
+    LONGLONG last, total;
+    int seen;
+} KQS_ACC;
+
+static void acc_add(KQS_ACC *a, LONGLONG v, int baseline)
+{
+    if (!a->seen) {
+        a->seen = 1;
+        a->last = baseline ? v : 0;
+    }
+    a->total += v >= a->last ? v - a->last : v;
+    a->last = v;
+}
+
+typedef struct {
+    char name[200];
+    int node;
+    KQS_ACC acc;
+} PDH_SERIES_ACC;
 
 typedef struct {
     LONG st_adapter;
     ULONG segments, nodes;
-    LONG st[3][KQS_NODES];          /* NODE, NODE2, PROCESS_NODE */
-    LONGLONG run[3][KQS_NODES];
+    LONG st[KQS_TYPES][KQS_NODES];          /* NODE, NODE2, PROCESS_NODE: the last status */
+    LONG st_ok[KQS_TYPES][KQS_NODES];       /* the last success, if any */
+    KQS_ACC run[KQS_TYPES][KQS_NODES];
     int pdh_ok;
-    ULONG pdh_instances;
-    LONGLONG pdh_run[KQS_NODES];
+    ULONG pdh_instances, pdh_max_instances, nseries, samples;
+    PDH_SERIES_ACC series[PDH_SERIES];
+    HANDLE self;
+    int baseline;                           /* this sample sets the baseline */
 } KQS_SNAP;
 
-static LONG kqs(LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res)
+static LONG kqs_call(KMT_FN qs, LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res)
 {
-    static KMT_FN qs;
-    static int looked;
     ULONGLONG b[KQS_SIZE / 8];
     unsigned char *p = (unsigned char *)b;
     LONG st;
 
-    if (!looked) {
-        qs = kmt_resolve("QueryStatistics");
-        looked = 1;
-    }
-    if (!qs)
-        return (LONG)0xC0000002;    /* STATUS_NOT_IMPLEMENTED: no thunk */
     memset(b, 0, sizeof(b));
     *(UINT *)(p + 0) = type;
     memcpy(p + 4, &luid, sizeof(luid));
@@ -326,6 +366,27 @@ static LONG kqs(LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res
     }
     st = qs(b);
     memcpy(res, p + 0x18, 16);
+    return st;
+}
+
+static LONG kqs(LUID luid, UINT type, HANDLE process, ULONG node, ULONGLONG *res)
+{
+    static KMT_FN qw, qg;
+    static int looked;
+    LONG st = (LONG)0xC0000002;     /* STATUS_NOT_IMPLEMENTED: no thunk */
+
+    if (!looked) {
+        HMODULE w = LoadLibraryA("win32u.dll"), g = LoadLibraryA("gdi32.dll");
+
+        qw = w ? (KMT_FN)(void *)GetProcAddress(w, "NtGdiDdDDIQueryStatistics") : NULL;
+        qg = g ? (KMT_FN)(void *)GetProcAddress(g, "D3DKMTQueryStatistics") : NULL;
+        looked = 1;
+    }
+    res[0] = res[1] = 0;
+    if (qw)
+        st = kqs_call(qw, luid, type, process, node, res);
+    if (st < 0 && qg)
+        st = kqs_call(qg, luid, type, process, node, res);
     return st;
 }
 
@@ -343,19 +404,43 @@ typedef struct {
     DWORD MultiCount;
 } PDH_RAW_MIN;
 
-static void pdh_snap(LUID luid, KQS_SNAP *s)
+static PDH_SERIES_ACC *pdh_series(KQS_SNAP *s, const char *name, int node)
 {
-    HMODULE m = LoadLibraryA("pdh.dll");
-    PDH_OPEN open = m ? (PDH_OPEN)(void *)GetProcAddress(m, "PdhOpenQueryA") : NULL;
-    PDH_ADD add = m ? (PDH_ADD)(void *)GetProcAddress(m, "PdhAddEnglishCounterA") : NULL;
-    PDH_COLLECT collect = m ? (PDH_COLLECT)(void *)GetProcAddress(m, "PdhCollectQueryData") : NULL;
-    PDH_RAW raw = m ? (PDH_RAW)(void *)GetProcAddress(m, "PdhGetRawCounterValue") : NULL;
-    PDH_EXPAND expand = m ? (PDH_EXPAND)(void *)GetProcAddress(m, "PdhExpandWildCardPathA") : NULL;
-    PDH_CLOSE close = m ? (PDH_CLOSE)(void *)GetProcAddress(m, "PdhCloseQuery") : NULL;
+    ULONG i;
+
+    for (i = 0; i < s->nseries; i++)
+        if (!strcmp(s->series[i].name, name))
+            return &s->series[i];
+    if (s->nseries == PDH_SERIES)
+        return NULL;
+    memset(&s->series[s->nseries], 0, sizeof(s->series[0]));
+    snprintf(s->series[s->nseries].name, sizeof(s->series[0].name), "%s", name);
+    s->series[s->nseries].node = node;
+    return &s->series[s->nseries++];
+}
+
+static void pdh_sample(LUID luid, KQS_SNAP *s)
+{
+    static HMODULE m;
+    PDH_OPEN open;
+    PDH_ADD add;
+    PDH_COLLECT collect;
+    PDH_RAW raw;
+    PDH_EXPAND expand;
+    PDH_CLOSE close;
     char wild[160], *list, *e;
     DWORD len = 0;
     HANDLE q = NULL;
 
+    if (!m)
+        m = LoadLibraryA("pdh.dll");
+    open = m ? (PDH_OPEN)(void *)GetProcAddress(m, "PdhOpenQueryA") : NULL;
+    add = m ? (PDH_ADD)(void *)GetProcAddress(m, "PdhAddEnglishCounterA") : NULL;
+    collect = m ? (PDH_COLLECT)(void *)GetProcAddress(m, "PdhCollectQueryData") : NULL;
+    raw = m ? (PDH_RAW)(void *)GetProcAddress(m, "PdhGetRawCounterValue") : NULL;
+    expand = m ? (PDH_EXPAND)(void *)GetProcAddress(m, "PdhExpandWildCardPathA") : NULL;
+    close = m ? (PDH_CLOSE)(void *)GetProcAddress(m, "PdhCloseQuery") : NULL;
+    s->pdh_instances = 0;
     if (!open || !add || !collect || !raw || !expand || !close)
         return;
     snprintf(wild, sizeof(wild), "\\GPU Engine(*luid_0x%08lX_0x%08lX*)\\Running Time",
@@ -367,6 +452,7 @@ static void pdh_snap(LUID luid, KQS_SNAP *s)
         return;
     if (expand(NULL, wild, list, &len, 0) == 0 && open(NULL, 0, &q) == 0) {
         HANDLE c[64];
+        const char *path[64];
         int path_node[64];
         ULONG nc = 0, i;
 
@@ -374,19 +460,23 @@ static void pdh_snap(LUID luid, KQS_SNAP *s)
             const char *eng = strstr(e, "_eng_");
 
             path_node[nc] = eng ? atoi(eng + 5) : -1;
+            path[nc] = e;
             if (add(q, e, 0, &c[nc]) == 0)
                 nc++;
         }
         if (collect(q) == 0) {
             s->pdh_ok = 1;
             s->pdh_instances = nc;
+            if (nc > s->pdh_max_instances)
+                s->pdh_max_instances = nc;
             for (i = 0; i < nc; i++) {
                 PDH_RAW_MIN v;
                 DWORD type = 0;
+                PDH_SERIES_ACC *sa;
 
                 memset(&v, 0, sizeof(v));
-                if (raw(c[i], &type, &v) == 0 && path_node[i] >= 0 && path_node[i] < KQS_NODES)
-                    s->pdh_run[path_node[i]] += v.FirstValue;
+                if (raw(c[i], &type, &v) == 0 && (sa = pdh_series(s, path[i], path_node[i])) != NULL)
+                    acc_add(&sa->acc, v.FirstValue, s->baseline);
             }
         }
         close(q);
@@ -394,49 +484,148 @@ static void pdh_snap(LUID luid, KQS_SNAP *s)
     free(list);
 }
 
-static void kqs_snap(LUID luid, HANDLE self, KQS_SNAP *s)
+static void kqs_sample(LUID luid, KQS_SNAP *s)
 {
-    static const UINT types[3] = { KQS_NODE, KQS_NODE2, KQS_PROCESS_NODE };
+    static const UINT types[KQS_TYPES] = { KQS_NODE, KQS_NODE2, KQS_PROCESS_NODE };
     ULONGLONG r[2];
     ULONG t, n;
 
-    memset(s, 0, sizeof(*s));
     s->st_adapter = kqs(luid, KQS_ADAPTER, NULL, 0, r);
-    s->segments = (ULONG)r[0];
-    s->nodes = (ULONG)(r[0] >> 32);
-    for (t = 0; t < 3; t++)
+    if (s->st_adapter >= 0) {
+        s->segments = (ULONG)r[0];
+        s->nodes = (ULONG)(r[0] >> 32);
+    }
+    for (t = 0; t < KQS_TYPES; t++)
         for (n = 0; n < KQS_NODES; n++) {
-            s->st[t][n] = kqs(luid, types[t], t == 2 ? self : NULL, n, r);
-            s->run[t][n] = (LONGLONG)r[0];
+            s->st[t][n] = kqs(luid, types[t], t == 2 ? s->self : NULL, n, r);
+            if (s->st[t][n] >= 0) {
+                s->st_ok[t][n] = 1;
+                acc_add(&s->run[t][n], (LONGLONG)r[0], s->baseline);
+            }
         }
-    pdh_snap(luid, s);
+    pdh_sample(luid, s);
+    s->samples++;
+    s->baseline = 0;
 }
 
-static void kqs_print(const KQS_SNAP *a, const KQS_SNAP *b, double seconds)
+static void kqs_start(KQS_SNAP *s, HANDLE self)
 {
-    static const char *names[3] = { "NODE", "NODE2", "PROCESS_NODE" };
-    ULONG t, n;
+    memset(s, 0, sizeof(*s));
+    s->self = self;
+    s->baseline = 1;
+}
 
-    printf("dxgkrnl's running time%s (what Task Manager's engine graphs show):\n",
-           seconds > 0 ? " over the burn" : " since boot");
+/* the sampler thread: once a second until Stop is set */
+typedef struct {
+    KQS_SNAP *s;
+    HANDLE stop;
+} KQS_THREAD;
+
+static DWORD WINAPI kqs_thread(void *p)
+{
+    KQS_THREAD *t = (KQS_THREAD *)p;
+
+    while (WaitForSingleObject(t->stop, 1000) == WAIT_TIMEOUT)
+        kqs_sample(burn_luid, t->s);
+    return 0;
+}
+
+static void kqs_print(const KQS_SNAP *s, double seconds)
+{
+    static const char *names[KQS_TYPES] = { "NODE", "NODE2", "PROCESS_NODE" };
+    LONGLONG pdh[KQS_NODES];
+    ULONG t, n, i;
+
+    memset(pdh, 0, sizeof(pdh));
+    for (i = 0; i < s->nseries; i++)
+        if (s->series[i].node >= 0 && s->series[i].node < KQS_NODES)
+            pdh[s->series[i].node] += s->series[i].acc.total;
+    printf("dxgkrnl's running time%s, %lu samples (what Task Manager's engine graphs show):\n",
+           seconds > 0 ? " over the burn" : " since boot", s->samples);
     printf("  D3DKMTQueryStatistics ADAPTER: status 0x%08lx, %lu segments, %lu nodes\n",
-           (unsigned long)b->st_adapter, b->segments, b->nodes);
+           (unsigned long)s->st_adapter, s->segments, s->nodes);
     for (n = 0; n < KQS_NODES; n++) {
         printf("  node %lu:", n);
-        for (t = 0; t < 3; t++) {
-            if (a->st[t][n] < 0 || b->st[t][n] < 0)
-                printf(" %s 0x%08lx;", names[t], (unsigned long)b->st[t][n]);
+        for (t = 0; t < KQS_TYPES; t++) {
+            if (!s->st_ok[t][n])
+                printf(" %s 0x%08lx;", names[t], (unsigned long)s->st[t][n]);
             else
-                printf(" %s %.1f ms (%.1f%%);", names[t], (b->run[t][n] - a->run[t][n]) / 1e4,
-                       seconds > 0 ? (b->run[t][n] - a->run[t][n]) / 1e5 / seconds : 0.0);
+                printf(" %s %.1f ms (%.1f%%)%s;", names[t], s->run[t][n].total / 1e4,
+                       seconds > 0 ? s->run[t][n].total / 1e5 / seconds : 0.0,
+                       s->st[t][n] < 0 ? " then failing" : "");
         }
-        if (b->pdh_ok)
-            printf(" PDH %.1f ms", (b->pdh_run[n] - a->pdh_run[n]) / 1e4);
+        if (s->pdh_ok)
+            printf(" PDH %.1f ms (%.1f%%)", pdh[n] / 1e4, seconds > 0 ? pdh[n] / 1e5 / seconds : 0.0);
         printf("\n");
     }
-    printf("  PDH \\GPU Engine(*luid_0x%08lX_0x%08lX*): %s, %lu instances at the end\n",
-           (unsigned long)burn_luid.HighPart, burn_luid.LowPart, b->pdh_ok ? "read" : "not readable",
-           b->pdh_instances);
+    printf("  PDH \\GPU Engine(*luid_0x%08lX_0x%08lX*): %s, %lu instances at the end, %lu at most, %lu seen\n",
+           (unsigned long)burn_luid.HighPart, burn_luid.LowPart, s->pdh_ok ? "read" : "not readable",
+           s->pdh_instances, s->pdh_max_instances, s->nseries);
+    for (i = 0; i < s->nseries; i++) {
+        const char *inst = strchr(s->series[i].name, '(');
+
+        printf("    %.1f ms  %s\n", s->series[i].acc.total / 1e4, inst ? inst : s->series[i].name);
+    }
+}
+
+/*
+ * A device of this process with a context on each core node, for the
+ * burn's length: dxgkrnl keeps the process's statistics on the adapter
+ * only while it has a device there (see above). Nothing is submitted.
+ */
+typedef struct {
+    KMT_HANDLE device;
+    KMT_HANDLE ctx[KQS_NODES];
+} KEEPER;
+
+static void keeper_open(KMT_HANDLE adapter, unsigned int cores, KEEPER *k)
+{
+    KMT_CREATEDEVICE cd;
+    unsigned int n;
+    LONG st;
+
+    memset(k, 0, sizeof(*k));
+    memset(&cd, 0, sizeof(cd));
+    cd.u.hAdapter = adapter;
+    st = kmt.CreateDevice(&cd);
+    if (st < 0) {
+        printf("burn: no device of its own for the statistics (0x%08lx)\n", (unsigned long)st);
+        return;
+    }
+    k->device = cd.hDevice;
+    for (n = 0; n < cores && n < KQS_NODES && kmt.CreateContext; n++) {
+        KMT_CREATECONTEXT cc;
+
+        memset(&cc, 0, sizeof(cc));
+        cc.hDevice = k->device;
+        cc.NodeOrdinal = n;
+        cc.EngineAffinity = 1;
+        cc.ClientHint = KMT_CLIENTHINT_DX10;
+        st = kmt.CreateContext(&cc);
+        if (st >= 0)
+            k->ctx[n] = cc.hContext;
+        else
+            printf("burn: no statistics context on node %u (0x%08lx)\n", n, (unsigned long)st);
+    }
+}
+
+static void keeper_close(KEEPER *k)
+{
+    unsigned int n;
+
+    for (n = 0; n < KQS_NODES; n++)
+        if (k->ctx[n] && kmt.DestroyContext) {
+            KMT_DESTROYCONTEXT dc = { k->ctx[n] };
+
+            (void)kmt.DestroyContext(&dc);
+        }
+    if (k->device) {
+        KMT_DESTROYDEVICE dd;
+
+        dd.hDevice = k->device;
+        (void)kmt.DestroyDevice(&dd);
+    }
+    memset(k, 0, sizeof(*k));
 }
 
 static int burn(KMT_HANDLE adapter, int argc, char **argv)
@@ -444,8 +633,10 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
     unsigned int seconds = 30, ncores = 3, round = 0, bad = 0, c;
     rknpu_mcdm_info m0, m1, mp;
-    KQS_SNAP k0, k1;
-    HANDLE self;
+    static KQS_SNAP ks;
+    KQS_THREAD kt;
+    HANDLE self, sampler;
+    KEEPER keep;
     ULONGLONG t0, now;
     int i, bargc, rc;
 
@@ -481,7 +672,12 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     printf("burn: %u s of rk3588_gemm_bench --k %s --n %s --m %s --cores %s --reps %s (transport %s); watch "
            "Task Manager, NPU 0\n", seconds, k, n, m, cores, reps, getenv("CHARSIU_NPU_TRANSPORT"));
     self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
-    kqs_snap(burn_luid, self, &k0);
+    keeper_open(adapter, RKNPU_NUM_CORES, &keep);
+    kqs_start(&ks, self);
+    kqs_sample(burn_luid, &ks);
+    kt.s = &ks;
+    kt.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    sampler = kt.stop ? CreateThread(NULL, 0, kqs_thread, &kt, 0, NULL) : NULL;
     mp = m0;
     t0 = GetTickCount64();
     do {
@@ -511,13 +707,21 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         }
     } while (now - t0 < (ULONGLONG)seconds * 1000 && bad < 3);
 
+    if (sampler) {
+        SetEvent(kt.stop);
+        WaitForSingleObject(sampler, INFINITE);
+        CloseHandle(sampler);
+    }
+    if (kt.stop)
+        CloseHandle(kt.stop);
+    kqs_sample(burn_luid, &ks);
+    keeper_close(&keep);
     if (!mcdm_info(adapter, &m1)) {
         printf("FAIL: MCDM_INFO after the burn\n");
         return 2;
     }
     printf("burn: %u rounds in %.1f s, %u failed\n", round, (GetTickCount64() - t0) / 1000.0, bad);
-    kqs_snap(burn_luid, self, &k1);
-    kqs_print(&k0, &k1, (GetTickCount64() - t0) / 1000.0);
+    kqs_print(&ks, (GetTickCount64() - t0) / 1000.0);
     if (self)
         CloseHandle(self);
     print_mcdm_info(adapter);
@@ -583,15 +787,18 @@ int main(int argc, char **argv)
          * charsiu or of another tool in parallel: take two and subtract) */
         KMT_HANDLE a = open_npu();
         KMT_CLOSEADAPTER ca;
-        KQS_SNAP z, k;
+        static KQS_SNAP k;
 
         if (!a) {
             printf("RESULT: no rknpumcdm adapter by any method\n");
             return 1;
         }
-        memset(&z, 0, sizeof(z));
-        kqs_snap(burn_luid, NULL, &k);
-        kqs_print(&z, &k, 0);
+        /* totals since boot: every series counts from 0 */
+        kqs_start(&k, NULL);
+        k.baseline = 0;
+        kqs_sample(burn_luid, &k);
+        kqs_print(&k, 0);
+        print_mcdm_info(a);
         ca.hAdapter = a;
         (void)kmt.CloseAdapter(&ca);
         return k.st_adapter < 0 ? 2 : 0;

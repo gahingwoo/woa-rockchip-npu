@@ -202,6 +202,24 @@ timeout is still logged.
   was not 8-byte aligned. It now prints each query's status, the adapter
   query (segments, nodes) and the PDH `GPU Engine` counters Task Manager
   reads. `npumcdmtest stats` prints the same totals at any time.
+- Third run (6c8f446, 26H2): 52059 jobs a core, Task Manager flat, PDH
+  0 ms on the cores and 6.9 ms on the paging node, NODE and NODE2
+  `0xC00000BB`, PROCESS_NODE `0xC000000D`. dxgkrnl answers NODE (2.4 and
+  up) by asking the driver for `DXGKQAITYPE_NODEPERFDATA`, which
+  rknpumcdm did not answer: `0xC00000BB` is the driver's own answer
+  (`QAI_24` in the registry trace). The PDH and PROCESS_NODE readings
+  were taken when this process had no device on the adapter: charsiu
+  closes its device after every round. `burn` now keeps a device with a
+  context on each core and samples once a second. Two switches in
+  Device Parameters, read when the device starts:
+
+  | Value | Default | Meaning |
+  |---|---|---|
+  | `NodePerfData` | 0 | 1: answer QAI 24 to 27 (NPU clock, no sensors) |
+  | `CoreEngineType` | 0 | engine type of the core nodes: 0 OTHER, 1 3D, 6 COPY, ... |
+  | `Core0EngineType` .. `Core2EngineType` | `CoreEngineType` | the same for one core |
+
+  `npumcdmtest` prints them and how often dxgkrnl asked QAI 24 to 27.
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and

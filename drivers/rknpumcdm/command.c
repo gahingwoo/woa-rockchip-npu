@@ -1493,8 +1493,16 @@ NmMcdmInfo(
     Info->last_priv_start = (unsigned int)A->LastPrivStart;
     Info->last_priv_end = (unsigned int)A->LastPrivEnd;
     Info->last_priv_magic = (unsigned int)A->LastPrivMagic;
-    for (n = 0; n < NM_CORE_NODES; n++)
+    for (n = 0; n < NM_CORE_NODES; n++) {
         Info->empty_renders[n] = (unsigned int)A->Node[n].EmptyRenders;
+        Info->engine_type[n] = A->CoreEngineType[n];
+    }
+    Info->node_perf_data = A->NodePerfData;
+    Info->npu_hz = A->NpuHz;
+    for (n = 0; n < 4; n++) {
+        Info->perf_asks[n] = (unsigned int)A->PerfAsks[n];
+        Info->perf_status[n] = (unsigned int)A->PerfStatus[n];
+    }
 }
 
 NTSTATUS APIENTRY
@@ -1524,7 +1532,8 @@ NmCollectDbgInfo(
 
 /*
  * DXGK_ENGINE_TYPE has no NPU value: the cores are OTHER with names of
- * their own, and the paging node is a COPY engine (maliwddm command.c
+ * their own, unless CoreEngineType says otherwise (adapter.c NmReadKnobs),
+ * and the paging node is a COPY engine (maliwddm command.c
  * MwGetNodeMetadata: the ordinal carries the physical adapter in its top
  * 16 bits).
  */
@@ -1535,9 +1544,9 @@ NmGetNodeMetadata(
     DXGKARG_GETNODEMETADATA *Arg
     )
 {
+    NM_ADAPTER *a = (NM_ADAPTER *)hAdapter;
     UINT node = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
 
-    UNREFERENCED_PARAMETER(hAdapter);
     if (DXGKNODEMETADATA_GETPHYSICALADAPTERINDEX(NodeOrdinal) != 0 || node >= NM_NODES)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(Arg, sizeof(*Arg));
@@ -1547,7 +1556,7 @@ NmGetNodeMetadata(
         (VOID)RtlStringCbCopyW(Arg->FriendlyName, sizeof(Arg->FriendlyName), L"RK3588 NPU paging");
         return STATUS_SUCCESS;
     }
-    Arg->EngineType = DXGK_ENGINE_TYPE_OTHER;
+    Arg->EngineType = (DXGK_ENGINE_TYPE)a->CoreEngineType[node];
     (VOID)RtlStringCbPrintfW(Arg->FriendlyName, sizeof(Arg->FriendlyName), L"RK3588 NPU core %u", node);
     return STATUS_SUCCESS;
 }

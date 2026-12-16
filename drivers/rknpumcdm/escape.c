@@ -79,10 +79,15 @@ NmMcdmIoctl(
 {
     *Info = 0;
     if (Code == IOCTL_RKNPU_MCDM_INFO) {
-        if (Req->Out == NULL || Req->OutLen < sizeof(rknpu_mcdm_info))
+        rknpu_mcdm_info mi;
+
+        /* a caller built before the A/B switches asks for the first
+         * RKNPU_MCDM_INFO_V1_SIZE bytes and gets them */
+        if (Req->Out == NULL || Req->OutLen < RKNPU_MCDM_INFO_V1_SIZE)
             return STATUS_BUFFER_TOO_SMALL;
-        NmMcdmInfo(A, (rknpu_mcdm_info *)Req->Out);
-        *Info = sizeof(rknpu_mcdm_info);
+        NmMcdmInfo(A, &mi);
+        *Info = Req->OutLen < sizeof(mi) ? Req->OutLen : sizeof(mi);
+        RtlCopyMemory(Req->Out, &mi, *Info);
         return STATUS_SUCCESS;
     } else {
         rknpu_mcdm_alloc_in in;
