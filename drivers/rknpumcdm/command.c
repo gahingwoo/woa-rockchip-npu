@@ -1122,6 +1122,8 @@ NmNodeResetIfOwed(
     }
 }
 
+static ULONG NmQpcToUs(_In_ NM_ADAPTER *A, _In_ LONGLONG Ticks);
+
 /*
  * One job: the command buffer holds an rknpu_mcdm_job. Its streams are
  * copied into a free slot of the context and checked there under the
@@ -1147,6 +1149,7 @@ NmRender(
     ULONG len, slot = 0, gen = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
     NM_NODE *q;
     NTSTATUS status;
+    LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart, t1;
     int why;
 
     if (Arg->pDmaBuffer == NULL || Arg->DmaSize < sizeof(ULONG))
@@ -1244,6 +1247,11 @@ NmRender(
     rec.Ctx = ctx;
     rec.StatusAlloc = sal;
     RtlCopyMemory(rec.Tasks, job.tasks, job.task_count * sizeof(rknpu_task));
+    /* M3: the render's own time and its end, for the job's status
+     * (render_us, sched_us): where a job's time goes before it runs */
+    t1 = KeQueryPerformanceCounter(NULL).QuadPart;
+    rec.RenderQpc = t1;
+    rec.RenderUs = NmQpcToUs(a, t1 - t0);
     /* the record at the cursor, and the cursor past it: what dxgkrnl
      * hands SubmitCommand is the extent the render advanced (nmpriv.h) */
     (VOID)nm_priv_put(&Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize, &rec);
@@ -1266,7 +1274,7 @@ NmPatch(
 
 /* --------------------------------------------------------- the queues */
 
-static __forceinline ULONG
+static ULONG
 NmQpcToUs(
     _In_ NM_ADAPTER *A,
     _In_ LONGLONG Ticks
@@ -1309,6 +1317,8 @@ NmWriteStatus(
     s.fault_status = J->FaultStatus;
     s.fence = Qj->Fence;
     s.queue_us = NmQpcToUs(A, Qj->StartQpc - Qj->SubmitQpc);
+    s.render_us = Qj->RenderUs;
+    s.sched_us = Qj->RenderQpc ? NmQpcToUs(A, Qj->SubmitQpc - Qj->RenderQpc) : 0;
     NpuDevCopy(Qj->StatusKva + 8, (const UCHAR *)&s + 8, sizeof(s) - 8, FALSE);
     KeMemoryBarrier();
     *(volatile ULONG64 *)Qj->StatusKva = s.seq;
@@ -1646,6 +1656,8 @@ NmSubmitCommand(
         qj.SlotGen = priv->SlotGen;
         qj.Ctx = priv->Ctx;
         qj.Seq = priv->Seq;
+        qj.RenderQpc = priv->RenderQpc;
+        qj.RenderUs = priv->RenderUs;
         /* the heap is in this DMA buffer's list, so VidMm has it mapped now
          * and until the completion: its view stands still meanwhile */
         if (priv->StatusAlloc != NULL && ((NM_ALLOCATION *)priv->StatusAlloc)->Bo.Kva != NULL)
@@ -2088,7 +2100,7 @@ NmMcdmInfo(
     Info->cancels = (unsigned int)A->Cancels;
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
     /* the paging node's work (nmpage.h) */
-    Info->caps |= RKNPU_MCDM_CAP_PAGING;
+    Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;
     Info->paging_ops_node = (unsigned int)A->PageOpsNode;

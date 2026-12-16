@@ -57,6 +57,7 @@
 #define RKNPU_MCDM_CAP_TDR      0x00000002u /* M2: the reset, preemption and fault counters are there */
 #define RKNPU_MCDM_CAP_TEMP     0x00000004u /* M2: the temperature fields are there */
 #define RKNPU_MCDM_CAP_PAGING   0x00000008u /* the paging node's fields are there (RKNPU_MCDM_INFO_V4_SIZE) */
+#define RKNPU_MCDM_CAP_STAGES   0x00000010u /* M3: rknpu_mcdm_status has render_us and sched_us */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -288,7 +289,10 @@ typedef struct rknpu_mcdm_status {
     unsigned int fault_status;
     unsigned int fence;                 /* dxgkrnl's submission fence */
     unsigned int queue_us;              /* DxgkDdiSubmitCommand to the first OPERATION_ENABLE */
-    unsigned int reserved[2];
+    /* M3 (RKNPU_MCDM_CAP_STAGES; 0 from older drivers) */
+    unsigned int render_us;             /* DxgkDdiRender's own time: the job check and stream copy */
+    unsigned int sched_us;              /* DxgkDdiRender's return to DxgkDdiSubmitCommand: dxgkrnl's
+                                         * scheduler */
 } rknpu_mcdm_status;
 
 /* The status as SUBMIT and WAIT would have said it (for device_rknpu.c). */

@@ -63,10 +63,11 @@ typedef struct nmq_job {
     unsigned int CbufKey;
     unsigned int Slot;
     unsigned int SlotGen;       /* the slot's generation when the render took it */
-    unsigned int Pad;
+    unsigned int RenderUs;      /* M3: DxgkDdiRender's own time (rknpu_mcdm_status.render_us) */
     void *Ctx;                  /* NM_CONTEXT */
     unsigned char *StatusKva;   /* 0: no status to write */
     unsigned long long Seq;
+    long long RenderQpc;        /* M3: DxgkDdiRender's return; 0 for an empty entry */
     long long SubmitQpc;
     long long StartQpc;
     rknpu_task Tasks[RKNPU_MAX_TASKS];

@@ -41,8 +41,9 @@ typedef struct _NM_DMA_PRIV {
     unsigned int CbufKey;
     unsigned int StatusOff;     /* into StatusAlloc */
     unsigned int SlotGen;       /* the slot's generation (nmqueue.h nm_slot_free) */
-    unsigned int Reserved;
+    unsigned int RenderUs;      /* M3: DxgkDdiRender's own time for this job */
     unsigned long long Seq;     /* the caller's */
+    long long RenderQpc;        /* M3: when DxgkDdiRender returned it (QPC) */
     void *Ctx;                  /* NM_CONTEXT */
     void *StatusAlloc;          /* NM_ALLOCATION: a heap of this DMA buffer's allocation list */
     rknpu_task Tasks[RKNPU_MAX_TASKS];  /* pointing at the slot's copies */
