@@ -2148,3 +2148,167 @@ NpuM3FreeAll(
     for (n = 0; n < NpuCores(Ctx); n++)
         NpuArenaFree(Ctx, n);
 }
+
+#ifdef RKNPU_MCDM
+/* ------------------------------------------- rknpumcdm M1: dxgkrnl jobs */
+
+/*
+ * rknpumcdm runs jobs that dxgkrnl schedules (drivers/rknpumcdm/command.c,
+ * include/rknpu_mcdm.h) on the same cores, with the same job record, as the
+ * escaped SUBMIT. These are the pieces of SUBMIT and WAIT it needs, apart:
+ * the stream copy and check into memory of the caller's choosing (one slot
+ * of the job's context instead of the core's arena), the start with the
+ * interrupt lock held, the stop, and the core reset. rknpu.sys never builds
+ * this block.
+ */
+
+/*
+ * NpuCopyStreamsLocked, into Dst (DstDma for the NPU, DstBytes long)
+ * instead of the core's arena, checked in Shadow (cached, the driver's
+ * own, at least DstBytes). Tasks are rewritten to point at the copies.
+ * BoLock held, PASSIVE_LEVEL.
+ */
+NTSTATUS
+NpuMcdmCopyStreamsLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ NPU_OWNER Owner,
+    _In_ ULONG N,
+    _Inout_updates_(Count) rknpu_task *Tasks,
+    _In_ ULONG Count,
+    _Out_writes_bytes_(DstBytes) PUCHAR Dst,
+    _In_ ULONG DstDma,
+    _In_ ULONG DstBytes,
+    _Out_writes_bytes_(DstBytes) PUCHAR Shadow,
+    _Out_ ULONG *Key
+    )
+{
+    BO_LOOKUP l;
+    ULONG i, at = 0;
+    NTSTATUS status;
+
+    l.Ctx = Ctx;
+    l.Owner = Owner;
+    l.Last = NULL;
+    *Key = RKNPU_RC_CBUF_ANY;
+    for (i = 0; i < Count; i++) {
+        rknpu_task *t = &Tasks[i];
+        ULONG fetched = ((t->regcmd_count + 1) / 2) * 2, bytes = fetched * 8;
+        PNPU_BO bo = BoFindRangeLocked(Ctx, Owner, t->regcmd, bytes);
+
+        if (!bo || !bo->Kva)
+            return STATUS_INVALID_PARAMETER;
+        if (bytes > DstBytes - at)
+            return STATUS_INVALID_BUFFER_SIZE;
+        if (bo->Cached) {
+            RtlCopyMemory(Shadow + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes);
+        } else {
+            /* A heap's kernel view is asked for write-combined; should
+             * Windows have made it cached, no line of an earlier read may
+             * stand in for what the caller wrote since (no-op otherwise:
+             * the kernel never dirties these lines). */
+            RknpuDcCleanInvalidate((PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes);
+            NpuDevCopy(Shadow + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes, TRUE);
+        }
+        status = NpuCheckEntriesLocked(Ctx, &l, (const ULONGLONG *)(Shadow + at), fetched, t->regcmd, N);
+        if (!NT_SUCCESS(status))
+            return status;
+        *Key = rknpu_rc_cbuf_merge(*Key, rknpu_rc_cbuf_key((const unsigned long long *)(Shadow + at), fetched),
+                                   i == 0);
+        t->regcmd = DstDma + at;
+        at += bytes;
+    }
+    NpuDevCopy(Dst, Shadow, at, FALSE);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Start a job of copied streams on core N: SUBMIT's bookkeeping and start,
+ * minus its locks. The core's interrupt lock held (any IRQL up to the
+ * ISR's); the caller has made sure the core has no job (JobActive). The
+ * previous job goes into the history as SUBMIT puts it there; a WAIT
+ * reading the history under JobLock at that moment can see a torn record,
+ * which only an escaped job of the same core racing a dxgkrnl one could
+ * meet (charsiu takes one transport for the whole process). The sequence
+ * number has bit 63 set, so no escaped WAIT matches it.
+ */
+VOID
+NpuMcdmJobStartLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N,
+    _In_reads_(Count) const rknpu_task *Tasks,
+    _In_ ULONG Count,
+    _In_ NPU_OWNER Owner,
+    _In_ ULONG CbufKey,
+    _In_ ULONGLONG Seq,
+    _In_ LONGLONG SubmitQpc
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+    CORE_JOB *j = &core->Job;
+
+    NpuRecordLocked(Ctx, N);
+    RtlZeroMemory(j, sizeof(*j));
+    j->Seq = Seq | (1ull << 63);
+    j->Owner = Owner;
+    j->TaskCount = Count;
+    j->NoCrumbs = TRUE;
+    j->Copied = TRUE;
+    j->CbufKey = CbufKey;
+    RtlCopyMemory(j->Tasks, Tasks, Count * sizeof(rknpu_task));
+    InterlockedIncrement(&core->JobsSubmitted);
+    /* the copies (write-combined) are in memory before OPERATION_ENABLE */
+    KeMemoryBarrier();
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#endif
+    j->InFlight = TRUE;
+    j->T0 = KeQueryPerformanceCounter(NULL);
+    NpuPerfJobStartLocked(Ctx, N, SubmitQpc);
+    NpuHwSubmit(Ctx, N);
+}
+
+/*
+ * Stop core N's job where it is (an engine reset), as a WAIT timeout does,
+ * without the DPC flush. The core's interrupt lock held. TRUE if a job was
+ * running.
+ */
+BOOLEAN
+NpuMcdmJobStopLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    CORE_JOB *j = &Ctx->Core[N].Job;
+    ULONG base = NpuCoreBase(Ctx, N);
+
+    if (!j->InFlight)
+        return FALSE;
+    j->RawStatus = NpuRd(Ctx, base + PC_INTERRUPT_RAW_STATUS);
+    j->TaskStatus = NpuRd(Ctx, base + PC_TASK_STATUS);
+    NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
+    NpuWr(Ctx, base + PC_OPERATION_ENABLE, 0);
+    NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
+    j->InFlight = FALSE;
+    j->CompletePending = FALSE;
+    j->Result = RKNPU_JOB_TIMEOUT;
+    j->T1 = KeQueryPerformanceCounter(NULL);
+    NpuPerfJobEndLocked(Ctx, N);
+    return TRUE;
+}
+
+/* The _DSM core reset of a stopped core, under JobLock. PASSIVE_LEVEL. */
+NTSTATUS
+NpuMcdmResetCore(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    ULONG ret = 0, ver = 0;
+    NTSTATUS status;
+
+    NpuLockAcquire(Ctx->JobLock);
+    status = NpuResetCore(Ctx, N, 0, &ret, &ver);
+    NpuLockRelease(Ctx->JobLock);
+    return status;
+}
+#endif /* RKNPU_MCDM */

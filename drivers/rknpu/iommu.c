@@ -604,3 +604,161 @@ NpuMmuIsr(
     }
     return ours;
 }
+
+#ifdef RKNPU_MCDM
+/* ----------------------------- rknpumcdm M1: heaps at fixed addresses */
+
+/*
+ * An rknpumcdm heap (include/rknpu_mcdm.h) gets its NPU address when it is
+ * made, and its pages only when VidMm maps it into the aperture: they come
+ * and go (eviction) while the address stays. So the IOVA range is reserved
+ * apart from the mapping, with the same chunk rounding and spare page as
+ * NpuMmuMapLocked; the chunk table names the heap only while it is mapped,
+ * so a stream naming an unmapped heap fails SUBMIT's address check. BoLock
+ * held for all four. rknpu.sys never builds this block.
+ */
+static __forceinline ULONG
+MmuChunksFor(
+    _In_ SIZE_T Size
+    )
+{
+    return (ULONG)((Size + PAGE_SIZE + ((1u << NPU_IOVA_CHUNK_SHIFT) - 1)) >> NPU_IOVA_CHUNK_SHIFT);
+}
+
+NTSTATUS
+NpuMmuReserveLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ SIZE_T Size,
+    _Out_ ULONG *Iova
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    ULONG chunks, first;
+
+    *Iova = 0;
+    if (!m->On || !m->Dt || Size == 0 || (Size & (PAGE_SIZE - 1)))
+        return STATUS_INVALID_DEVICE_STATE;
+    chunks = MmuChunksFor(Size);
+    first = RtlFindClearBitsAndSet(&m->Chunks, chunks, m->Hint);
+    if (first == 0xFFFFFFFF)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    m->ChunksUsed += chunks;
+    m->Hint = first + chunks;
+    if (m->Hint >= NPU_IOVA_CHUNKS - 1)
+        m->Hint = NPU_IOVA_FIRST_CHUNK;
+    *Iova = first << NPU_IOVA_CHUNK_SHIFT;
+    return STATUS_SUCCESS;
+}
+
+/* Every PTE of [Iova, Iova + Pages) to 0, and the TLBs told. */
+static VOID
+MmuClearPtes(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Iova,
+    _In_ ULONG Pages
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    ULONG p, n, i;
+
+    for (p = 0; p < Pages; p++) {
+        ULONG a = Iova + p * PAGE_SIZE;
+
+        if (m->Pt[a >> 22])
+            m->Pt[a >> 22][(a >> 12) & 0x3FF] = 0;
+    }
+    TableBarrier();
+    if (Pages <= 256) {
+        ZapLines(Ctx, Iova, Pages);
+        return;
+    }
+    /* a heap is up to 65536 pages: zap whole TLBs, not one line a page */
+    if (!NpuSafeToRead(Ctx))
+        return;
+    for (n = 0; n < NpuCores(Ctx); n++)
+        for (i = 0; i < NpuMmuCount(Ctx, n); i++)
+            if (MmuRd(Ctx, n, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING)
+                MmuWr(Ctx, n, i, RK_MMU_COMMAND, RK_MMU_CMD_ZAP_CACHE);
+}
+
+/*
+ * Map Pages pages (Pfn) at the reserved Iova (ReservedSize long) and enter
+ * Bo as the owner of every reserved chunk. A page above 40 bits fails the
+ * whole map, which then leaves nothing behind.
+ */
+NTSTATUS
+NpuMmuMapAtLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Iova,
+    _In_ SIZE_T ReservedSize,
+    _In_reads_(Pages) const PFN_NUMBER *Pfn,
+    _In_ ULONG Pages,
+    _In_ BOOLEAN Writable,
+    _In_ PNPU_BO Bo
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    ULONG p, first = Iova >> NPU_IOVA_CHUNK_SHIFT, chunks = MmuChunksFor(ReservedSize);
+
+    if (!m->On || !m->Dt || Iova == 0 || Pages == 0 || ((SIZE_T)Pages << PAGE_SHIFT) > ReservedSize)
+        return STATUS_INVALID_PARAMETER;
+    for (p = 0; p < Pages; p++) {
+        ULONG a = Iova + p * PAGE_SIZE;
+        PULONG pt = PtGetLocked(m, a);
+        ULONGLONG pa = (ULONGLONG)Pfn[p] << PAGE_SHIFT;
+
+        if (!pt || pa > PHYS_40BIT) {
+            MmuClearPtes(Ctx, Iova, p);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        pt[(a >> 12) & 0x3FF] = MkPteV2(pa, Writable);
+    }
+    TableBarrier();
+    for (p = 0; p < chunks; p++)
+        m->ChunkOwner[first + p] = Bo;
+    /* rk_iommu_map_iova(): a stale line can only hold the first or last page */
+    ZapLines(Ctx, Iova, 1);
+    if (Pages > 1)
+        ZapLines(Ctx, Iova + (Pages - 1) * PAGE_SIZE, 1);
+    return STATUS_SUCCESS;
+}
+
+/* Undo NpuMmuMapAtLocked: the range stays reserved. Nothing may be using it. */
+VOID
+NpuMmuClearLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Iova,
+    _In_ SIZE_T ReservedSize,
+    _In_ ULONG Pages
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    ULONG p, first = Iova >> NPU_IOVA_CHUNK_SHIFT, chunks = MmuChunksFor(ReservedSize);
+
+    if (!m->On || !m->Dt || Iova == 0)
+        return;
+    for (p = 0; p < chunks; p++)
+        m->ChunkOwner[first + p] = NULL;
+    if (Pages)
+        MmuClearPtes(Ctx, Iova, Pages);
+}
+
+/* Give a reserved range back (cleared first if still mapped). */
+VOID
+NpuMmuReleaseLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Iova,
+    _In_ SIZE_T ReservedSize,
+    _In_ ULONG MappedPages
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    ULONG chunks = MmuChunksFor(ReservedSize);
+
+    if (!m->On || !m->Dt || Iova == 0)
+        return;
+    NpuMmuClearLocked(Ctx, Iova, ReservedSize, MappedPages);
+    RtlClearBits(&m->Chunks, Iova >> NPU_IOVA_CHUNK_SHIFT, chunks);
+    m->ChunksUsed -= chunks;
+}
+#endif /* RKNPU_MCDM */

@@ -496,6 +496,27 @@ NTSTATUS NpuMmuEnsureLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 VOID NpuMmuDisableLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 BOOLEAN NpuMmuIsr(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 
+#ifdef RKNPU_MCDM
+/* rknpumcdm M1 (include/rknpu_mcdm.h): heaps at fixed NPU addresses
+ * (iommu.c) and jobs dxgkrnl schedules (m3.c). Not in rknpu.sys. */
+NTSTATUS NpuMmuReserveLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ SIZE_T Size, _Out_ ULONG *Iova);
+NTSTATUS NpuMmuMapAtLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T ReservedSize,
+                           _In_reads_(Pages) const PFN_NUMBER *Pfn, _In_ ULONG Pages, _In_ BOOLEAN Writable,
+                           _In_ PNPU_BO Bo);
+VOID NpuMmuClearLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T ReservedSize, _In_ ULONG Pages);
+VOID NpuMmuReleaseLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T ReservedSize,
+                         _In_ ULONG MappedPages);
+NTSTATUS NpuMcdmCopyStreamsLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER Owner, _In_ ULONG N,
+                                  _Inout_updates_(Count) rknpu_task *Tasks, _In_ ULONG Count,
+                                  _Out_writes_bytes_(DstBytes) PUCHAR Dst, _In_ ULONG DstDma, _In_ ULONG DstBytes,
+                                  _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _Out_ ULONG *Key);
+VOID NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
+                           _In_ ULONG Count, _In_ NPU_OWNER Owner, _In_ ULONG CbufKey, _In_ ULONGLONG Seq,
+                           _In_ LONGLONG SubmitQpc);
+BOOLEAN NpuMcdmJobStopLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+#endif
+
 /* cache.asm (M6): data cache maintenance by VA to the point of coherency, then DSB SY */
 VOID RknpuDcClean(_In_ PVOID Va, _In_ SIZE_T Length);
 VOID RknpuDcCleanInvalidate(_In_ PVOID Va, _In_ SIZE_T Length);
