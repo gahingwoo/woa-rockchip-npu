@@ -1,5 +1,10 @@
 /*
- * xport_win.c - device_rknpu.c's transport on Windows: \\.\RKNPU
+ * xport_win.c - device_rknpu.c's transport on Windows: \\.\RKNPU, or the
+ *               rknpumcdm adapter through D3DKMTEscape (xport_d3dkmt.c)
+ *
+ * CHARSIU_NPU_TRANSPORT=kmdf|mcdm|auto picks (xport_d3dkmt.h); auto, the
+ * default, opens \\.\RKNPU when rknpu.sys is there and the MCDM adapter
+ * otherwise. Everything but open, close and the IOCTL is the same for both.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -17,9 +22,11 @@
 
 #include "rknpu_ioctl.h"
 #include "rknpu_xport.h"
+#include "xport_d3dkmt.h"
 
 struct rkx {
-	HANDLE h;
+	HANDLE h;               /* rknpu.sys, or INVALID_HANDLE_VALUE */
+	struct rkx_kmt *k;      /* rknpumcdm.sys, or NULL */
 };
 
 static int errno_of(DWORD e)
@@ -40,10 +47,42 @@ static int errno_of(DWORD e)
 	}
 }
 
+/* The MCDM adapter as an rkx (CHARSIU_NPU_TRANSPORT=mcdm, or auto with no
+ * rknpu.sys). */
+static struct rkx *open_mcdm(int *err, int quiet)
+{
+	struct rkx_kmt *k = rkx_kmt_open(err, quiet);
+	struct rkx *x;
+
+	if (!k)
+		return NULL;
+	x = calloc(1, sizeof(*x));
+	if (!x) {
+		rkx_kmt_close(k);
+		*err = -ENOMEM;
+		return NULL;
+	}
+	x->h = INVALID_HANDLE_VALUE;
+	x->k = k;
+	return x;
+}
+
 struct rkx *rkx_open(const char *path, int *err)
 {
 	struct rkx *x;
 	HANDLE h;
+	int mode = rkx_transport_of(getenv("CHARSIU_NPU_TRANSPORT"));
+
+	if (mode < 0) {
+		static int said_mode;
+
+		if (!said_mode++)
+			fprintf(stderr, "charsiu: CHARSIU_NPU_TRANSPORT=%s is not kmdf, mcdm or auto; using auto\n",
+				getenv("CHARSIU_NPU_TRANSPORT"));
+		mode = RKX_TRANSPORT_AUTO;
+	}
+	if (mode == RKX_TRANSPORT_MCDM)
+		return open_mcdm(err, 0);
 
 	if (path && *path)
 		h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -53,6 +92,13 @@ struct rkx *rkx_open(const char *path, int *err)
 		DWORD e = GetLastError();
 		static int said;
 
+		/* auto: no rknpu.sys device at all, so try the MCDM adapter, and
+		 * say nothing unless neither is there */
+		if (mode == RKX_TRANSPORT_AUTO && (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)) {
+			x = open_mcdm(err, 1);
+			if (x)
+				return x;
+		}
 		*err = errno_of(e);
 		/* once: three devices are opened, and a run without the driver is normal */
 		if (!said++)
@@ -83,7 +129,10 @@ void rkx_close(struct rkx *x)
 {
 	if (!x)
 		return;
-	CloseHandle(x->h);
+	if (x->k)
+		rkx_kmt_close(x->k);
+	else
+		CloseHandle(x->h);
 	free(x);
 }
 
@@ -92,6 +141,8 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 {
 	DWORD n = 0;
 
+	if (x->k)
+		return rkx_kmt_ioctl(x->k, code, in, inlen, out, outlen, got);
 	*got = 0;
 	if (!DeviceIoControl(x->h, code, (LPVOID)in, inlen, out, outlen, &n, NULL))
 		return errno_of(GetLastError());

@@ -49,12 +49,12 @@ LLM := $(CHARSIU)/src/gguf.c $(CHARSIU)/src/tokenizer.c $(CHARSIU)/src/llama.c \
        $(CHARSIU)/src/npupool.c $(CHARSIU)/src/npufp16.c $(CHARSIU)/src/job.c \
        $(CHARSIU)/src/regcmd.c $(CHARSIU)/src/npu3588.c $(CHARSIU)/src/job_rk3588.c \
        $(CHARSIU)/src/npu356x.c $(CHARSIU)/src/membudget.c
-DEV_WIN  := device_rknpu.c xport_win.c compat/compat_win.c
+DEV_WIN  := device_rknpu.c xport_win.c xport_d3dkmt.c compat/compat_win.c
 DEV_FAKE := device_rknpu.c test/xport_fake.c
 
 WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gemm_test.exe \
            $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
-           $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe
+           $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe
 
 all: win
 
@@ -115,6 +115,12 @@ $(B)/win/rk3588_gemm_bench.exe: $(CHARSIU)/tools/rk3588_gemm_bench.c $(CHARSIU)/
                                 $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
+# MCDM M0 (docs/mcdm.md): the rknpumcdm adapter as D3DKMT and DXCore see it,
+# and one escaped GET_INFO; D3DKMT thunks and dxcore.dll resolved at run time
+$(B)/win/npumcdmtest.exe: $(TOP)/tools/npumcdmtest/npumcdmtest.c d3dkmt_min.h xport_d3dkmt.h \
+                          $(TOP)/include/rknpu_escape.h $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) -I$(TOP)/include -I. -o $@ $(TOP)/tools/npumcdmtest/npumcdmtest.c $(B)/win/utf8.o -static
+
 # The math must come from libm.o, not from UCRT: no exe may import these.
 win: $(WIN_EXE)
 	@for e in $(WIN_EXE); do \
@@ -146,10 +152,17 @@ $(B)/host/rk3588_gemm_test-fake: $(CHARSIU)/tools/rk3588_gemm_test.c $(CHARSIU)/
                                  $(DEV_FAKE) | $(B)/host
 	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-fake\" -o $@ $^ -lm -lpthread
 
-host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake
+# MCDM M0: the escape tunnel's layout, checks, errnos and a round trip
+# through a stand-in for drivers/rknpumcdm/escape.c
+$(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_escape.h \
+                      $(TOP)/include/rknpu_ioctl.h | $(B)/host
+	$(CC) $(HCFLAGS) -pedantic -o $@ test/escapetest.c
 
-check: $(B)/host/devtest
+host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest
+
+check: $(B)/host/devtest $(B)/host/escapetest
 	$(B)/host/devtest
+	$(B)/host/escapetest
 
 $(B)/host/libmcheck: test/libmcheck.c $(LIBM_SRC) | $(B)/host
 	for f in $(LIBM_SRC); do \
