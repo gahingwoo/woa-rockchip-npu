@@ -44,12 +44,13 @@ static BOOL CALLBACK kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     return TRUE;
 }
 
-/* The rknpumcdm adapter's LUID: 0 when found. */
+/* The rknpumcdm adapter's LUID: 0 when found (kmt_list_adapters' order). */
+static const char *npu_how = "";
+
 static int find_npu(LUID *luid)
 {
-    KMT_ADAPTERINFO info[16];
-    KMT_ENUMADAPTERS2 en;
-    ULONG i;
+    KMT_ADAPTERINFO info[KMT_MAX_ADAPTERS];
+    ULONG step, i, n;
     int r = -ENOENT;
 
     AcquireSRWLockExclusive(&npu_lock);
@@ -59,25 +60,24 @@ static int find_npu(LUID *luid)
         ReleaseSRWLockExclusive(&npu_lock);
         return r;
     }
-    memset(&en, 0, sizeof(en));
-    en.NumAdapters = 16;
-    en.pAdapters = info;
-    if (kmt.EnumAdapters2(&en) >= 0) {
-        for (i = 0; i < en.NumAdapters && i < 16; i++) {
-            KMT_CLOSEADAPTER c;
+    for (step = 0; step < KMT_LIST_STEPS && r != 0; step++) {
+        const char *how = "";
 
-            if (r != 0 && kmt_ping(&kmt, info[i].hAdapter, NULL)) {
+        n = kmt_list_adapters(&kmt, step, info, &how);
+        for (i = 0; i < n && r != 0; i++)
+            if (kmt_ping(&kmt, info[i].hAdapter, NULL)) {
                 npu_luid = info[i].AdapterLuid;
+                npu_how = how;
                 r = 0;
             }
-            /* EnumAdapters2 opened every one of them */
-            c.hAdapter = info[i].hAdapter;
-            (void)kmt.CloseAdapter(&c);
-        }
+        kmt_close_all(&kmt, info, n);
     }
     npu_found = r == 0 ? 1 : -1;
     *luid = npu_luid;
     ReleaseSRWLockExclusive(&npu_lock);
+    if (r == 0 && getenv("CHARSIU_RKNPU_STATS") && atoi(getenv("CHARSIU_RKNPU_STATS")))
+        fprintf(stderr, "charsiu: rknpumcdm adapter luid %08lx:%08lx, found by %s\n",
+                (unsigned long)npu_luid.HighPart, npu_luid.LowPart, npu_how);
     return r;
 }
 
@@ -100,8 +100,10 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet)
     *err = find_npu(&luid);
     if (*err) {
         if (!quiet)
-            fprintf(stderr, "charsiu: no rknpumcdm adapter answers (no compute-only adapter took "
-                    "RKNPU_ESCAPE_PING): is rknpumcdm.sys installed and started?\n");
+            fprintf(stderr, "charsiu: no rknpumcdm adapter answers RKNPU_ESCAPE_PING (tried "
+                    "D3DKMTEnumAdapters3 with compute-only adapters, DXCore's NPU and compute "
+                    "accelerator adapters, then D3DKMTEnumAdapters2): is rknpumcdm.sys installed "
+                    "and started? (npumcdmtest.exe shows what each method finds)\n");
         return NULL;
     }
     memset(&o, 0, sizeof(o));

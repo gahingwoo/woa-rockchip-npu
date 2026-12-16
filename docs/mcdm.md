@@ -62,12 +62,18 @@ driver, then Browse, then Let me pick, then "Rockchip RK3588 NPU (MCDM)".
 
 2. How Windows sees it, as administrator: `C:\mcdm\npumcdmtest.exe`.
 
+   It looks for the adapter three ways, in the order charsiu uses:
+   `D3DKMTEnumAdapters3` with compute-only adapters, then DXCore's NPU
+   adapters opened by LUID, then `D3DKMTEnumAdapters2`. The last one never
+   lists a compute-only adapter (on 26300 it shows only the Basic Display
+   and Basic Render adapters).
+
    Expect:
    - the adapter type `ComputeOnly`, probably with `Prototype` (physical mode);
    - `RKNPU_ESCAPE_PING: rknpumcdm`;
    - `GET_INFO` with SoC 3588 and 3 cores;
    - a DXCore line `"Rockchip RK3588 NPU (MCDM)": HW:NPU`;
-   - `RESULT: ... escape round trip OK` (exit 0).
+   - `RESULT: ... (found by ...), escape round trip OK` (exit 0).
 
    The DXCore line says which hardware type Windows gave the adapter.
 

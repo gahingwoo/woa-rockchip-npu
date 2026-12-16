@@ -125,44 +125,6 @@ static int test_npu(KMT_HANDLE adapter)
 
 /* ---------------------------------------------------------------- DXCore */
 
-/* dxcore_interface.h, as C vtables (IUnknown first) */
-typedef struct DXA DXA;
-typedef struct DXL DXL;
-typedef struct DXF DXF;
-struct DXA {
-    struct {
-        HRESULT (STDMETHODCALLTYPE *QueryInterface)(DXA *, REFIID, void **);
-        ULONG (STDMETHODCALLTYPE *AddRef)(DXA *);
-        ULONG (STDMETHODCALLTYPE *Release)(DXA *);
-        unsigned char (STDMETHODCALLTYPE *IsValid)(DXA *);
-        unsigned char (STDMETHODCALLTYPE *IsAttributeSupported)(DXA *, const GUID *);
-        unsigned char (STDMETHODCALLTYPE *IsPropertySupported)(DXA *, UINT32);
-        HRESULT (STDMETHODCALLTYPE *GetProperty)(DXA *, UINT32, size_t, void *);
-        HRESULT (STDMETHODCALLTYPE *GetPropertySize)(DXA *, UINT32, size_t *);
-    } *v;
-};
-struct DXL {
-    struct {
-        HRESULT (STDMETHODCALLTYPE *QueryInterface)(DXL *, REFIID, void **);
-        ULONG (STDMETHODCALLTYPE *AddRef)(DXL *);
-        ULONG (STDMETHODCALLTYPE *Release)(DXL *);
-        HRESULT (STDMETHODCALLTYPE *GetAdapter)(DXL *, UINT32, REFIID, void **);
-        UINT32 (STDMETHODCALLTYPE *GetAdapterCount)(DXL *);
-    } *v;
-};
-struct DXF {
-    struct {
-        HRESULT (STDMETHODCALLTYPE *QueryInterface)(DXF *, REFIID, void **);
-        ULONG (STDMETHODCALLTYPE *AddRef)(DXF *);
-        ULONG (STDMETHODCALLTYPE *Release)(DXF *);
-        HRESULT (STDMETHODCALLTYPE *CreateAdapterList)(DXF *, UINT32, const GUID *, REFIID, void **);
-    } *v;
-};
-
-static const GUID IID_DXF = { 0x78ee5945, 0xc36e, 0x4b13, { 0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06 } };
-static const GUID IID_DXL = { 0x526c7776, 0x40e9, 0x459b, { 0xb7, 0x11, 0xf3, 0x2a, 0xd7, 0x6d, 0xfc, 0x28 } };
-static const GUID IID_DXA = { 0xf0db4c7f, 0xfe5a, 0x42a2, { 0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e } };
-
 /* Learn, "DXCore adapter attribute GUIDs" */
 static const struct { const char *name; GUID g; } attrs[] = {
     { "HW:NPU", { 0xd46140c4, 0xadd7, 0x451b, { 0x9e, 0x56, 0x06, 0xfe, 0x8c, 0x3b, 0x58, 0xed } } },
@@ -175,10 +137,6 @@ static const struct { const char *name; GUID g; } attrs[] = {
     { "D3D12_GENERIC_ML", { 0xb71b0d41, 0x1088, 0x422f, { 0xa2, 0x7c, 0x02, 0x50, 0xb7, 0xd3, 0xa9, 0x88 } } },
     { "D3D12_GENERIC_MEDIA", { 0x8eb2c848, 0x82f6, 0x4b49, { 0xaa, 0x87, 0xae, 0xcf, 0xcf, 0x01, 0x74, 0xc6 } } },
 };
-
-#define DXP_INSTANCE_LUID       0u
-#define DXP_DRIVER_DESCRIPTION  2u
-#define DXP_IS_HARDWARE         11u
 
 /* every adapter of the four hardware types, once each by LUID */
 static void dxcore_list(void)
@@ -244,12 +202,11 @@ static void dxcore_list(void)
 
 int main(void)
 {
-    KMT_ADAPTERINFO info[16];
-    KMT_ENUMADAPTERS2 en;
+    KMT_ADAPTERINFO info[KMT_MAX_ADAPTERS];
     KMT_HANDLE npu = 0;
     LUID npuLuid = { 0, 0 };
-    ULONG i;
-    LONG st;
+    const char *npuHow = "";
+    ULONG step, i, n;
     int rc = 1;
 
     kmt_resolve_all(&kmt);
@@ -257,43 +214,42 @@ int main(void)
         printf("FAIL: the D3DKMT thunks did not resolve\n");
         return 2;
     }
-    memset(&en, 0, sizeof(en));
-    en.NumAdapters = 16;
-    en.pAdapters = info;
-    st = kmt.EnumAdapters2(&en);
-    if (st < 0) {
-        printf("FAIL: D3DKMTEnumAdapters2 0x%08lx\n", (unsigned long)st);
-        return 2;
-    }
-    printf("D3DKMT: %lu adapters\n", en.NumAdapters);
-    for (i = 0; i < en.NumAdapters && i < 16; i++) {
-        LONG tst = 0, pst = 0;
-        UINT type = kmt_adapter_type(&kmt, info[i].hAdapter, &tst);
-        int ours = kmt_ping(&kmt, info[i].hAdapter, &pst);
+    /* Every method, so the board run shows what each one finds; the NPU
+     * is the first adapter that answers the ping, in xport_d3dkmt.c's order. */
+    for (step = 0; step < KMT_LIST_STEPS; step++) {
+        const char *how = "";
 
-        printf("adapter %lu: luid %08lx:%08lx, %lu sources, type ", i, (unsigned long)info[i].AdapterLuid.HighPart,
-               info[i].AdapterLuid.LowPart, info[i].NumOfSources);
-        if (tst < 0)
-            printf("(query 0x%08lx)\n", (unsigned long)tst);
+        n = kmt_list_adapters(&kmt, step, info, &how);
+        if (step == 0 && !kmt.EnumAdapters3)
+            printf("D3DKMT: %s: not on this Windows\n", how);
         else
-            print_type(type);
-        printf("  RKNPU_ESCAPE_PING: %s (escape 0x%08lx)\n", ours ? "rknpumcdm" : "no", (unsigned long)pst);
-        if (ours && !npu) {
-            npu = info[i].hAdapter;
-            npuLuid = info[i].AdapterLuid;
-            rc = test_npu(npu);
-        }
-    }
-    for (i = 0; i < en.NumAdapters && i < 16; i++) {
-        KMT_CLOSEADAPTER c = { info[i].hAdapter };
+            printf("D3DKMT: %s: %lu adapters\n", how, n);
+        for (i = 0; i < n; i++) {
+            LONG tst = 0, pst = 0;
+            UINT type = kmt_adapter_type(&kmt, info[i].hAdapter, &tst);
+            int ours = kmt_ping(&kmt, info[i].hAdapter, &pst);
 
-        (void)kmt.CloseAdapter(&c);
+            printf("  adapter %lu: luid %08lx:%08lx, %lu sources, type ", i,
+                   (unsigned long)info[i].AdapterLuid.HighPart, info[i].AdapterLuid.LowPart, info[i].NumOfSources);
+            if (tst < 0)
+                printf("(query 0x%08lx)\n", (unsigned long)tst);
+            else
+                print_type(type);
+            printf("    RKNPU_ESCAPE_PING: %s (escape 0x%08lx)\n", ours ? "rknpumcdm" : "no", (unsigned long)pst);
+            if (ours && !npu) {
+                npu = info[i].hAdapter;
+                npuLuid = info[i].AdapterLuid;
+                npuHow = how;
+                rc = test_npu(npu);
+            }
+        }
+        kmt_close_all(&kmt, info, n);
     }
     dxcore_list();
     if (!npu)
-        printf("RESULT: no rknpumcdm adapter\n");
+        printf("RESULT: no rknpumcdm adapter by any method\n");
     else
-        printf("RESULT: rknpumcdm adapter luid %08lx:%08lx, escape round trip %s\n",
-               (unsigned long)npuLuid.HighPart, npuLuid.LowPart, rc == 0 ? "OK" : "FAILED");
+        printf("RESULT: rknpumcdm adapter luid %08lx:%08lx (found by %s), escape round trip %s\n",
+               (unsigned long)npuLuid.HighPart, npuLuid.LowPart, npuHow, rc == 0 ? "OK" : "FAILED");
     return rc;
 }

@@ -37,6 +37,17 @@ typedef struct {
     KMT_ADAPTERINFO *pAdapters;
 } KMT_ENUMADAPTERS2;
 
+/* D3DKMTEnumAdapters3 (WDDM 2.7+): EnumAdapters2 leaves compute-only
+ * adapters out ("to avoid breaking applications", d3dkmthk.h); this one
+ * returns them with Filter bit 0, IncludeComputeOnly. */
+#define KMT_ENUM_INCLUDE_COMPUTE_ONLY   1ull
+
+typedef struct {
+    ULONGLONG Filter;           /* D3DKMT_ENUMADAPTERS_FILTER */
+    ULONG NumAdapters;
+    KMT_ADAPTERINFO *pAdapters;
+} KMT_ENUMADAPTERS3;
+
 typedef struct {
     LUID AdapterLuid;
     KMT_HANDLE hAdapter;
@@ -108,6 +119,7 @@ typedef struct {
 #if defined(_WIN64)
 KMT_SIZE_CHECK(KMT_ADAPTERINFO, 20);
 KMT_SIZE_CHECK(KMT_ENUMADAPTERS2, 16);
+KMT_SIZE_CHECK(KMT_ENUMADAPTERS3, 24);
 KMT_SIZE_CHECK(KMT_OPENADAPTERFROMLUID, 12);
 KMT_SIZE_CHECK(KMT_CREATEDEVICE, 64);
 KMT_SIZE_CHECK(KMT_ESCAPE, 32);
@@ -117,7 +129,8 @@ KMT_SIZE_CHECK(KMT_QUERYADAPTERINFO, 24);
 typedef struct {
     KMT_FN EnumAdapters2, OpenAdapterFromLuid, CloseAdapter, CreateDevice, DestroyDevice, Escape,
            QueryAdapterInfo;
-    int ok;                     /* all of them resolved */
+    KMT_FN EnumAdapters3;       /* optional: Windows 10 2004 and later */
+    int ok;                     /* all but EnumAdapters3 resolved */
 } KMT_THUNKS;
 
 static KMT_FN kmt_resolve(const char *name)
@@ -146,6 +159,7 @@ static void kmt_resolve_all(KMT_THUNKS *t)
     t->DestroyDevice = kmt_resolve("DestroyDevice");
     t->Escape = kmt_resolve("Escape");
     t->QueryAdapterInfo = kmt_resolve("QueryAdapterInfo");
+    t->EnumAdapters3 = kmt_resolve("EnumAdapters3");
     t->ok = t->EnumAdapters2 && t->OpenAdapterFromLuid && t->CloseAdapter && t->CreateDevice &&
             t->DestroyDevice && t->Escape && t->QueryAdapterInfo;
 }
@@ -203,6 +217,169 @@ static int kmt_ping(const KMT_THUNKS *t, KMT_HANDLE adapter, LONG *status)
     if (status)
         *status = st;
     return st >= 0 && h.status == 0 && h.got == RKNPU_ESCAPE_VERSION;
+}
+
+/* ---------------------------------------------------------------- DXCore */
+
+/* dxcore_interface.h, as C vtables (IUnknown first) */
+typedef struct DXA DXA;
+typedef struct DXL DXL;
+typedef struct DXF DXF;
+struct DXA {
+    struct {
+        HRESULT (STDMETHODCALLTYPE *QueryInterface)(DXA *, REFIID, void **);
+        ULONG (STDMETHODCALLTYPE *AddRef)(DXA *);
+        ULONG (STDMETHODCALLTYPE *Release)(DXA *);
+        unsigned char (STDMETHODCALLTYPE *IsValid)(DXA *);
+        unsigned char (STDMETHODCALLTYPE *IsAttributeSupported)(DXA *, const GUID *);
+        unsigned char (STDMETHODCALLTYPE *IsPropertySupported)(DXA *, UINT32);
+        HRESULT (STDMETHODCALLTYPE *GetProperty)(DXA *, UINT32, size_t, void *);
+        HRESULT (STDMETHODCALLTYPE *GetPropertySize)(DXA *, UINT32, size_t *);
+    } *v;
+};
+struct DXL {
+    struct {
+        HRESULT (STDMETHODCALLTYPE *QueryInterface)(DXL *, REFIID, void **);
+        ULONG (STDMETHODCALLTYPE *AddRef)(DXL *);
+        ULONG (STDMETHODCALLTYPE *Release)(DXL *);
+        HRESULT (STDMETHODCALLTYPE *GetAdapter)(DXL *, UINT32, REFIID, void **);
+        UINT32 (STDMETHODCALLTYPE *GetAdapterCount)(DXL *);
+    } *v;
+};
+struct DXF {
+    struct {
+        HRESULT (STDMETHODCALLTYPE *QueryInterface)(DXF *, REFIID, void **);
+        ULONG (STDMETHODCALLTYPE *AddRef)(DXF *);
+        ULONG (STDMETHODCALLTYPE *Release)(DXF *);
+        HRESULT (STDMETHODCALLTYPE *CreateAdapterList)(DXF *, UINT32, const GUID *, REFIID, void **);
+    } *v;
+};
+
+static const GUID IID_DXF = { 0x78ee5945, 0xc36e, 0x4b13, { 0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06 } };
+static const GUID IID_DXL = { 0x526c7776, 0x40e9, 0x459b, { 0xb7, 0x11, 0xf3, 0x2a, 0xd7, 0x6d, 0xfc, 0x28 } };
+static const GUID IID_DXA = { 0xf0db4c7f, 0xfe5a, 0x42a2, { 0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e } };
+
+#define DXP_INSTANCE_LUID       0u
+#define DXP_DRIVER_DESCRIPTION  2u
+#define DXP_IS_HARDWARE         11u
+
+/*
+ * The LUIDs of DXCore's NPU and compute-accelerator adapters (dxcore.dll:
+ * none in WinPE). Returns how many were written.
+ */
+static ULONG kmt_dxcore_luids(LUID *out, ULONG max)
+{
+    typedef HRESULT (WINAPI *CREATE)(REFIID, void **);
+    static const GUID types[2] = {
+        { 0xd46140c4, 0xadd7, 0x451b, { 0x9e, 0x56, 0x06, 0xfe, 0x8c, 0x3b, 0x58, 0xed } },   /* NPU */
+        { 0xe0b195da, 0x58ef, 0x4a22, { 0x90, 0xf1, 0x1f, 0x28, 0x16, 0x9c, 0xab, 0x8d } },   /* COMPUTE_ACCELERATOR */
+    };
+    HMODULE m = LoadLibraryA("dxcore.dll");
+    CREATE create = m ? (CREATE)(void *)GetProcAddress(m, "DXCoreCreateAdapterFactory") : NULL;
+    DXF *f = NULL;
+    ULONG n = 0, t, i, s;
+
+    if (!create || FAILED(create(&IID_DXF, (void **)&f)) || !f)
+        return 0;
+    for (t = 0; t < 2; t++) {
+        DXL *l = NULL;
+
+        if (FAILED(f->v->CreateAdapterList(f, 1, &types[t], &IID_DXL, (void **)&l)) || !l)
+            continue;
+        for (i = 0; i < l->v->GetAdapterCount(l) && n < max; i++) {
+            DXA *ad = NULL;
+            LUID luid;
+
+            if (FAILED(l->v->GetAdapter(l, i, &IID_DXA, (void **)&ad)) || !ad)
+                continue;
+            memset(&luid, 0, sizeof(luid));
+            if (SUCCEEDED(ad->v->GetProperty(ad, DXP_INSTANCE_LUID, sizeof(luid), &luid))) {
+                for (s = 0; s < n; s++)
+                    if (out[s].LowPart == luid.LowPart && out[s].HighPart == luid.HighPart)
+                        break;
+                if (s == n)
+                    out[n++] = luid;
+            }
+            ad->v->Release(ad);
+        }
+        l->v->Release(l);
+    }
+    f->v->Release(f);
+    return n;
+}
+
+/*
+ * Candidate adapters, opened (the caller closes each hAdapter), by one of
+ * three methods. Callers try step 0, 1, 2 in turn until an adapter answers
+ * RKNPU_ESCAPE_PING:
+ *   0  D3DKMTEnumAdapters3 with IncludeComputeOnly (absent before 2004)
+ *   1  DXCore's NPU and compute-accelerator LUIDs, D3DKMTOpenAdapterFromLuid
+ *   2  D3DKMTEnumAdapters2, which leaves compute-only adapters out (seen on
+ *      26300: only the Basic Display and Basic Render adapters)
+ * *how names the method. 0 adapters if it is unavailable or failed.
+ */
+#define KMT_MAX_ADAPTERS    16
+#define KMT_LIST_STEPS      3
+
+static ULONG kmt_list_adapters(const KMT_THUNKS *t, ULONG step, KMT_ADAPTERINFO *info, const char **how)
+{
+    LUID luids[KMT_MAX_ADAPTERS];
+    ULONG n, i, got = 0;
+
+    memset(info, 0, sizeof(*info) * KMT_MAX_ADAPTERS);
+    if (step == 0) {
+        KMT_ENUMADAPTERS3 e3;
+
+        *how = "D3DKMTEnumAdapters3 (IncludeComputeOnly)";
+        if (!t->EnumAdapters3)
+            return 0;
+        memset(&e3, 0, sizeof(e3));
+        e3.Filter = KMT_ENUM_INCLUDE_COMPUTE_ONLY;
+        e3.NumAdapters = KMT_MAX_ADAPTERS;
+        e3.pAdapters = info;
+        if (t->EnumAdapters3(&e3) < 0)
+            return 0;
+        return e3.NumAdapters < KMT_MAX_ADAPTERS ? e3.NumAdapters : KMT_MAX_ADAPTERS;
+    }
+    if (step == 1) {
+        *how = "DXCore (NPU, compute accelerator) + D3DKMTOpenAdapterFromLuid";
+        n = kmt_dxcore_luids(luids, KMT_MAX_ADAPTERS);
+        for (i = 0; i < n; i++) {
+            KMT_OPENADAPTERFROMLUID o;
+
+            memset(&o, 0, sizeof(o));
+            o.AdapterLuid = luids[i];
+            if (t->OpenAdapterFromLuid(&o) >= 0) {
+                info[got].hAdapter = o.hAdapter;
+                info[got].AdapterLuid = luids[i];
+                got++;
+            }
+        }
+        return got;
+    }
+    {
+        KMT_ENUMADAPTERS2 e2;
+
+        *how = "D3DKMTEnumAdapters2 (no compute-only adapters)";
+        memset(&e2, 0, sizeof(e2));
+        e2.NumAdapters = KMT_MAX_ADAPTERS;
+        e2.pAdapters = info;
+        if (t->EnumAdapters2(&e2) < 0)
+            return 0;
+        return e2.NumAdapters < KMT_MAX_ADAPTERS ? e2.NumAdapters : KMT_MAX_ADAPTERS;
+    }
+}
+
+static void kmt_close_all(const KMT_THUNKS *t, const KMT_ADAPTERINFO *info, ULONG n)
+{
+    ULONG i;
+
+    for (i = 0; i < n; i++) {
+        KMT_CLOSEADAPTER c;
+
+        c.hAdapter = info[i].hAdapter;
+        (void)t->CloseAdapter(&c);
+    }
 }
 
 #endif /* D3DKMT_MIN_H */
