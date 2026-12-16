@@ -230,8 +230,8 @@ NmQueryParam(
  *   Core0EngineType .. Core2EngineType  the same for one core, over it.
  *                      "Exactly one 3D engine per adapter" (Microsoft's
  *                      DXGK_ENGINE_TYPE): 3D belongs on one core at most.
- *   NodePerfData       1: answer QAI 24 to 27 (clock, no sensors); 0 (the
- *                      default) STATUS_NOT_SUPPORTED, as before
+ *   NodePerfData       1 (the default): answer QAI 24 to 27 (clock, no
+ *                      sensors); 0: STATUS_NOT_SUPPORTED, as before
  */
 static VOID
 NmReadKnobs(
@@ -246,7 +246,7 @@ NmReadKnobs(
 
         A->CoreEngineType[n] = t < DXGK_ENGINE_TYPE_MAX ? t : DXGK_ENGINE_TYPE_OTHER;
     }
-    A->NodePerfData = NmQueryParam(A, L"NodePerfData", 0) == 1;
+    A->NodePerfData = NmQueryParam(A, L"NodePerfData", 1) != 0;
     NmLog(A, L"KnobEngineTypes", A->CoreEngineType[0] | A->CoreEngineType[1] << 8 | A->CoreEngineType[2] << 16);
     NmLog(A, L"KnobNodePerfData", A->NodePerfData);
 }

@@ -215,11 +215,18 @@ timeout is still logged.
 
   | Value | Default | Meaning |
   |---|---|---|
-  | `NodePerfData` | 0 | 1: answer QAI 24 to 27 (NPU clock, no sensors) |
+  | `NodePerfData` | 1 | 1: answer QAI 24 to 27 (NPU clock, no sensors); 0: refuse them |
   | `CoreEngineType` | 0 | engine type of the core nodes: 0 OTHER, 1 3D, 6 COPY, ... |
   | `Core0EngineType` .. `Core2EngineType` | `CoreEngineType` | the same for one core |
 
   `npumcdmtest` prints them and how often dxgkrnl asked QAI 24 to 27.
+- Fourth run (7e8a055, 26H2, burn 60, `NodePerfData` 1): Task Manager's
+  NPU 0 graphs move, cores 0/1/2 at 6/8/8%. NODE, NODE2, PROCESS_NODE and
+  PDH agree: 7.1, 9.1 and 9.3% (892 jobs a second a core). With
+  `NodePerfData` 0 the cores already read 5.5 to 7% over PDH and
+  PROCESS_NODE, so dxgkrnl was counting all along. `NodePerfData` is on
+  by default since. Task Manager's memory fields stay at 0.0 GB: the
+  buffers are the driver's own maps, not VidMm allocations (M2).
 - M1 on the board: whether VidMm maps the heaps the way maliwddm's
   allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
   `D3DKMTLock2` and the monitored fence signal work in physical mode, and
