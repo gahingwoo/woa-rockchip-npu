@@ -267,6 +267,7 @@ overrides it.
 | `CHARSIU_MCDM_ALIST` | `all` | | `status`: a Render lists only the status ring's heap |
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
+| `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, as in the 2026-12-17 run (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
 lines, in microseconds per job: the Render call, the driver's render work,
@@ -306,9 +307,10 @@ Open Task Manager on the NPU 0 page during the MCDM bench. If
 `npu-driver.ps1` prints `RESTART NEEDED`, restart, then run
 `npu-driver.ps1 -Use show`. The bench runs only the arms of the bound
 driver, and `-Expect` makes it refuse (exit 3) when the other driver is
-bound. The arms are kmdf, mcdm, mcdm-fast, mcdm-lean (FAST plus
-`ALIST=status`), mcdm-hybrid (lean plus `ESCAPE_TASKS=16`), mcdm-escape
-(every job by escape) and mcdm-m0 (the M0 escape transport).
+bound. The arms are kmdf, mcdm, mcdm-m3 (`REWAIT=0`, the control),
+mcdm-fast, mcdm-lean (FAST plus `ALIST=status`), mcdm-async (lean plus
+`CHARSIU_RKNPU_ASYNC=1`), mcdm-hybrid (lean plus `ESCAPE_TASKS=4`),
+mcdm-escape (every job by escape) and mcdm-m0 (the M0 escape transport).
 
 PASS:
 
@@ -322,11 +324,68 @@ PASS:
   and decode. For the escape arms, also note how far the Task Manager
   graph drops during decode.
 
-Send back `C:\mcdm\m3b`. The `rknpumcdm stages by tasks` lines in the
-`run-mcdm-fast-1.txt` log show how big decode's jobs are. If the hybrid
-arm is close but not within 5%, its threshold (16) is the first thing to
-tune. The second is `PatchList` 0 (the table above): restart the device
-and run `-Arms mcdm-lean`.
+Send back `C:\mcdm\m3b`. If no Render arm is within 5%, the next thing
+to try is `PatchList` 0 (the table above): restart the device and run
+`-Arms mcdm-lean,mcdm-async`.
+
+## M3b: where the decode time went (2026-12-17 run)
+
+| Arm | Prompt tok/s | Decode tok/s |
+|---|---|---|
+| kmdf | 189.6 | 16.65 |
+| mcdm | 184.4 | 8.53 |
+| mcdm-lean | 181.3 | 8.65 |
+| mcdm-hybrid (16) | 132.2 | 12.67 |
+| mcdm-escape | 115.0 | 14.50 |
+| mcdm-m0 | 128.8 | 14.17 |
+
+- Decode. charsiu's flag wait POLLs a job until it is done, then WAITs
+  for it again. rknpu.sys answers the second WAIT from the job it keeps.
+  The Render path had already let the job's slot go, so it said
+  `RKNPU_JOB_UNKNOWN`, and `device_rknpu.c` printed `WAIT result 3`:
+  22567 lines a run, one per job. The stage times show the cost. After
+  core 0's job is seen, core 1's is seen 210 us later and core 2's 95 us
+  after that, though both had finished long before. That is about 45 of
+  the 58 ms a token between mcdm and kmdf. The rest is dxgkrnl's real
+  cost a job: Render 38 to 49 us, signal 8 to 12 us, Render to
+  SubmitCommand 15 to 20 us, against 27 to 36 us for a KMDF SUBMIT. The
+  status itself is written in the ISR and seen on the spin (7504 of 7570
+  jobs), so the fence is not the cost. The bench's "overhead a job" is
+  submit to seen less the NPU time, so it also counts the time charsiu
+  was not looking.
+- The fix: the transport answers a second WAIT from the job's status
+  record while its slot is unused (`CHARSIU_MCDM_REWAIT`, default 1).
+  The jobs still go through dxgkrnl. The per-device `NPU ms` count was
+  short for the same reason and is right again.
+- Prompt with escape. With `ESCAPE_TASKS=16` hybrid sent every job by
+  escape (`render: 0 jobs`): this model's prompt jobs have 5 to 16
+  tasks and its decode jobs 2 to 4. Escaped SUBMITs wrote registry
+  breadcrumbs, a ZwFlushKey each, on every device's first 16 jobs, which
+  are prompt jobs (book phase 50 us a SUBMIT on device 0, KMDF 7.5).
+  The Render path writes none. They also copy their streams out of
+  write-combined heap memory (copy phase 7 to 16 us, KMDF 1.4 to 3), and
+  each POLL is a kernel round trip. Escaped jobs in the heaps now skip
+  the breadcrumbs (`CHARSIU_RKNPU_CRUMBS=all` keeps them), and hybrid
+  is `ESCAPE_TASKS=4`.
+- Engines 0.0% on mcdm rep 1: the first sampled run of the session. The
+  first `Get-Counter` loads PDH for seconds and its wildcard found only
+  earlier processes' instances. The bench now loads the counters first
+  and reads only the running process's instances.
+
+Board test (CI run of `mcdm-m3b`, both artifacts in `C:\mcdm`):
+
+```
+cd C:\mcdm
+.\npu-driver.ps1 -Use kmdf
+.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect kmdf -Out C:\mcdm\m3b2
+.\npu-driver.ps1 -Use mcdm
+.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect mcdm -Out C:\mcdm\m3b2
+```
+
+PASS for M3b: mcdm-m3 still prints `WAITs said UNKNOWN` and runs at about
+8.5 tok/s, while mcdm shows none and decodes well above it. The new
+`rknpumcdm render:` line says how many WAITs came again and how they were
+answered.
 
 ## One process at a time, and GpuMmu
 

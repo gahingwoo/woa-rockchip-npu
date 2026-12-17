@@ -14,17 +14,21 @@
 # environment reaches them):
 #
 #   kmdf          rknpu.sys, as day-one.ps1
-#   mcdm          rknpumcdm.sys, the Render path as M2 left it
+#   mcdm          rknpumcdm.sys, the Render path
+#   mcdm-m3       mcdm with CHARSIU_MCDM_REWAIT=0: the 2026-12-17 run's
+#                 transport, whose second WAIT a job said UNKNOWN (control)
 #   mcdm-fast     CHARSIU_MCDM_FAST=1: queued SUBMITs, lazy signal, auto spin
 #   mcdm-lean     mcdm-fast and CHARSIU_MCDM_ALIST=status (one heap a Render)
-#   mcdm-hybrid   mcdm-lean and CHARSIU_MCDM_ESCAPE_TASKS=16: jobs of up to
-#                 16 tasks by escape (KMDF's path), larger ones by Render
+#   mcdm-async    mcdm-lean and CHARSIU_RKNPU_ASYNC=1: each device renders
+#                 from a thread of its own, so a round's three Renders overlap
+#   mcdm-hybrid   mcdm-lean and CHARSIU_MCDM_ESCAPE_TASKS=4: decode's jobs
+#                 (2 to 4 tasks) by escape, the prompt's (5 to 16) by Render
 #   mcdm-escape   every job by escape, in the heaps (ESCAPE_TASKS=64)
 #   mcdm-m0       CHARSIU_NPU_TRANSPORT=mcdm-escape: M0, everything by
 #                 escape in the driver's own buffers (a reference)
 #
 # Jobs that go by escape are not seen by dxgkrnl: the engine check counts
-# only the Render arms (mcdm, mcdm-fast, mcdm-lean).
+# only the Render arms.
 #
 # Each arm: charsiu_ppl -n 64 on -Corpus, whose logits fnv64 must be
 # 9363d6e93c06e3ac with NPU calls > 0 and 0 refused (day-one step 3), then
@@ -91,15 +95,17 @@ if ($Expect -and $Expect -ne $driver) {
 $all = [ordered]@{
     'kmdf'        = @{ drv = 'kmdf'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'kmdf' } }
     'mcdm'        = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm' } }
+    'mcdm-m3'     = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_REWAIT = '0' } }
     'mcdm-fast'   = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1' } }
     'mcdm-lean'   = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_MCDM_ALIST = 'status' } }
-    'mcdm-hybrid' = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_MCDM_ALIST = 'status'; CHARSIU_MCDM_ESCAPE_TASKS = '16' } }
+    'mcdm-async'  = @{ drv = 'mcdm'; render = $true; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_MCDM_ALIST = 'status'; CHARSIU_RKNPU_ASYNC = '1' } }
+    'mcdm-hybrid' = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_FAST = '1'; CHARSIU_MCDM_ALIST = 'status'; CHARSIU_MCDM_ESCAPE_TASKS = '4' } }
     'mcdm-escape' = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm'; CHARSIU_MCDM_ESCAPE_TASKS = '64' } }
     'mcdm-m0'     = @{ drv = 'mcdm'; render = $false; env = @{ CHARSIU_NPU_TRANSPORT = 'mcdm-escape' } }
 }
 # the arm names in order, as a plain array (no dictionary key collections
 # in pipelines: Windows PowerShell 5.1 handles those differently)
-$names = @('kmdf', 'mcdm', 'mcdm-fast', 'mcdm-lean', 'mcdm-hybrid', 'mcdm-escape', 'mcdm-m0')
+$names = @('kmdf', 'mcdm', 'mcdm-m3', 'mcdm-fast', 'mcdm-lean', 'mcdm-async', 'mcdm-hybrid', 'mcdm-escape', 'mcdm-m0')
 $run = @()
 foreach ($k in $names) {
     if ($Arms.Count -and $Arms -notcontains $k) { continue }
@@ -155,19 +161,27 @@ function Run([string]$exe, [string[]]$a, [hashtable]$envs, [string]$out, [bool]$
     $so = $p.StandardOutput.ReadToEndAsync()
     $se = $p.StandardError.ReadToEndAsync()
     $eng = @{}
+    $mine = "pid_$($p.Id)_"
     while (-not $p.HasExited) {
         if ($sample -and $luid) {
             $c = Get-Counter "\GPU Engine(*$luid*)\Utilization Percentage" -ErrorAction SilentlyContinue
+            $got = $false
             if ($c) {
                 foreach ($s in $c.CounterSamples) {
-                    # one instance a process and node: node N is eng_N (0..2 the cores, 3 paging)
+                    # this process's instances only: the wildcard also finds
+                    # earlier processes' (at 0), and before this one opened
+                    # its contexts it found only those (12-17: mcdm rep 1 read
+                    # 0.0% on every engine). Node N is eng_N (0..2 the cores, 3 paging)
+                    if ("$($s.InstanceName)" -notlike "*$mine*") { continue }
                     $mi = [regex]::Match("$($s.InstanceName)", '_eng_(\d+)_')
                     if (-not $mi.Success) { continue }
+                    $got = $true
                     $n = 'eng' + $mi.Groups[1].Value
                     if (-not $eng.ContainsKey($n)) { $eng[$n] = 0.0 }
                     if ($s.CookedValue -gt $eng[$n]) { $eng[$n] = $s.CookedValue }
                 }
             }
+            if (-not $got) { Start-Sleep -Milliseconds 200 }
         } else {
             Start-Sleep -Milliseconds 200
         }
@@ -208,6 +222,9 @@ foreach ($arm in $run) {
 }
 
 # ---- speed, interleaved
+# The first Get-Counter of a session loads PDH, which takes seconds: done
+# here, so the first sampled run is sampled from its start.
+if ($luid) { $null = Get-Counter "\GPU Engine(*)\Utilization Percentage" -MaxSamples 1 -ErrorAction SilentlyContinue }
 $rows = @()
 Say "== charsiu_run, $Tokens tokens, $Reps rep(s)"
 for ($i = 1; $i -le $Reps; $i++) {
@@ -224,6 +241,8 @@ for ($i = 1; $i -le $Reps; $i++) {
         $body = ("$($r.Stdout)" -split "`n" | Where-Object { $_ -notmatch 'tok/s|^\[' }) -join "`n"
         $md5 = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-', '').Substring(0, 8)
         $cr = Calls $t
+        # a second WAIT a job answered UNKNOWN (the 12-17 run: one stderr line a job)
+        $unk = ([regex]::Matches($t, 'WAIT result 3')).Count
         $eng = ''
         if ($r.Engines.Count) {
             $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -236,15 +255,16 @@ for ($i = 1; $i -le $Reps; $i++) {
             gen_tok_s = if ($mg.Success) { [double]$mg.Groups[3].Value } else { 0 }
             calls = $cr[0]; refused = $cr[1]
             overhead_us = if ($nj) { [Math]::Round($ov / $nj, 1) } else { '' }
-            md5 = $md5; engines = $eng
+            md5 = $md5; engines = $eng; unknown_waits = $unk
         }
         $rows += $row
-        Say ("  {0,-16} rep {1}: prompt {2} tok/s, gen {3} tok/s, {4} calls{5}{6}" -f $arm, $i, $row.prompt_tok_s, $row.gen_tok_s, $row.calls,
-            $(if ($row.overhead_us -ne '') { ", overhead $($row.overhead_us) us a job" } else { '' }), $(if ($eng) { ", engines max $eng" } else { '' }))
+        Say ("  {0,-16} rep {1}: prompt {2} tok/s, gen {3} tok/s, {4} calls{5}{6}{7}" -f $arm, $i, $row.prompt_tok_s, $row.gen_tok_s, $row.calls,
+            $(if ($row.overhead_us -ne '') { ", overhead $($row.overhead_us) us a job" } else { '' }), $(if ($eng) { ", engines max $eng" } else { '' }),
+            $(if ($unk) { ", $unk WAITs said UNKNOWN" } else { '' }))
     }
 }
 $csv = Join-Path $Out 'results.csv'
-$rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Path $csv
+$rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Force -Path $csv     # -Force: an older results.csv lacks unknown_waits
 $rows | Format-Table -AutoSize | Out-String -Width 300 | Set-Content -Encoding ASCII (Join-Path $Out "summary-$driver.txt")
 
 $texts = @($rows | ForEach-Object md5 | Sort-Object -Unique)
