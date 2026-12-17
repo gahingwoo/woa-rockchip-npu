@@ -1186,6 +1186,16 @@ static void test_m3(void)
     CHECK(!c.alist_status && c.escape_tasks == RKNPU_MAX_TASKS && rkx_mcdm_by_escape(&c, RKNPU_MAX_TASKS));
     rkx_mcdm_cfg_of2(NULL, "3", NULL, NULL, NULL, "-1", &c);
     CHECK(c.escape_tasks == 0 && c.queue == 3);
+    /* M3b: a WAIT again for a job a POLL already saw finish is answered
+     * from its record, on by default; only "0" turns it off */
+    CHECK(c.rewait == 1 && rkx_mcdm_rewait_of(NULL) && rkx_mcdm_rewait_of("1") && !rkx_mcdm_rewait_of("0"));
+    CHECK(rkx_mcdm_rewait_ok(100, 100, 100, 64));          /* the newest job */
+    CHECK(rkx_mcdm_rewait_ok(37, 37, 100, 64));            /* 63 jobs old: its slot is still its own */
+    CHECK(!rkx_mcdm_rewait_ok(36, 36, 100, 64));           /* 64 old: job 100 has its slot */
+    CHECK(!rkx_mcdm_rewait_ok(0, 100, 100, 64));           /* the record was cleared for a new job */
+    CHECK(!rkx_mcdm_rewait_ok(36, 100, 100, 64));          /* another job's record */
+    CHECK(!rkx_mcdm_rewait_ok(101, 101, 100, 64));         /* never submitted */
+    CHECK(!rkx_mcdm_rewait_ok(0, 0, 100, 64));             /* seq 0 is no job */
     CHECK(rkx_mcdm_bucket(1) == 0 && rkx_mcdm_bucket(4) == 1 && rkx_mcdm_bucket(5) == 2 && rkx_mcdm_bucket(16) == 2 &&
           rkx_mcdm_bucket(17) == 3 && rkx_mcdm_bucket(RKNPU_MAX_TASKS) == 3);
     /* an escaped seqno is told apart from the transport's, and the driver's

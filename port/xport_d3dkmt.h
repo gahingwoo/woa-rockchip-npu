@@ -198,8 +198,14 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         TDR); prompt's large jobs stay on Render. The
  *                         heaps are the same; a device then queues nothing
  *                         (queue 1), so its jobs never overtake each other
+ *   CHARSIU_MCDM_REWAIT   1 (default): a WAIT for a job this device has
+ *                         already seen finish (a POLL found it, so its slot
+ *                         was let go) is answered from its status record,
+ *                         as rknpu.sys answers it from the job it keeps.
+ *                         0: the M3 board run's behaviour, RKNPU_JOB_UNKNOWN
+ *                         (and one stderr line a job from device_rknpu.c)
  *
- * CHARSIU_MCDM_FAST sets none of the last two.
+ * CHARSIU_MCDM_FAST sets none of the last three.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -213,6 +219,7 @@ struct rkx_mcdm_cfg {
     unsigned int spin_us;           /* or RKX_MCDM_SPIN_AUTO */
     int alist_status;               /* CHARSIU_MCDM_ALIST=status */
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
+    int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -246,6 +253,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
         c->spin_us = (unsigned int)(atol(spin) < 0 ? 0 : atol(spin) > 100000 ? 100000 : atol(spin));
     c->alist_status = 0;
     c->escape_tasks = 0;
+    c->rewait = 1;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */
@@ -262,6 +270,27 @@ static inline void rkx_mcdm_cfg_of2(const char *fast, const char *queue, const c
     }
     if (c->escape_tasks)
         c->queue = 1;
+}
+
+/* CHARSIU_MCDM_REWAIT: only "0" turns it off. */
+static inline int rkx_mcdm_rewait_of(const char *v)
+{
+    return !(v && !strcmp(v, "0"));
+}
+
+/*
+ * M3b: may a WAIT for `want`, whose slot was already let go, be answered
+ * from the status record it finds there? Only if `want` is one of the last
+ * `slots` jobs of this device (`last` is the newest), so its slot has not
+ * been handed to a newer job, and the record is that job's (its seq is
+ * written last). charsiu's flag wait POLLs a job to completion and then
+ * WAITs for it again (charsiu_bo_poll, then charsiu_bo_prep): rknpu.sys
+ * answers that from the job it keeps; the M3 Render path said UNKNOWN.
+ */
+static inline int rkx_mcdm_rewait_ok(unsigned long long rec_seq, unsigned long long want,
+                                     unsigned long long last, unsigned int slots)
+{
+    return want != 0 && want <= last && last - want < slots && rec_seq == want;
 }
 
 /* M3: does this SUBMIT go by escape (CHARSIU_MCDM_ESCAPE_TASKS)? */

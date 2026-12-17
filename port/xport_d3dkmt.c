@@ -84,6 +84,7 @@ struct rkx_kmt {
     unsigned long long renders, render_us, signal_us, waits, wait_us, spun, slept, timeouts, norecord;
     unsigned long long heaps_made, retries;
     unsigned long long signals, swept, swept_failed, deepest;   /* M3 */
+    unsigned long long rewaits, unknown;    /* M3b: WAITs answered again from the ring; not at all */
     unsigned long long esc_jobs, esc_sub_us, esc_waits, esc_wait_us, esc_hw_us, esc_busy;    /* M3 escaped jobs */
     struct rkx_mcdm_stages stages;
 };
@@ -115,6 +116,7 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     rkx_mcdm_cfg_of2(getenv("CHARSIU_MCDM_FAST"), getenv("CHARSIU_MCDM_QUEUE"), getenv("CHARSIU_MCDM_SIGNAL"),
                      getenv("CHARSIU_MCDM_SPIN_US"), getenv("CHARSIU_MCDM_ALIST"),
                      getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
+    cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
     return TRUE;
 }
 
@@ -555,8 +557,23 @@ static int r_bo_io(struct rkx_kmt *k, unsigned int code, const void *in, unsigne
 static int esc_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
                       unsigned int *got)
 {
+    static int crumbs = -1;
+    rknpu_submit_m7_in m7;
     unsigned long long t0 = now_us();
-    int r = kmt_ioctl1(k, IOCTL_RKNPU_SUBMIT, in, inlen, out, outlen, got);
+    int r;
+
+    /* M3b: no registry breadcrumbs for an escaped job, as the Render path
+     * writes none: each is a ZwFlushKey of the SYSTEM hive, and the M3 run's
+     * escaped SUBMITs spent 50 us each on it on device 0 (book phase), all of
+     * it in the prompt's first jobs. CHARSIU_RKNPU_CRUMBS=all keeps them */
+    if (crumbs < 0)
+        crumbs = getenv("CHARSIU_RKNPU_CRUMBS") && !strcmp(getenv("CHARSIU_RKNPU_CRUMBS"), "all");
+    if (!crumbs && inlen <= sizeof(m7)) {
+        memcpy(&m7, in, inlen);
+        m7.base.flags |= RKNPU_SUBMIT_NO_CRUMBS;
+        in = &m7;
+    }
+    r = kmt_ioctl1(k, IOCTL_RKNPU_SUBMIT, in, inlen, out, outlen, got);
 
     if (r == -EBUSY)
         k->esc_busy++;
@@ -814,6 +831,22 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     o.seqno = w.seqno;
     if (w.seqno == 0 || p.seq != w.seqno || !k->status_cpu) {
         o.result = RKNPU_JOB_UNKNOWN;
+        if (cfg.rewait && k->status_cpu) {
+            /* M3b: a job already seen finished (a POLL took it): its record
+             * is still in its slot unless a newer job has the slot */
+            AcquireSRWLockShared(&k->lock);
+            memcpy(&rec, (const void *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)), sizeof(rec));
+            MemoryBarrier();
+            if (rkx_mcdm_rewait_ok(rec.seq, w.seqno, k->seq, MCDM_STATUS_SLOTS) &&
+                *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) == w.seqno) {
+                rknpu_mcdm_status_to_wait(&rec, &o);
+                o.seqno = w.seqno;
+                k->rewaits++;
+            }
+            ReleaseSRWLockShared(&k->lock);
+        }
+        if (o.result == RKNPU_JOB_UNKNOWN)
+            k->unknown++;
         goto out;
     }
     d = &k->node[p.core];
@@ -1170,11 +1203,13 @@ void rkx_kmt_close(struct rkx_kmt *k)
         if (stats_on())
             fprintf(stderr, "charsiu: rknpumcdm render: %llu jobs, Render %.1f us, signal %.1f us; %llu waits "
                     "%.1f us (%llu on the spin, %llu slept, %llu timed out, %llu without status); %llu heaps "
-                    "made, %.0f MiB at most, %llu retried after MakeResident\n",
+                    "made, %.0f MiB at most, %llu retried after MakeResident; %llu WAITs again for a finished "
+                    "job (%llu answered from its status, %llu UNKNOWN; CHARSIU_MCDM_REWAIT=%d)\n",
                     k->renders, k->renders ? (double)k->render_us / k->renders : 0.0,
                     k->renders ? (double)k->signal_us / k->renders : 0.0, k->waits,
                     k->waits ? (double)k->wait_us / k->waits : 0.0, k->spun, k->slept, k->timeouts,
-                    k->norecord, k->heaps_made, (double)k->heap.total / 1048576.0, k->retries);
+                    k->norecord, k->heaps_made, (double)k->heap.total / 1048576.0, k->retries,
+                    k->rewaits + k->unknown, k->rewaits, k->unknown, cfg.rewait);
         if (stats_on() && k->stages.jobs) {
             const struct rkx_mcdm_stages *s = &k->stages;
             double n = (double)s->jobs, ns = s->staged ? (double)s->staged : 1.0;
@@ -1200,12 +1235,10 @@ void rkx_kmt_close(struct rkx_kmt *k)
         }
         if (stats_on() && k->esc_jobs)
             fprintf(stderr, "charsiu: rknpumcdm escaped jobs (CHARSIU_MCDM_ESCAPE_TASKS=%u): %llu, SUBMIT %.1f us, "
-                    "WAIT %.1f us, NPU %.1f us, overhead %.1f us a job; %llu busy answers\n", cfg.escape_tasks,
+                    "WAIT %.1f us, NPU %.1f us a job; %llu busy answers\n", cfg.escape_tasks,
                     k->esc_jobs, (double)k->esc_sub_us / k->esc_jobs,
                     k->esc_waits ? (double)k->esc_wait_us / k->esc_waits : 0.0,
                     k->esc_waits ? (double)k->esc_hw_us / k->esc_waits : 0.0,
-                    k->esc_waits ? ((double)k->esc_sub_us / k->esc_jobs +
-                                    (double)(k->esc_wait_us - k->esc_hw_us) / k->esc_waits) : 0.0,
                     k->esc_busy);
         for (n = 0; n < RKNPU_NUM_CORES; n++)
             node_free(k, &k->node[n]);
