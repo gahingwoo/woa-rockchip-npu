@@ -270,9 +270,9 @@ function Test-Admin {
 # "NPU (experimental)" is off in setup), present with a problem (no driver, or
 # the driver failed), or started.
 function Get-NpuDevice {
-    $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Id = ''; Sddl = '' }
+    $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Id = ''; Sddl = ''; Mcdm = $false }
     try {
-        $d = Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.DeviceID -like 'ACPI\RKCP3576\*' } -ErrorAction Stop | Select-Object -First 1
+        $d = Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1
     } catch { return $r }
     if (-not $d) { return $r }
     $r.Present = $true
@@ -283,8 +283,10 @@ function Get-NpuDevice {
     $r.Started = ($r.Problem -eq 0 -and $d.Status -eq 'OK')
     $r.Status = $d.Status
     try {
-        $s = Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceID -like 'ACPI\RKCP3576\*' } -ErrorAction Stop | Select-Object -First 1
+        $s = Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1
         if ($s) { $r.Driver = "$($s.DriverVersion)  $($s.InfName)" }
+        # rknpumcdm (the RK3588's MCDM driver): any user may open it, through D3DKMT
+        try { if ((Get-PnpDeviceProperty -InstanceId $r.Id -KeyName 'DEVPKEY_Device_Service' -ErrorAction Stop).Data -eq 'rknpumcdm') { $r.Mcdm = $true } } catch { }
     } catch { }
     $k = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($r.Id)\Device Parameters"
     try {
@@ -306,7 +308,7 @@ function Write-NpuHint {
         Warn "no NPU device: enable 'NPU (experimental)' in the firmware setup. This run uses the CPU."
     } elseif (-not $d.Started) {
         Warn "the NPU has no working driver (problem $($d.Problem)). charsiu-install.ps1 --driver, from an administrator PowerShell, stages rknpu.sys. This run uses the CPU."
-    } elseif (-not (Test-Admin) -and -not $d.UserAccess) {
+    } elseif (-not $d.Mcdm -and -not (Test-Admin) -and -not $d.UserAccess) {
         Warn "rknpu.sys lets only administrators use the NPU here. Run charsiu-install.ps1 once from an administrator PowerShell (it lets ordinary users use the NPU, then restart), or run this from an administrator terminal. This run uses the CPU."
     }
 }
@@ -327,7 +329,10 @@ function Set-RunEnvironment {
     if (Test-Yes $npu) {
         Set-EnvDefault CHARSIU_NPU 1
         Set-EnvDefault CHARSIU_NPU_QUANT 1
-        Set-EnvDefault CHARSIU_NPU_W4V 1
+        # The RK3588 backend refuses int4 unless CHARSIU_NPU3588_W4=1 and
+        # then stays on the CPU: w8a8 there (the board measurements' arm)
+        $is3588 = (Get-NpuDevice).Id -like 'ACPI\RKCP3588\*'
+        Set-EnvDefault CHARSIU_NPU_W4V $(if ($is3588) { '0' } else { '1' })
         # KMAX and GROUP MUST BE EQUAL (npudev.c gates int4 on it)
         Set-EnvDefault CHARSIU_NPU_KMAX $ks
         Set-EnvDefault CHARSIU_NPU_W4_GROUP $ks
@@ -842,7 +847,13 @@ function Get-NpuCounters {
     try {
         $s = Get-Counter -Counter @('\RK3576 NPU(*)\% Busy Time', '\RK3576 NPU(*)\Jobs/sec', '\RK3576 NPU Memory\Buffer Bytes') -ErrorAction Stop
         return $s.CounterSamples
-    } catch { return $null }
+    } catch { }
+    # rknpumcdm: its cores are GPU engines ("..._engtype_rk3588 npu core 0")
+    try {
+        $s = (Get-Counter -Counter '\GPU Engine(*engtype_*npu*)\Utilization Percentage' -ErrorAction Stop).CounterSamples
+        if ($s) { return $s }
+    } catch { }
+    return $null
 }
 
 function Invoke-Ps {
@@ -886,16 +897,17 @@ function Invoke-Doctor {
     if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
     Row ($arch -eq 'ARM64') 'machine' "$arch, Windows $($os.Major).$($os.Minor).$($os.Build)"
     $d = Get-NpuDevice
-    if (-not $d.Present) { Row $false 'npu device' 'ACPI\RKCP3576 is not there: enable "NPU (experimental)" in the firmware setup' }
+    if (-not $d.Present) { Row $false 'npu device' 'ACPI\RKCP3576 / RKCP3588 is not there: enable "NPU (experimental)" in the firmware setup' }
     elseif (-not $d.Started) { Row $false 'npu driver' "problem code $($d.Problem): charsiu-install.ps1 -Driver stages rknpu.sys (then restart)" }
     else { Row $true 'npu driver' "started, $($d.Driver)" }
     if ($d.Started) {
-        if (Test-Admin) { Row $true 'npu access' 'this is an administrator session' }
+        if ($d.Mcdm) { Row $true 'npu access' 'rknpumcdm (MCDM): every user may open it' }
+        elseif (Test-Admin) { Row $true 'npu access' 'this is an administrator session' }
         elseif ($d.UserAccess) { Row $true 'npu access' 'UserAccess = 1: this user may open the NPU' }
         else { Row $false 'npu access' 'administrators only: run charsiu-install.ps1 once from an administrator PowerShell and restart, or use an administrator terminal' }
         if (-not $d.Iommu) { Row $null 'npu iommu' 'M6Iommu = 0 (bypass): the NPU stays administrators only' }
         if ($d.Sddl) { Row $null 'npu security' "$($d.Sddl)" } else { Row $null 'npu security' 'no device Security value (the class decides; an older rknpu.inf)' }
-        if (Get-NpuCounters) { Row $true 'counters' '"RK3576 NPU" performance counters are registered' }
+        if (Get-NpuCounters) { Row $true 'counters' 'NPU performance counters (rknpu, or the MCDM engines) are there' }
         else { Row $null 'counters' 'not registered; tools\rknpu-perfcounters.ps1 registers them (charsiu ps, the desktop app)' }
     }
     foreach ($e in 'charsiu_run', 'charsiu_serve', 'charsiu_check') {
