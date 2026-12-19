@@ -1,9 +1,0 @@
-rknpu-fake: 1 SUBMITs, 1 tasks (max 1 a SUBMIT), 126 entries (max 126 a stream), arena peak 1008 bytes, 0 busy, 0 refused, 1 waits (0 polled RUNNING); buffers peak 5 (0.1 MiB), largest 0.0 MiB; 6 PREP_BO, 0 FINI_BO, 0 jobs from unflushed streams; 0 SUBMITs overlapped the other core's job, 0 of them on the same CBUF window (waited); M7: 5 FINIs by SUBMIT, 1 PREPs by WAIT
-RK3588 emitter, fp16 in, fp32 out (rocket-userspace's gen_matmul_fp16)
-
-the control, M = 4, K = 128, N = 32:
-  control    M=4    K=128  N=32     128 of   128 off, worst 1.33e+14 of sum|ab|,   0% equal an fp32 sum, rotated 128 off  FAIL
-
-THE CONTROL DID NOT PASS; nothing below runs.
-Command exited with non-zero status 2
-0.00 s --f16

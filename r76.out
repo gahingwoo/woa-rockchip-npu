@@ -1,4 +1,0 @@
-Hello there
-
-[load 9 ms | staging 509 ms | prompt 2 tok in 9 ms, 218.19 tok/s | gen 4 tok in 15 ms, 262.02 tok/s | peak 331 MB]
-[spec k=auto<=5: 3 passes, 2 plain, 1 speculative; drafted 1, accepted 1 (100%), committed 4; 1.33 tok/pass; policy: 2 tok speculative, 2 tok plain (1 no draft, 1 cost gate, 0 backing off), 0 back-offs, next 8, 1 probes; step 3.7 ms, pass w2 - w4 - w6 - ms; mean plain 4.3, mean pass 6.5 ms; accept 0.83 0.50 0.50 0.50 0.50]
