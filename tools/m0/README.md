@@ -10,7 +10,7 @@ them:
 
 Result, JLCLab (LCKFB) TaishanPi 3M under Armbian edge with rocket, 2026-11-22: snapshot
 taken, and `m0_bypass` 3 of 3 `M0 BYPASS PASS` (0 of 64 wrong, canary
-unchanged). See [history](../../docs/history.md).
+unchanged).
 
 ## Files
 

@@ -22,9 +22,11 @@ the firmware and Windows come first.
 | SUBMIT phase timing (`rknputest submit-stats`) | CI only |
 | `charsiu` commands, `charsiu serve`, installer | CI only |
 | ArmSoM CM5-IO | not tried: its firmware has no NPU option |
-| RK3588 (JLCLab (LCKFB) TaishanPi 4M): driver, three cores, charsiu 0.3's RK3588 backend | CI only ([first board run](docs/rk3588.md)) |
+| RK3588 (JLCLab (LCKFB) TaishanPi 4M): `rknpu.sys`, three cores, charsiu's RK3588 backend | board-tested: driver and `rknputest info` ([RK3588](docs/rk3588.md)) |
+| RK3588 MCDM driver (`rknpumcdm.sys`, Windows 26100 and later) | board-tested: jobs through dxgkrnl, Task Manager NPU graphs, charsiu exact; decode slower than KMDF ([MCDM](docs/mcdm.md)) |
 
-No release yet: the driver and charsiu are CI artifacts.
+No release yet: the driver and charsiu are CI artifacts. After a board test,
+update this table (and the one in README.zh-CN.md).
 
 ## Result
 
@@ -42,13 +44,13 @@ Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
 
 - [Use](docs/use.md): turn the NPU on, install the driver, run a model
 - [RK3588](docs/rk3588.md): the TaishanPi 4M, install and the first checks
+- [MCDM](docs/mcdm.md): the RK3588 NPU as a Windows compute adapter (26100 and later)
 - [charsiu on Windows](docs/charsiu.md): the commands, the installer, who
   may use the NPU
 - Developers: [architecture and settings](docs/dev/architecture.md),
   [testing](docs/dev/testing.md), [performance](docs/dev/performance.md),
   [performance counters](docs/dev/perfcounters.md),
   [tools/m0](tools/m0/README.md) (the Linux measurement kit)
-- [History](docs/history.md): the milestones M0 to M8
 
 Layout: `drivers/rknpu` (the driver), `include/` (IOCTL interface, register
 streams, allow list), `port/` (charsiu's device layer and compat shims),

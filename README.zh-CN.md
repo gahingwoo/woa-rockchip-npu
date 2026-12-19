@@ -17,8 +17,10 @@
 | SUBMIT 分阶段计时（`rknputest submit-stats`） | 仅 CI |
 | `charsiu` 命令、`charsiu serve`、安装脚本 | 仅 CI |
 | ArmSoM CM5-IO | 没试过：它的固件没有 NPU 选项 |
+| RK3588（JLCLab (LCKFB) TaishanPi 4M）：`rknpu.sys`、三个核心、charsiu 的 RK3588 后端 | 板测通过：驱动和 `rknputest info`（[RK3588](docs/rk3588.md)，英文） |
+| RK3588 MCDM 驱动（`rknpumcdm.sys`，Windows 26100 及以后） | 板测通过：作业经 dxgkrnl、任务管理器 NPU 曲线、charsiu 输出一致；解码比 KMDF 慢（[MCDM](docs/mcdm.md)，英文） |
 
-还没有正式版：驱动和 charsiu 都是 CI 产物。
+还没有正式版：驱动和 charsiu 都是 CI 产物。板测之后请更新这张表（以及 README.md 里的那张）。
 
 ## 结果
 
@@ -33,7 +35,6 @@ JLCLab (LCKFB) TaishanPi 3M，Windows 11 23H2，2026-11-26，风扇开启：Llam
 - [使用](docs/zh-CN/use.md)：打开 NPU、安装驱动、跑模型
 - [Windows 上的 charsiu](docs/zh-CN/charsiu.md)：命令、安装脚本、谁能用 NPU
 - 开发文档（英文）：[架构和设置](docs/dev/architecture.md)、[测试](docs/dev/testing.md)、[性能](docs/dev/performance.md)、[性能计数器](docs/dev/perfcounters.md)、[tools/m0](tools/m0/README.md)
-- [历史](docs/history.md)（英文）：里程碑 M0 到 M8
 
 ## 许可证
 

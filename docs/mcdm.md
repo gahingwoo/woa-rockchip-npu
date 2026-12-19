@@ -1,11 +1,11 @@
-# MCDM driver for the RK3588 NPU (M3)
+# MCDM driver for the RK3588 NPU
 
-Status: M0, M1 and M2 passed on the TaishanPi 4M on 2026-12-16 (burn exact
-on 3 cores, Task Manager NPU graphs, per-engine TDR recovery). M3, first
-board run (2026-12-16): day-one passes over MCDM on 3 cores and on 1, and
-the text matches KMDF. Prompt is 10% faster than KMDF, but decode is 38%
-slower (12.06 against 19.45 tok/s). The decode fixes below are built by CI
-and **not board-tested**.
+Status: board-tested on the TaishanPi 4M (2026-12-16): burn exact on 3
+cores, Task Manager NPU graphs, per-engine TDR recovery, and charsiu's
+day-one exact over MCDM on 3 cores and on 1. Prompt is about as fast as
+KMDF, decode was about half as fast on 2026-12-17 (8.5 against 16.7 tok/s,
+Qwen3-0.6B-Q4_0). The decode fix (`CHARSIU_MCDM_REWAIT`, below) is built by
+CI and **not board-tested**.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only
 (MCDM) adapter. That is what Task Manager and DXCore list. It replaces
@@ -52,6 +52,9 @@ its error, as at M1, unless `FaultReport` is 1. One process at a time.
 | `ResetEngineStrict` | 0 | 1: ResetEngine fails when the `_DSM` reset fails, so dxgkrnl resets the whole adapter |
 | `PagingOnNode` | 1 | 0: map and unmap heaps while VidMm builds the paging buffer, and complete the paging node at once (before this switch) |
 | `PatchList` | 1 | 0: a render lists no patch locations, so dxgkrnl patches nothing before SubmitCommand (M3 A/B for the per-job cost) |
+| `NodePerfData` | 1 | 1: answer QAI 24 to 27 (NPU clock, no sensors), which Task Manager's engine graphs need; 0: refuse them |
+| `CoreEngineType` | 0 | engine type of the core nodes: 0 OTHER, 1 3D, 6 COPY, ...; `Core0EngineType` .. `Core2EngineType` set one core |
+| `NpuTemp` | 1 | 0: do not read the NPU temperature |
 
 All are read when the device starts.
 
@@ -71,7 +74,7 @@ and as the driver read it.
 
 ## What you need
 
-From one CI run of this repository's `mcdm-m3` branch (or `main` for M2):
+From one CI run of this repository's `main`:
 
 - `rknpumcdm-arm64`: the driver, `signer.cer`, this file.
 - `charsiu-m7-arm64`: `npumcdmtest.exe`, `rk3588_gemm_test.exe`, `day-one.ps1`.
@@ -267,7 +270,7 @@ overrides it.
 | `CHARSIU_MCDM_ALIST` | `all` | | `status`: a Render lists only the status ring's heap |
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
-| `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, as in the 2026-12-17 run (control only) |
+| `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
 lines, in microseconds per job: the Render call, the driver's render work,
@@ -287,12 +290,10 @@ First board run (64 tokens, medians of 3; Qwen3-0.6B-Q4_0, 3 cores):
 Decode is about 113 rounds a token, and each round pays the Render path's
 overhead. The escape switch keeps decode's small jobs off that path.
 
-You need both artifacts of one `mcdm-m3` CI run unpacked into `C:\mcdm`,
-as in "Install". You also need the KMDF package in `C:\rknpu`, the model
+You need both artifacts of one CI run unpacked into `C:\mcdm`, as in
+"Install", the KMDF package in `C:\rknpu`, the model
 `C:\npu\Qwen3-0.6B-Q4_0.gguf`, and an administrator PowerShell. Close Task
-Manager before you switch drivers. The live KMDF to MCDM switch
-bugchecked once (0x7E in rknpu.sys); this build carries the fix
-(rknpu-bigbuf 964b510).
+Manager before you switch drivers.
 
 ```
 cd C:\mcdm
@@ -328,65 +329,6 @@ Send back `C:\mcdm\m3b`. If no Render arm is within 5%, the next thing
 to try is `PatchList` 0 (the table above): restart the device and run
 `-Arms mcdm-lean,mcdm-async`.
 
-## M3b: where the decode time went (2026-12-17 run)
-
-| Arm | Prompt tok/s | Decode tok/s |
-|---|---|---|
-| kmdf | 189.6 | 16.65 |
-| mcdm | 184.4 | 8.53 |
-| mcdm-lean | 181.3 | 8.65 |
-| mcdm-hybrid (16) | 132.2 | 12.67 |
-| mcdm-escape | 115.0 | 14.50 |
-| mcdm-m0 | 128.8 | 14.17 |
-
-- Decode. charsiu's flag wait POLLs a job until it is done, then WAITs
-  for it again. rknpu.sys answers the second WAIT from the job it keeps.
-  The Render path had already let the job's slot go, so it said
-  `RKNPU_JOB_UNKNOWN`, and `device_rknpu.c` printed `WAIT result 3`:
-  22567 lines a run, one per job. The stage times show the cost. After
-  core 0's job is seen, core 1's is seen 210 us later and core 2's 95 us
-  after that, though both had finished long before. That is about 45 of
-  the 58 ms a token between mcdm and kmdf. The rest is dxgkrnl's real
-  cost a job: Render 38 to 49 us, signal 8 to 12 us, Render to
-  SubmitCommand 15 to 20 us, against 27 to 36 us for a KMDF SUBMIT. The
-  status itself is written in the ISR and seen on the spin (7504 of 7570
-  jobs), so the fence is not the cost. The bench's "overhead a job" is
-  submit to seen less the NPU time, so it also counts the time charsiu
-  was not looking.
-- The fix: the transport answers a second WAIT from the job's status
-  record while its slot is unused (`CHARSIU_MCDM_REWAIT`, default 1).
-  The jobs still go through dxgkrnl. The per-device `NPU ms` count was
-  short for the same reason and is right again.
-- Prompt with escape. With `ESCAPE_TASKS=16` hybrid sent every job by
-  escape (`render: 0 jobs`): this model's prompt jobs have 5 to 16
-  tasks and its decode jobs 2 to 4. Escaped SUBMITs wrote registry
-  breadcrumbs, a ZwFlushKey each, on every device's first 16 jobs, which
-  are prompt jobs (book phase 50 us a SUBMIT on device 0, KMDF 7.5).
-  The Render path writes none. They also copy their streams out of
-  write-combined heap memory (copy phase 7 to 16 us, KMDF 1.4 to 3), and
-  each POLL is a kernel round trip. Escaped jobs in the heaps now skip
-  the breadcrumbs (`CHARSIU_RKNPU_CRUMBS=all` keeps them), and hybrid
-  is `ESCAPE_TASKS=4`.
-- Engines 0.0% on mcdm rep 1: the first sampled run of the session. The
-  first `Get-Counter` loads PDH for seconds and its wildcard found only
-  earlier processes' instances. The bench now loads the counters first
-  and reads only the running process's instances.
-
-Board test (CI run of `mcdm-m3b`, both artifacts in `C:\mcdm`):
-
-```
-cd C:\mcdm
-.\npu-driver.ps1 -Use kmdf
-.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect kmdf -Out C:\mcdm\m3b2
-.\npu-driver.ps1 -Use mcdm
-.\mcdm-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Expect mcdm -Out C:\mcdm\m3b2
-```
-
-PASS for M3b: mcdm-m3 still prints `WAITs said UNKNOWN` and runs at about
-8.5 tok/s, while mcdm shows none and decodes well above it. The new
-`rknpumcdm render:` line says how many WAITs came again and how they were
-answered.
-
 ## One process at a time, and GpuMmu
 
 In physical mode dxgkrnl lets one process at a time have a device on the
@@ -399,27 +341,8 @@ counters (`npumcdmtest stats`) also needs a device, so run it in the same
 window after charsiu, not beside it.
 
 GpuMmu (a page table per process on the RK IOMMU) would lift that limit.
-It is not planned for now: charsiu runs one process, and rknpu.sys never
-shared a core between processes either. Do it only if several NPU
-processes become a requirement. The plan:
-
-1. Caps: `GpuMmuSupported`, `DXGK_GPUMMUCAPS` with 2 levels (a
-   1024-entry directory and 1024 x 4 KiB tables, the RK IOMMU v2 format),
-   `MaxAllocationListSlotId` 0, and `DXGK_VIDMMCAPS` with virtual
-   addressing.
-2. DDIs: CreateProcess and DestroyProcess (a root table per process),
-   GetRootPageTableSize, SetRootPageTable (store the DTE per context),
-   UpdatePageTable through the paging node (BuildPagingBuffer
-   `UPDATE_PAGE_TABLE`, `FLUSH_TLB`), and SubmitCommandVirtual.
-3. Job start: write the context's DTE and zap the TLB, which `iommu.c`
-   already does for every job.
-4. Transport: CreateContextVirtual, MapGpuVirtualAddress per heap, and
-   SubmitCommand with no allocation list.
-5. Tests: host tests for the page table writer against the v2 format; on
-   the board, burn and day-one, then two processes.
-
-Estimate: 1.5k to 2.5k lines and 3 to 5 weeks. maliwddm's GpuMmu, the
-only reference, never ran on a board.
+It is not planned: charsiu runs one process, and rknpu.sys never shared a
+core between processes either.
 
 ## Back out to rknpu.sys
 
@@ -444,92 +367,21 @@ reg add HKLM\OFF\ControlSet001\Services\rknpumcdm /v Start /t REG_DWORD /d 4 /f
 reg unload HKLM\OFF
 ```
 
-## Why the M0 SUBMIT took 2.4 ms
+## Registry breadcrumbs
 
-The M0 board run showed SUBMIT at 2.43 ms, 2.06 ms of it in the `book`
-phase. That phase is the job record, a barrier, and the SUBMIT
-breadcrumb: six registry values under `Device Parameters`, then
-`ZwFlushKey`. The flush writes the SYSTEM hive to the eMMC. It is the only
-I/O in the phase. charsiu writes breadcrumbs for a device's first 16
-SUBMITs (`CHARSIU_RKNPU_CRUMBS`). `rk3588_gemm_test` opens one device and
-submits about 20 jobs in all, so most of its SUBMITs pay for the flush.
-A long run such as a Llama decode leaves the breadcrumbs off after 16, and
-there SUBMIT is about 0.1 ms. `rknpu.sys` runs the same code, so it pays
-the same on this test. To check, run `rk3588_gemm_test` over `mcdm-escape`
-with `set CHARSIU_RKNPU_CRUMBS=off`: `book` should drop to a few
-microseconds.
-
-The Render path writes no breadcrumbs. A refused stream, a fault or a
-timeout is still logged.
+charsiu writes a breadcrumb for a device's first 16 SUBMITs over the
+escape (`CHARSIU_RKNPU_CRUMBS`): six registry values under
+`Device Parameters`, then `ZwFlushKey`, which writes the SYSTEM hive to the
+eMMC and costs about 2 ms a SUBMIT. Short tests such as `rk3588_gemm_test`
+pay it on most SUBMITs; set `CHARSIU_RKNPU_CRUMBS=off` to measure without
+it. Escaped jobs in the heaps skip them (`CHARSIU_RKNPU_CRUMBS=all` keeps
+them). The Render path writes none; a refused stream, a fault or a timeout
+is still logged.
 
 ## Known open points
 
-- First M1 board run (CI 49712754730): every job was rendered but reached
-  SubmitCommand without its record, so nothing ran and `burn` failed. The
-  render now advances the private-data cursor past the record
-  (`drivers/rknpumcdm/nmpriv.h`). `npumcdmtest` prints what dxgkrnl
-  handed over (`last submission's private data`) and the empty renders.
-- Second M1 board run (82e3fe4): `burn 30` exact in every round, 8644 jobs
-  a core through dxgkrnl, but 2 jobs on core 2 never ended and dxgkrnl
-  reset the engine. The one ISR looks at all three cores; a core whose
-  task finished between its RAW_STATUS and STATUS reads was taken for an
-  interrupt outside a job and stopped (`hw.c`, rknpumcdm only). Fixed.
-  "Submissions without a job" counts paging-node submissions too: one per
-  heap map or unmap (133 + 127 = 260 in that run).
-- Same run: Task Manager's NPU engine graphs stayed at 0% while burn ran
-  about 284 jobs/s a core. Not explained yet. `burn` now ends with
-  dxgkrnl's own running time per node (D3DKMTQueryStatistics, adapter and
-  this process). If it is above 0, dxgkrnl counts the time and the gap is
-  in what Task Manager draws; at 0, dxgkrnl does not count our packets.
-  The first readout said "not reported" for every node: the query's buffer
-  was not 8-byte aligned. It now prints each query's status, the adapter
-  query (segments, nodes) and the PDH `GPU Engine` counters Task Manager
-  reads. `npumcdmtest stats` prints the same totals at any time.
-- Third run (6c8f446, 26H2): 52059 jobs a core, Task Manager flat, PDH
-  0 ms on the cores and 6.9 ms on the paging node, NODE and NODE2
-  `0xC00000BB`, PROCESS_NODE `0xC000000D`. dxgkrnl answers NODE (2.4 and
-  up) by asking the driver for `DXGKQAITYPE_NODEPERFDATA`, which
-  rknpumcdm did not answer: `0xC00000BB` is the driver's own answer
-  (`QAI_24` in the registry trace). The PDH and PROCESS_NODE readings
-  were taken when this process had no device on the adapter: charsiu
-  closes its device after every round. `burn` now keeps a device with a
-  context on each core and samples once a second. Two switches in
-  Device Parameters, read when the device starts:
-
-  | Value | Default | Meaning |
-  |---|---|---|
-  | `NodePerfData` | 1 | 1: answer QAI 24 to 27 (NPU clock, no sensors); 0: refuse them |
-  | `CoreEngineType` | 0 | engine type of the core nodes: 0 OTHER, 1 3D, 6 COPY, ... |
-  | `Core0EngineType` .. `Core2EngineType` | `CoreEngineType` | the same for one core |
-
-  `npumcdmtest` prints them and how often dxgkrnl asked QAI 24 to 27.
-- Fourth run (7e8a055, 26H2, burn 60, `NodePerfData` 1): Task Manager's
-  NPU 0 graphs move, cores 0/1/2 at 6/8/8%. NODE, NODE2, PROCESS_NODE and
-  PDH agree: 7.1, 9.1 and 9.3% (892 jobs a second a core). With
-  `NodePerfData` 0 the cores already read 5.5 to 7% over PDH and
-  PROCESS_NODE, so dxgkrnl was counting all along. `NodePerfData` is on
-  by default since. Task Manager's memory fields stay at 0.0 GB: burn's
-  buffers are VidMm allocations, but one 16 MiB heap (see "NPU memory in
-  Task Manager").
-- M1 on the board: whether VidMm maps the heaps the way maliwddm's
-  allocations are mapped (`maps` in `MCDM_INFO` counts them), whether
-  `D3DKMTLock2` and the monitored fence signal work in physical mode, and
-  what a Render costs. If a heap cannot be made, the transport says so once
-  and stays on the escape path.
-- Microsoft's guidelines say MCDM needs virtual addressing. They also allow a
-  "prototype" adapter with neither GpuMmu nor IoMmu. If 26300 refuses physical
-  mode, step 1 shows it, and GpuMmu moves into M0.
-- dxgkrnl owns the interrupts. The driver checks all three cores on every
-  interrupt. If only one line is connected, jobs on cores 1 and 2 time out.
-  Step 4's interrupt counts will show it.
-- M2, not yet on the board: whether dxgkrnl resets one engine (expected)
-  or the adapter, whether the `_DSM` reset works through dxgkrnl, how long
-  recovery takes. `FaultReport` 1 has no test: the stream check refuses a
-  bad address, so a fault needs a stream that reads past the end of a
-  heap. `MaxAllocationListSlotId` stays 256: in physical mode the render's
-  patch locations name the slots; 0 belongs with GpuMmu (M3).
-- The `_DSM` core reset goes through `DxgkCbEvalAcpiMethod`. Nothing calls it
-  unless a job times out or faults; `npumcdmtest hang` is its first test.
+- `FaultReport` 1 has no test: the stream check refuses a bad address, so
+  a fault needs a stream that reads past the end of a heap.
 - The "RK3576 NPU" performance counters register, but their manifest names
   `rknpu.sys`.
 

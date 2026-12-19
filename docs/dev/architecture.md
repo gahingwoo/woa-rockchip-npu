@@ -1,7 +1,6 @@
 # Architecture
 
-How the NPU driver and the charsiu port work, and their settings. How they
-got here: [history](../history.md).
+How the NPU driver and the charsiu port work, and their settings.
 
 ## Shape
 
