@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-在 Windows on Arm 上使用 Rockchip 芯片的 NPU：一个 KMDF 驱动（`rknpu.sys`），加上 [charsiu](https://github.com/gahingwoo/charsiu) 大模型运行时的移植，让在 Linux 上能用 NPU 跑的模型，在 Windows 上也能跑。目前支持 RK3576，RK3588 的支持正在进行中。
+在 Windows on Arm 上使用 Rockchip 芯片的 NPU：一个 KMDF 驱动（`rknpu.sys`），加上 [charsiu](https://github.com/gahingwoo/charsiu) 大模型运行时的移植，让在 Linux 上能用 NPU 跑的模型，在 Windows 上也能跑。目前支持 RK3576，RK3588 已在 TaishanPi 4M 上板测（Windows 26100 起用 MCDM）。
 
 第一次接触这些板子？请从 [edk2-rk3576](https://github.com/gahingwoo/edk2-rk3576/blob/main/README.zh-CN.md) 开始：先装好固件和 Windows。
 
@@ -20,7 +20,7 @@
 | RK3588（JLCLab (LCKFB) TaishanPi 4M）：`rknpu.sys`、三个核心、charsiu 的 RK3588 后端 | 板测通过：驱动和 `rknputest info`（[RK3588](docs/rk3588.md)，英文） |
 | RK3588 MCDM 驱动（`rknpumcdm.sys`，Windows 26100 及以后） | 板测通过：作业经 dxgkrnl、任务管理器 NPU 曲线、charsiu 输出一致；解码比 KMDF 慢（[MCDM](docs/mcdm.md)，英文） |
 
-还没有正式版：驱动和 charsiu 都是 CI 产物。板测之后请更新这张表（以及 README.md 里的那张）。
+驱动和 charsiu 随 [woa-rockchip 0.8.0](https://github.com/gahingwoo/woa-rockchip/releases/tag/0.8.0) 及以后的版本发布（驱动包和工具包），本仓库没有单独的正式版。板测之后请更新这张表（以及 README.md 里的那张）。
 
 ## 结果
 
