@@ -371,6 +371,7 @@ typedef struct _DEVICE_CONTEXT {
     LIST_ENTRY      BoHash[RKNPU_BO_HASH];
 
     /* M7 */
+    ULONG           TaskGapUs;      /* Device Parameters\NpuTaskGapUs, a test: wait before a task starts */
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
 
     NPU_CLK         Clk;

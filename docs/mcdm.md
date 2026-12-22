@@ -349,6 +349,9 @@ once for 60 s, and no process dies. Further numbers: cores (3), jobs
 outstanding on a device (2), and 1 for cached heaps only, checked against
 the CPU (2).
 
+`npu_cache_test.exe matrix` narrows a failure down: ten rows, each with one
+thing left out, three runs of 5 s each, and how many runs of each failed.
+
 ## NPU clock
 
 RK3588 only, both drivers. If the firmware offers 1 GHz (setup, "NPU
@@ -377,6 +380,7 @@ change, delete the value to go back):
 | `NpuRingMHz` | 1000 | the ring's highest clock; 0: leave the ring as the firmware set it |
 | `NpuReadMargin` | 2 | 0 to 7; 8: leave it as it is |
 | `NpuClockIdle` | 1 | 0: stay at the full clock between jobs |
+| `NpuTaskGapUs` | 0 | wait this many microseconds (50 at most) before each task starts, at any clock |
 
 `NpuRingNow` in that key is what came out: MHz in the low 16 bits, then 8
 bits ring length, 4 bits read margin, 4 bits the margin before.

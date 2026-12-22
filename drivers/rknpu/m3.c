@@ -268,6 +268,9 @@ NpuM3DeviceInit(
         RtlInitUnicodeString(&name, L"M7WakeBoost");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->WakeBoost = v > 8 ? 8 : (KPRIORITY)v;
+        RtlInitUnicodeString(&name, L"NpuTaskGapUs");
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
+            Ctx->TaskGapUs = v > 50 ? 50 : v;
     }
     if (Ctx->Mmu.On && !NT_SUCCESS(NpuMmuInit(Ctx))) {
         RKNPU_LOG("IOMMU mode: no memory for the page directory; running in bypass mode");
@@ -367,6 +370,8 @@ NpuHwSubmit(
     ULONG sp = S_POINTER_PP_EN | S_POINTER_EXECUTER_PP_EN | S_POINTER_PP_MODE | (S_POINTER_CORE_BIT * N);
 
     j->NextTask++;
+    if (Ctx->TaskGapUs)
+        KeStallExecutionProcessor(Ctx->TaskGapUs);
     NpuWr(Ctx, base + PC_BASE_ADDRESS, 0x1);
     NpuWr(Ctx, base + CNA_S_POINTER, sp);
     NpuWr(Ctx, base + CORE_S_POINTER, sp);
@@ -2231,6 +2236,15 @@ NpuMcdmCopyStreamsLocked(
         at += bytes;
     }
     NpuDevCopy(Dst, Shadow, at, FALSE);
+    /*
+     * Out of this CPU's write buffers, with whatever the caller wrote to its
+     * write-combined heaps: the job may be started by another CPU, whose own
+     * barrier does not wait for these.
+     */
+    KeMemoryBarrier();
+#if defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -2299,6 +2313,12 @@ NpuMcdmJobStopLocked(
         return FALSE;
     j->RawStatus = NpuRd(Ctx, base + PC_INTERRUPT_RAW_STATUS);
     j->TaskStatus = NpuRd(Ctx, base + PC_TASK_STATUS);
+    /* where it stood: the IOMMUs' status (instance 1 above, instance 0
+     * below) and the stream the PC was given */
+    j->FaultStatus = NpuRd(Ctx, NpuMmuBase(Ctx, N, 0) + RK_MMU_STATUS) & 0xFFFF;
+    if (NpuMmuCount(Ctx, N) > 1)
+        j->FaultStatus |= NpuRd(Ctx, NpuMmuBase(Ctx, N, 1) + RK_MMU_STATUS) << 16;
+    j->FaultAddr = NpuRd(Ctx, base + PC_BASE_ADDRESS);
     NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
     NpuWr(Ctx, base + PC_OPERATION_ENABLE, 0);
     NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);

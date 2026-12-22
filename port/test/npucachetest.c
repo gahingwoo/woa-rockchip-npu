@@ -3,11 +3,18 @@
  *
  *   npu_cache_test [seconds, default 300] [seed]
  *   npu_cache_test live [seconds, default 60] [processes, 3] [cores, 3] [lanes, 2] [kinds, 2]
+ *                       [tasks, 3] [shape, 0] [extras, 1]
+ *   npu_cache_test matrix [seconds a run, default 5] [runs, default 3]
  *
  * "live": that many processes at once run step 3 and nobody dies. lanes: jobs
  * outstanding on a device; kinds 1: every job on a cached device only,
  * checked against the CPU. 1 process, 1 lane and 1 kind never queue a job
- * behind another.
+ * behind another. tasks: the most in a job. shape: 0 random, 1 the largest
+ * only, 2 the smallest only. extras 0: buffers are never made again, and the
+ * CPU neither reads nor writes an output while a job runs.
+ *
+ * "matrix": "live" with one process, one row for each thing left out, and
+ * how many of its runs failed. A run ends at its first failure.
  *
  * For rknpumcdm on the RK3588, where CHARSIU_MCDM_CACHED decides how a
  * device's heaps are mapped. Every job runs twice, on a device with cached
@@ -76,6 +83,7 @@ struct lane {
 };
 
 static unsigned cores = CORES, nlanes = LANES, kinds = 2;
+static unsigned max_tasks = TASKS, shape_mode, extras = 1;
 static struct charsiu_device *dev[CORES][2];
 static struct lane lanes[CORES][LANES];
 static int no_fini;             /* the second control */
@@ -199,7 +207,7 @@ static void mm_of(struct rk3588_mm *mm, const struct shape *t)
 static void lane_shape(struct lane *l)
 {
 	size_t in = 0, wt = 0, out = 0, end = l->out[0].size;
-	unsigned want = 1 + rnd(TASKS), i;
+	unsigned want = 1 + rnd(max_tasks), i;
 
 	l->tasks = 0;
 	for (i = 0; i < want; i++) {
@@ -210,6 +218,11 @@ static void lane_shape(struct lane *l)
 		t->h = 4u << rnd(4);
 		t->k = 32 * (1 + rnd(KMAX / 32));
 		t->n = 32 * (1 + rnd(NMAX / 32));
+		if (shape_mode) {
+			t->h = shape_mode == 1 ? HMAX : 4;
+			t->k = shape_mode == 1 ? KMAX : 32;
+			t->n = shape_mode == 1 ? NMAX : 32;
+		}
 		in += 256 * (size_t)rnd(16);
 		wt += 1024 * (size_t)rnd(8);
 		for (;;) {
@@ -245,7 +258,7 @@ static void lane_shape(struct lane *l)
 static void lane_submit(struct lane *l, unsigned core)
 {
 	struct charsiu_task task[2][TASKS];
-	int all = !l->kept || rnd(2), weights = all || !rnd(3), scribble = !rnd(4);
+	int all = !l->kept || rnd(2), weights = all || !rnd(3), scribble = extras && !rnd(4);
 	unsigned i, j, order = rnd(2);
 
 	if (all)
@@ -325,6 +338,8 @@ static void lane_peek(struct lane *l)
 	static volatile unsigned sink;
 	unsigned i, lines = (unsigned)(l->out[0].size / 64), n = rnd(2000);
 
+	if (!extras)
+		return;
 	for (i = 0; i < n; i++)
 		sink += *(volatile unsigned *)((char *)l->out[0].map + 64 * (size_t)rnd(lines));
 }
@@ -360,9 +375,16 @@ static void lane_check(struct lane *l, unsigned core)
 	size_t size = l->out[0].size, at;
 
 	for (i = 0; i < kinds; i++)
-		if (charsiu_bo_prep(dev[core][i ^ first], &l->out[i ^ first], WAIT_NS))
+		if (charsiu_bo_prep(dev[core][i ^ first], &l->out[i ^ first], WAIT_NS)) {
+			unsigned j;
+
+			printf("  FAILED after %llu jobs: core %u, %u tasks:", n_jobs, core, l->tasks);
+			for (j = 0; j < l->tasks; j++)
+				printf(" M %u K %u N %u;", l->t[j].h, l->t[j].k, l->t[j].n);
+			printf("\n");
 			die((i ^ first) ? "a job failed or timed out on the write-combined device" :
 			    "a job failed or timed out on the cached device");
+		}
 	n_bytes += size;
 	if (memcmp(c, u, size)) {
 		size_t lo = size, hi = 0, bad = 0, stale = 0;
@@ -469,7 +491,7 @@ static void round_run(void)
 		struct lane *l = &lanes[order[i] / nlanes][order[i] % nlanes];
 
 		/* its device may still run the other lane's job */
-		if (!rnd(24)) {
+		if (extras && !rnd(24)) {
 			lane_free(l, order[i] / nlanes);
 			lane_make(l, order[i] / nlanes);
 		}
@@ -586,18 +608,22 @@ static int run_for(unsigned seconds)
 	return n_bad || n_wrong;
 }
 
+#define LIVE_ARGS  8
+
 /* "live": processes at once, none of which dies */
 static int live(int argc, char **argv)
 {
-	unsigned v[5] = { 60, 3, CORES, LANES, 2 }, i, bad = 0;
-	const unsigned lo[5] = { 1, 1, 1, 1, 1 }, hi[5] = { 86400, 8, CORES, LANES, 2 };
+	unsigned v[LIVE_ARGS] = { 60, 3, CORES, LANES, 2, TASKS, 0, 1 }, i, bad = 0;
+	const unsigned lo[LIVE_ARGS] = { 1, 1, 1, 1, 1, 1, 0, 0 };
+	const unsigned hi[LIVE_ARGS] = { 86400, 8, CORES, LANES, 2, TASKS, 2, 1 };
 	int child_run = argc > 1 && !strcmp(argv[1], "--live");
 
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < LIVE_ARGS; i++) {
 		if (argc > (int)i + 2)
 			v[i] = (unsigned)strtoul(argv[i + 2], NULL, 0);
 		if (v[i] < lo[i] || v[i] > hi[i]) {
-			printf("NOT RUN: live [seconds] [processes 1..8] [cores 1..3] [lanes 1..2] [kinds 1..2]\n");
+			printf("NOT RUN: live [seconds] [processes 1..8] [cores 1..3] [lanes 1..2] [kinds 1..2] "
+			       "[tasks 1..3] [shape 0..2] [extras 0..1]\n");
 			return 2;
 		}
 	}
@@ -606,11 +632,14 @@ static int live(int argc, char **argv)
 		cores = v[2];
 		nlanes = v[3];
 		kinds = v[4];
+		max_tasks = v[5];
+		shape_mode = v[6];
+		extras = v[7];
 		bad = (unsigned)run_for(v[0]);
 		if (child_run)
 			return (int)bad;
 	} else {
-		char n[5][16];
+		char n[LIVE_ARGS][16];
 #ifdef _WIN32
 		char path[MAX_PATH * 3], quoted[MAX_PATH * 3 + 2];
 		intptr_t p[8];
@@ -618,7 +647,7 @@ static int live(int argc, char **argv)
 		pid_t p[8];
 #endif
 
-		for (i = 0; i < 5; i++)
+		for (i = 0; i < LIVE_ARGS; i++)
 			snprintf(n[i], sizeof(n[i]), "%u", v[i]);
 		fflush(stdout);
 #ifdef _WIN32
@@ -626,7 +655,8 @@ static int live(int argc, char **argv)
 			return 2;
 		snprintf(quoted, sizeof(quoted), "\"%s\"", path);
 		for (i = 0; i < v[1]; i++)
-			p[i] = _spawnl(_P_NOWAIT, path, quoted, "--live", n[0], n[1], n[2], n[3], n[4], (char *)NULL);
+			p[i] = _spawnl(_P_NOWAIT, path, quoted, "--live", n[0], n[1], n[2], n[3], n[4], n[5], n[6],
+				       n[7], (char *)NULL);
 		for (i = 0; i < v[1]; i++) {
 			int st = -1;
 
@@ -637,7 +667,8 @@ static int live(int argc, char **argv)
 		for (i = 0; i < v[1]; i++) {
 			p[i] = fork();
 			if (p[i] == 0) {
-				execl(argv[0], argv[0], "--live", n[0], n[1], n[2], n[3], n[4], (char *)NULL);
+				execl(argv[0], argv[0], "--live", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7],
+				      (char *)NULL);
 				_exit(2);
 			}
 		}
@@ -652,6 +683,71 @@ static int live(int argc, char **argv)
 	printf("%s: live, %u s, %u processes (%u failed), %u cores, %u lanes, %u kinds\n", bad ? "FAIL" : "PASS",
 	       v[0], v[1], bad, v[2], v[3], v[4]);
 	return bad ? 1 : 0;
+}
+
+/* one thing left out at a time; every run is a process of its own */
+static int matrix(int argc, char **argv)
+{
+	static const struct {
+		const char *what, *a[6];        /* cores lanes kinds tasks shape extras */
+	} row[] = {
+		{ "everything",                                 { "3", "2", "2", "3", "0", "1" } },
+		{ "one task a job",                             { "3", "2", "2", "1", "0", "1" } },
+		{ "no job queued behind another",               { "3", "1", "1", "3", "0", "1" } },
+		{ "not queued, one task",                       { "3", "1", "1", "1", "0", "1" } },
+		{ "one core",                                   { "1", "2", "2", "3", "0", "1" } },
+		{ "one core, not queued",                       { "1", "1", "1", "3", "0", "1" } },
+		{ "one core, not queued, one task",             { "1", "1", "1", "1", "0", "1" } },
+		{ "largest shape only (M 32 K 512 N 512)",      { "3", "2", "2", "3", "1", "1" } },
+		{ "smallest shape only (M 4 K 32 N 32)",        { "3", "2", "2", "3", "2", "1" } },
+		{ "no buffer made again or touched by the CPU", { "3", "2", "2", "3", "0", "0" } },
+	};
+	const unsigned rows = sizeof(row) / sizeof(row[0]);
+	unsigned seconds = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 5;
+	unsigned runs = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 0) : 3, i, j, bad[16] = { 0 }, all = 0;
+	char s[16];
+
+	if (!seconds || !runs)
+		return 2;
+	snprintf(s, sizeof(s), "%u", seconds);
+	for (j = 0; j < runs; j++)              /* rows interleaved, so a drift does not favour one */
+		for (i = 0; i < rows; i++) {
+			const char *const *a = row[i].a;
+			int r;
+#ifdef _WIN32
+			char path[MAX_PATH * 3], quoted[MAX_PATH * 3 + 2];
+#else
+			int st = 0;
+			pid_t p;
+#endif
+
+			printf("%u.%u %s\n", i + 1, j + 1, row[i].what);
+			fflush(stdout);
+#ifdef _WIN32
+			(void)argv;
+			if (!GetModuleFileNameA(NULL, path, sizeof(path)))
+				return 2;
+			snprintf(quoted, sizeof(quoted), "\"%s\"", path);
+			r = (int)_spawnl(_P_WAIT, path, quoted, "--live", s, "1", a[0], a[1], a[2], a[3], a[4], a[5],
+					 (char *)NULL);
+#else
+			p = fork();
+			if (p == 0) {
+				execl(argv[0], argv[0], "--live", s, "1", a[0], a[1], a[2], a[3], a[4], a[5],
+				      (char *)NULL);
+				_exit(2);
+			}
+			r = p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st);
+#endif
+			bad[i] += r != 0;
+		}
+	printf("failed runs of %u, %u s each:\n", runs, seconds);
+	for (i = 0; i < rows; i++) {
+		printf("  %2u  %u  %s\n", i + 1, bad[i], row[i].what);
+		all += bad[i];
+	}
+	printf("%s: matrix\n", all ? "FAIL" : "PASS");
+	return all ? 1 : 0;
 }
 
 /* a control: how many of these jobs came out different */
@@ -690,6 +786,8 @@ int main(int argc, char **argv)
 	}
 	if (argc > 1 && (!strcmp(argv[1], "live") || !strcmp(argv[1], "--live")))
 		return live(argc, argv);
+	if (argc > 1 && !strcmp(argv[1], "matrix"))
+		return matrix(argc, argv);
 	if (argc > 1)
 		seconds = (unsigned)strtoul(argv[1], NULL, 0);
 	seed = argc > 2 ? strtoull(argv[2], NULL, 0) : rkx_now_us() * 0x9E3779B97F4A7C15ull;

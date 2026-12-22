@@ -359,9 +359,10 @@ done:
 	case RKNPU_JOB_TIMEOUT:
 		dev->timeouts++;
 		fprintf(stderr, "charsiu: rknpu job %llu on core %u TIMED OUT after %u ms: "
-			"%u of %u tasks, raw 0x%08x, task_status 0x%08x, reset 0x%08x\n",
+			"%u of %u tasks, raw 0x%08x, task_status 0x%08x, reset 0x%08x, "
+			"IOMMU 0x%08x, stream at 0x%08x\n",
 			o.seqno, o.core, ms, o.tasks_done, o.task_count, o.raw_status,
-			o.task_status, o.reset_status);
+			o.task_status, o.reset_status, o.fault_status, o.fault_addr);
 		return dev->last_err = -ETIMEDOUT;
 	case RKNPU_JOB_MMU_FAULT:
 		dev->dma_errors++;
