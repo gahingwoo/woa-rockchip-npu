@@ -14,7 +14,17 @@
  * job that starts while the DPC goes idle is seen by its second look; the
  * worst case is a few microseconds at a lower clock, never a wrong one.
  *
- * Device Parameters\NpuClock = 0 turns it off (750 MHz).
+ * Before the first job the ring is made as long as it takes to be at
+ * most 1000 MHz, the OPP table's highest clock, and the NPU's memories get
+ * the read margin the vendor kernel sets at this voltage; both go back to
+ * what the firmware left when the driver stops.
+ *
+ * Device Parameters\NpuClock = 0 turns it off (750 MHz, nothing written).
+ * For tests: NpuRingMHz (default 1000, 0 leaves the ring as it is),
+ * NpuReadMargin (default 2, 8 leaves it) and NpuClockIdle (default 1, 0
+ * stays at the full clock between jobs). NpuRingNow says what came out:
+ * MHz in [15:0], the length in [23:16], the margin in [27:24],
+ * the margin before in [31:28].
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -32,6 +42,8 @@
 /* Where the vendor kernel counts the ring (npu_opp_table, rockchip,pvtm-offset).
  * Not 0x24, which TF-A reads: that is NPU_GRF_NPUTOP_CON, and read 0 on the board. */
 #define NPU_GRF_PVTPLL_COUNT    0x50u
+#define NPU_GRF_PVTPLL_CON0_H   0x10u       /* [5:0] length, write mask above */
+#define NPU_GRF_MEM_CFGS        3u          /* + 0, 4, 8: read margin in [4:2] */
 #define NPU_GRF_GATE_CON        29u         /* PCLK_NPU_GRF: CLKGATE_CON29 bit 13 */
 #define NPU_GRF_GATE_BIT        0x2000u
 
@@ -84,6 +96,87 @@ NpuClkRingHz(
         (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Cru + CRU_GATE(NPU_GRF_GATE_CON))) & NPU_GRF_GATE_BIT))
         return 0;
     return rknpu_clk_ring_hz(READ_REGISTER_ULONG((volatile ULONG *)(grf + NPU_GRF_PVTPLL_COUNT)));
+}
+
+static ULONG
+ClkKnob(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_z_ PCWSTR Name,
+    _In_ ULONG Default
+    )
+{
+    UNICODE_STRING n;
+    ULONG v = Default;
+
+    RtlInitUnicodeString(&n, Name);
+    if (Ctx->CrumbKey && !NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &n, &v)))
+        v = Default;
+    return v;
+}
+
+static VOID
+GrfWr(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Off,
+    _In_ ULONG Value
+    )
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->Clk.Grf + Off), Value);
+}
+
+/*
+ * The ring's length and the memories' read margin (rknpu_clk.h), with the
+ * NPU idle on clk_npu_dsu0: neither changes under a job. PASSIVE_LEVEL.
+ */
+static VOID
+ClkRingPrepare(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"NpuRingNow");
+    ULONG max = ClkKnob(Ctx, L"NpuRingMHz", RKNPU_CLK_RING_MHZ);
+    ULONG rm = ClkKnob(Ctx, L"NpuReadMargin", RKNPU_CLK_RM_850MV);
+    ULONG len = RKNPU_CLK_RING_LEN, next, mhz, i, now, was;
+    LARGE_INTEGER wait;
+
+    Ctx->Clk.RmSaved = FALSE;
+    was = (READ_REGISTER_ULONG((volatile ULONG *)Ctx->Clk.Grf) >> 2) & 7u;
+    if (rm < 8) {
+        for (i = 0; i < NPU_GRF_MEM_CFGS; i++) {
+            Ctx->Clk.Rm[i] = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Clk.Grf + i * 4));
+            GrfWr(Ctx, i * 4, rknpu_clk_rm_set(Ctx->Clk.Rm[i], rm));
+        }
+        Ctx->Clk.RmSaved = TRUE;
+    }
+    for (;;) {
+        mhz = NpuClkRingHz(Ctx) / 1000000u;
+        next = rknpu_clk_ring_next(len, mhz, max);
+        if (next == len)
+            break;
+        len = next;
+        GrfWr(Ctx, NPU_GRF_PVTPLL_CON0_H, 0x003F0000u | len);
+        wait.QuadPart = -20000;         /* 2 ms: the count takes 1.1 (vendor pvtm-sample-time) */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &wait);
+    }
+    now = (READ_REGISTER_ULONG((volatile ULONG *)Ctx->Clk.Grf) >> 2) & 7u;
+    RKNPU_LOG("clock: ring at %u MHz with length %u, read margin %u (was %u)", mhz, len, now, was);
+    if (Ctx->CrumbKey)
+        (VOID)NpuKeyAssignULong(Ctx->CrumbKey, &name, mhz | len << 16 | now << 24 | was << 28);
+}
+
+/* What the firmware left; the _DSM offer to the next driver asks for its
+ * length. The NPU idle on clk_npu_dsu0. */
+static VOID
+ClkRingRestore(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    ULONG i;
+
+    GrfWr(Ctx, NPU_GRF_PVTPLL_CON0_H, 0x003F0000u | RKNPU_CLK_RING_LEN);
+    for (i = 0; Ctx->Clk.RmSaved && i < NPU_GRF_MEM_CFGS; i++)
+        GrfWr(Ctx, i * 4, Ctx->Clk.Rm[i]);
+    Ctx->Clk.RmSaved = FALSE;
 }
 
 /* Millidegrees of the TSADC's NPU channel. FALSE: no reading. */
@@ -139,7 +232,7 @@ ClkDpc(
         InterlockedIncrement(&ctx->Clk.HotCount);
 
     last = InterlockedCompareExchange64(&ctx->Clk.LastUse, 0, 0);
-    if (!ClkJobRunning(ctx) && KeQueryInterruptTime() - (ULONGLONG)last > NPU_CLK_IDLE_100NS) {
+    if (!ctx->Clk.NoIdle && !ClkJobRunning(ctx) && KeQueryInterruptTime() - (ULONGLONG)last > NPU_CLK_IDLE_100NS) {
         InterlockedExchange(&ctx->Clk.Idle, 1);
         ClkApply(ctx, RKNPU_CLK_IDLE);
         /* a job that came in meanwhile has moved LastUse, or found Idle set
@@ -251,7 +344,9 @@ NpuClkStart(
         }
     }
     temp = ClkTemp(Ctx, &mc);
+    ClkRingPrepare(Ctx);
 
+    Ctx->Clk.NoIdle = ClkKnob(Ctx, L"NpuClockIdle", 1) == 0;
     Ctx->Clk.Div = rknpu_clk_div(c.cru_clksel);
     Ctx->Clk.MidHz = c.dsu0_hz;
     Ctx->Clk.OfferHz = offer;
@@ -290,6 +385,8 @@ NpuClkStop(
     KeCancelTimer(&Ctx->Clk.Timer);
     KeFlushQueuedDpcs();
     ClkApply(Ctx, RKNPU_CLK_MID);
+    KeStallExecutionProcessor(10);
+    ClkRingRestore(Ctx);
 }
 
 /* GET_INFO's clock fields, after NpuReadClocks filled the rest. */

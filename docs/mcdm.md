@@ -344,6 +344,11 @@ differ on purpose. `FAIL` (1) means a wrong result: set
 `CHARSIU_MCDM_CACHED=0` and send the output. `VOID` or `NOT RUN` (2) proves
 nothing. A number gives other seconds, a second one repeats a seed.
 
+`npu_cache_test.exe live 60 3` runs only the comparison, in 3 processes at
+once for 60 s, and no process dies. Further numbers: cores (3), jobs
+outstanding on a device (2), and 1 for cached heaps only, checked against
+the CPU (2).
+
 ## NPU clock
 
 RK3588 only, both drivers. If the firmware offers 1 GHz (setup, "NPU
@@ -360,7 +365,21 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP3588\0\Device Parameters" /
 ```
 
 `npu-bench.ps1` prints the clock it measured. The 1 GHz ring follows the
-voltage and the chip, so it reads a little above or below 1000 MHz.
+voltage and the chip; the driver slows it until it is at most 1000 MHz, so
+it reads a little below that. At 1 GHz the driver also sets the read margin
+of the NPU's memories as Rockchip's kernel does at this voltage.
+
+Test values in the same key, read when the driver starts (restart after a
+change, delete the value to go back):
+
+| Value | Default | Meaning |
+|---|---|---|
+| `NpuRingMHz` | 1000 | the ring's highest clock; 0: leave the ring as the firmware set it |
+| `NpuReadMargin` | 2 | 0 to 7; 8: leave it as it is |
+| `NpuClockIdle` | 1 | 0: stay at the full clock between jobs |
+
+`NpuRingNow` in that key is what came out: MHz in the low 16 bits, then 8
+bits ring length, 4 bits read margin, 4 bits the margin before.
 
 ## Speed of both drivers
 

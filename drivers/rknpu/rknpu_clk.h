@@ -64,4 +64,32 @@ static __inline unsigned int rknpu_clk_ring_hz(unsigned int status)
     return (status & 0x3FFFu) * 1000000u;
 }
 
+/*
+ * The ring's length ([5:0] of NPU GRF + 0x10): longer is slower. The
+ * firmware starts it at 12 (TF-A's length for 1 GHz) with the rail at
+ * 850 mV, the OPP table's maximum, which makes the ring of a good chip
+ * faster than the table's highest clock (1121 MHz on a TaishanPi 4M).
+ */
+#define RKNPU_CLK_RING_LEN      12u
+#define RKNPU_CLK_RING_LEN_MAX  24u
+#define RKNPU_CLK_RING_MHZ      1000u
+
+/* The next length to try: the same one when the ring is slow enough, does
+ * not read, or is at the longest. */
+static __inline unsigned int rknpu_clk_ring_next(unsigned int len, unsigned int mhz, unsigned int max_mhz)
+{
+    return mhz <= max_mhz || max_mhz == 0 || len >= RKNPU_CLK_RING_LEN_MAX ? len : len + 1u;
+}
+
+/*
+ * The read margin of the NPU's memories, bits [4:2] of NPU GRF + 0, 4, 8.
+ * The vendor device tree's volt-mem-read-margin asks 2 from 765 mV up to
+ * 855 mV; the reset value is 4, the one for the lowest voltages.
+ */
+#define RKNPU_CLK_RM_850MV      2u
+static __inline unsigned int rknpu_clk_rm_set(unsigned int reg, unsigned int rm)
+{
+    return (reg & ~0x1Cu) | ((rm & 7u) << 2);
+}
+
 #endif /* RKNPU_CLK_H */

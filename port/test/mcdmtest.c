@@ -1301,6 +1301,11 @@ static void test_clk(void)
     CHECK(rknpu_clk_hot(0, 0, 0) && rknpu_clk_hot(1, 0, 0));           /* no temperature: 750 MHz */
     CHECK(rknpu_clk_ring_hz(1004) == 1004000000u && rknpu_clk_ring_hz(0xFFFFC000u) == 0);
     CHECK(rknpu_clk_ring_hz(0xC000u | 1300u) == 1300000000u);
+
+    CHECK(rknpu_clk_ring_next(12, 1121, 1000) == 13 && rknpu_clk_ring_next(14, 1000, 1000) == 14);
+    CHECK(rknpu_clk_ring_next(12, 0, 1000) == 12 && rknpu_clk_ring_next(12, 1121, 0) == 12);
+    CHECK(rknpu_clk_ring_next(24, 1121, 1000) == 24);
+    CHECK(rknpu_clk_rm_set(0x00000010u, 2) == 0x8u && rknpu_clk_rm_set(0xFFFFFFFFu, 2) == 0xFFFFFFEBu);
 }
 
 /* CHARSIU_MCDM_CACHED: the maintenance list, as the transport builds it and

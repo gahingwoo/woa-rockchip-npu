@@ -307,7 +307,7 @@ typedef struct _NPU_CLK {
     BOOLEAN         On;             /* the driver sets the clock */
     volatile BOOLEAN Stopping;
     PUCHAR          Cru;            /* writable */
-    PUCHAR          Grf;            /* the NPU GRF, read only in practice */
+    PUCHAR          Grf;            /* the NPU GRF: the ring, the read margin */
     PUCHAR          Tsadc;          /* NULL: no temperature */
     ULONG           Div;            /* clk_npu_dsu0's divider as the firmware left it */
     ULONG           MidHz;          /* and the rate that gives */
@@ -317,6 +317,9 @@ typedef struct _NPU_CLK {
     volatile LONG   HotCount;       /* times it went above 85 C */
     volatile LONG   BusyHz;         /* last rate measured with the NPU in use */
     volatile LONG64 LastUse;        /* KeQueryInterruptTime at the last job start */
+    BOOLEAN         NoIdle;         /* Device Parameters\NpuClockIdle = 0 */
+    BOOLEAN         RmSaved;
+    ULONG           Rm[3];          /* NPU GRF + 0, 4, 8 as the firmware left them */
     KTIMER          Timer;
     KDPC            Dpc;
 } NPU_CLK;
