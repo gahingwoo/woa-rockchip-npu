@@ -13,6 +13,9 @@
 int pthread_setaffinity_np(pthread_t t, size_t size, const cpu_set_t *set);
 int pthread_getaffinity_np(pthread_t t, size_t size, cpu_set_t *set);
 
+/* pthread_create that hands the creator's CPU mask on, as Linux does */
+int charsiu_compat_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg);
+
 /*
  * M7: the mutexes and condition variables charsiu uses (its thread pool's
  * barrier, the device locks) as Windows SRW locks and condition variables,
@@ -46,6 +49,7 @@ int charsiu_cv_destroy(pthread_cond_t *c);
 int charsiu_cv_wait(pthread_cond_t *c, pthread_mutex_t *m);
 int charsiu_cv_signal(pthread_cond_t *c);
 int charsiu_cv_broadcast(pthread_cond_t *c);
+#define pthread_create(t, a, f, x) charsiu_compat_pthread_create(t, a, f, x)
 #define pthread_mutex_init(m, a)    charsiu_mx_init(m, a)
 #define pthread_mutex_destroy(m)    charsiu_mx_destroy(m)
 #define pthread_mutex_lock(m)       charsiu_mx_lock(m)

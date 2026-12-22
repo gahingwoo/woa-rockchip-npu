@@ -29,6 +29,13 @@ long sysconf(int name);
 long long charsiu_compat_pread(int fd, void *buf, size_t n, long long off);
 #define pread(fd, b, n, o) charsiu_compat_pread(fd, b, n, o)
 
+/* sched.h finds the CPUs with access() on /sys/devices/system/cpu/cpuN; those
+ * paths are answered as stdio.h's fopen answers them, every other by the CRT */
+int charsiu_compat_access(const char *path, int mode);
+#ifndef CHARSIU_COMPAT_NO_ACCESS
+#define access(p, m) charsiu_compat_access(p, m)
+#endif
+
 /* aclipcal.c finds its calibrator beside /proc/self/exe; there is none here
  * (fork fails first, sys/wait.h), so readlink only has to fail */
 static inline long long readlink(const char *path, char *buf, size_t n)

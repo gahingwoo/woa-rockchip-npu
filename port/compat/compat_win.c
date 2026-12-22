@@ -20,6 +20,7 @@
 /* this file is where the M7 wrappers live, so it sees the real calls */
 #define CHARSIU_COMPAT_NO_SYNC
 #define CHARSIU_COMPAT_NO_FOPEN
+#define CHARSIU_COMPAT_NO_ACCESS
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -38,6 +39,15 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/statvfs.h>
+#include <sys/auxv.h>
+#include "cpu_topo.h"
+
+static long env_num(const char *name, long dflt)
+{
+	const char *e = getenv(name);
+
+	return e && *e ? atol(e) : dflt;
+}
 
 /* --------------------------------------------- the generic timer, EL0 */
 
@@ -181,16 +191,25 @@ int sched_setaffinity(int pid, size_t size, const cpu_set_t *set)
 	return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)set->bits) ? 0 : -1;
 }
 
+/* a thread's own mask, as Linux's calls return it (not the process's) */
+static int thread_mask(HANDLE th, cpu_set_t *set)
+{
+	GROUP_AFFINITY ga;
+
+	memset(&ga, 0, sizeof(ga));
+	if (!GetThreadGroupAffinity(th, &ga) || !ga.Mask)
+		return -1;
+	set->bits = (unsigned long long)ga.Mask;
+	return 0;
+}
+
 int sched_getaffinity(int pid, size_t size, cpu_set_t *set)
 {
-	DWORD_PTR proc = 0, sys = 0;
-
 	(void)size;
-	if (pid != 0 || !GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) {
+	if (pid != 0 || thread_mask(GetCurrentThread(), set)) {
 		errno = EINVAL;
 		return -1;
 	}
-	set->bits = proc;
 	return 0;
 }
 
@@ -209,14 +228,41 @@ int pthread_setaffinity_np(pthread_t t, size_t size, const cpu_set_t *set)
 
 int pthread_getaffinity_np(pthread_t t, size_t size, cpu_set_t *set)
 {
-	DWORD_PTR proc = 0, sys = 0;
-
-	(void)t;
 	(void)size;
-	if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys))
-		return EINVAL;
-	set->bits = proc;
+	return thread_mask(pthread_gethandle(t), set) ? EINVAL : 0;
+}
+
+/*
+ * A Linux thread starts with its creator's CPU mask; a Windows thread starts
+ * with the process's. charsiu pins the calling thread and then makes its
+ * pool, and on the RK3588 it counts on the workers staying where the caller
+ * is (llama.c pool_start, keep_fast), so the mask is handed on here.
+ */
+int charsiu_compat_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
+{
+	cpu_set_t me;
+	DWORD_PTR proc = 0, sys = 0;
+	int r = pthread_create(t, a, fn, arg);
+
+	if (r || !env_num("CHARSIU_WIN_SYSFS", 1))
+		return r;
+	if (!sched_getaffinity(0, sizeof(me), &me) &&
+	    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && me.bits != proc)
+		(void)pthread_setaffinity_np(*t, sizeof(me), &me);
 	return 0;
+}
+
+/* ---------------------------------------------- sys/auxv.h: SDOT or not */
+
+#ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
+#endif
+
+unsigned long getauxval(unsigned long type)
+{
+	if (type != AT_HWCAP)
+		return 0;
+	return IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) ? HWCAP_ASIMDDP : 0;
 }
 
 /* -------------------------------------------------------- crash note */
@@ -266,13 +312,6 @@ long sysconf(int name)
 
 /* ============================================================== M7 */
 
-static long env_num(const char *name, long dflt)
-{
-	const char *e = getenv(name);
-
-	return e && *e ? atol(e) : dflt;
-}
-
 /* ------------------------------------------- the CPUs, as sysfs says them */
 
 /*
@@ -287,18 +326,17 @@ static long env_num(const char *name, long dflt)
  *      2016, so this outranks the clock;
  *   3. Windows' own maximum clock (CallNtPowerInformation, else ~MHz).
  *
- * The rank is added as a large offset, so it wins any comparison.
+ * cpu_topo.h turns the rank into cpu_capacity and answers the paths.
  */
-#define CPU_MAX 64
+#define CPU_MAX RK_CPU_MAX
 
 typedef struct {
 	ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState;
 } rk_ppi;                               /* PROCESSOR_POWER_INFORMATION */
 
 static struct {
-	int done, n;
-	long khz[CPU_MAX];
-	ULONG cur_mhz[CPU_MAX];
+	int done;
+	struct rk_cpus t;
 	ULONG max_idle;                 /* the deepest idle state Windows has, 0 = one state */
 	unsigned midr[CPU_MAX];
 } cpus;
@@ -322,7 +360,7 @@ static void cpus_read(void)
 {
 	rk_ppi ppi[CPU_MAX];
 	BYTE eff[CPU_MAX];
-	int i, n, effdiff = 0, rankdiff = 0;
+	int i, n, effdiff = 0;
 	ULONG len = 0;
 
 	if (cpus.done)
@@ -331,7 +369,7 @@ static void cpus_read(void)
 	n = (int)GetActiveProcessorCount(0);
 	if (n > CPU_MAX)
 		n = CPU_MAX;
-	cpus.n = n;
+	cpus.t.n = n;
 	memset(ppi, 0, sizeof(ppi));
 	memset(eff, 0, sizeof(eff));
 	(void)CallNtPowerInformation(ProcessorInformation, NULL, 0, ppi, (ULONG)(n * sizeof(ppi[0])));
@@ -369,18 +407,16 @@ static void cpus_read(void)
 			RegCloseKey(h);
 		}
 		cpus.midr[i] = (unsigned)midr;
-		cpus.khz[i] = (long)(ppi[i].MaxMhz ? ppi[i].MaxMhz : mhz ? mhz : 1000) * 1000;
-		cpus.cur_mhz[i] = ppi[i].CurrentMhz ? ppi[i].CurrentMhz : mhz;
+		cpus.t.khz[i] = (long)(ppi[i].MaxMhz ? ppi[i].MaxMhz : mhz ? mhz : 1000) * 1000;
+		cpus.t.cur_khz[i] = (long)(ppi[i].CurrentMhz ? ppi[i].CurrentMhz : mhz) * 1000;
 		if (ppi[i].MaxIdleState > cpus.max_idle)
 			cpus.max_idle = ppi[i].MaxIdleState;
-		if (i && midr_rank(cpus.midr[i]) != midr_rank(cpus.midr[0]))
-			rankdiff = 1;
 		if (i && eff[i] != eff[0])
 			effdiff = 1;
 	}
 	for (i = 0; i < n; i++)
-		if (cpus.khz[i] && (effdiff || rankdiff))
-			cpus.khz[i] += (effdiff ? (long)eff[i] : (long)midr_rank(cpus.midr[i])) * 100000000L;
+		cpus.t.rank[i] = effdiff ? (int)eff[i] : midr_rank(cpus.midr[i]);
+	rk_cpus_settle(&cpus.t);
 }
 
 /* a FILE* reading `text`, through a pipe: the CRT has no fmemopen */
@@ -404,35 +440,44 @@ static FILE *text_file(const char *text)
 	return f;
 }
 
+/* rk_cpu_file(), or "no such CPU file" with CHARSIU_WIN_SYSFS=0 */
+static int cpu_file(const char *path, char *buf, size_t n)
+{
+	if (strncmp(path, RK_CPU_ROOT, sizeof(RK_CPU_ROOT) - 1))
+		return -1;
+	if (!env_num("CHARSIU_WIN_SYSFS", 1))
+		return 0;
+	cpus_read();
+	return rk_cpu_file(&cpus.t, path, buf, n);
+}
+
 FILE *charsiu_compat_fopen(const char *path, const char *mode)
 {
-	static const char pre[] = "/sys/devices/system/cpu/cpu";
-	char what[48], buf[64];
-	int cpu;
+	char buf[64];
+	int r = cpu_file(path, buf, sizeof(buf));
 
-	if (strncmp(path, pre, sizeof(pre) - 1))
+	if (r < 0)
 		return fopen(path, mode);
-	if (!env_num("CHARSIU_WIN_SYSFS", 1) ||
-	    sscanf(path + sizeof(pre) - 1, "%d/cpufreq/%47s", &cpu, what) != 2) {
-		errno = ENOENT;
-		return NULL;
-	}
-	cpus_read();
-	if (cpu < 0 || cpu >= cpus.n || !cpus.khz[cpu]) {
-		errno = ENOENT;
-		return NULL;
-	}
-	if (!strcmp(what, "cpuinfo_max_freq"))
-		snprintf(buf, sizeof(buf), "%ld\n", cpus.khz[cpu]);
-	else if (!strcmp(what, "scaling_cur_freq"))
-		snprintf(buf, sizeof(buf), "%lu\n", (unsigned long)cpus.cur_mhz[cpu] * 1000ul);
-	else if (!strcmp(what, "scaling_governor"))
-		snprintf(buf, sizeof(buf), "windows\n");
-	else {
-		errno = ENOENT;
+	if (!r || !buf[0]) {
+		errno = r ? EISDIR : ENOENT;
 		return NULL;
 	}
 	return text_file(buf);
+}
+
+/* unistd.h: charsiu 0.3 asks whether cpuN is there before it reads it */
+int charsiu_compat_access(const char *path, int mode)
+{
+	char buf[64];
+	int r = cpu_file(path, buf, sizeof(buf));
+
+	if (r < 0)
+		return (access)(path, mode);
+	if (!r) {
+		errno = ENOENT;
+		return -1;
+	}
+	return 0;
 }
 
 /* ------------------------------------------------ /dev/cpu_dma_latency */

@@ -2,7 +2,8 @@
  * stdio.h for charsiu on Windows: the CRT's, with fopen through compat_win.c
  * (M7). charsiu finds the fast CPU cluster by reading
  * /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq (llama.c,
- * cpus_fastest_cluster) and pins the decode thread to it; Windows has no
+ * cpus_fastest_cluster; from 0.3 on sched.h, which also asks access(), see
+ * unistd.h) and pins the decode thread to it; Windows has no
  * sysfs, so that read failed and the thread went wherever the scheduler put
  * it, an A53 as often as an A72. compat_win.c answers those few files from
  * what Windows knows about each processor and passes every other path to

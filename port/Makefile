@@ -6,6 +6,8 @@
 #   make check       run devtest (CI)
 #   make libm-check  the bundled expf/sinf/cosf/powf against this host's
 #                    glibc, every float input; aarch64 Linux only (CI)
+#   make sdot-check charsiu's SDOT kernels against its scalar ones, with the
+#                    Windows build's flags; aarch64 Linux with SDOT (CI)
 #   make linux-ref   build/linux/: charsiu_run and charsiu_matmul for the
 #                    board's Linux, static, from the same charsiu commit and
 #                    with charsiu's own device.c (rocket): the reference side
@@ -49,6 +51,9 @@ LLM := $(CHARSIU)/src/gguf.c $(CHARSIU)/src/tokenizer.c $(CHARSIU)/src/llama.c \
        $(CHARSIU)/src/npupool.c $(CHARSIU)/src/npufp16.c $(CHARSIU)/src/job.c \
        $(CHARSIU)/src/regcmd.c $(CHARSIU)/src/npu3588.c $(CHARSIU)/src/job_rk3588.c \
        $(CHARSIU)/src/npu356x.c $(CHARSIU)/src/membudget.c
+# on Windows, two of them through a wrapper that lets their SDOT code in
+LLM_WIN  := win/gguf_win.c win/npu3588_win.c \
+            $(filter-out $(CHARSIU)/src/gguf.c $(CHARSIU)/src/npu3588.c,$(LLM))
 DEV_WIN  := device_rknpu.c xport_win.c xport_d3dkmt.c compat/compat_win.c
 DEV_FAKE := device_rknpu.c test/xport_fake.c
 
@@ -81,28 +86,28 @@ $(B)/win/utf8.o: win/utf8.rc win/utf8.manifest | $(B)/win
 # stands in for it with plain lines
 $(B)/win/charsiu_run.exe: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c win/lineedit_win.c \
                           $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
-                          $(LLM) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+                          $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 $(B)/win/charsiu_matmul.exe: $(CHARSIU)/tools/charsiu_matmul.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c \
                              $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
-$(B)/win/npu_gemm_test.exe: $(CHARSIU)/tools/npu_gemm_test.c $(LLM) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+$(B)/win/npu_gemm_test.exe: $(CHARSIU)/tools/npu_gemm_test.c $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # charsiu serve: the same OpenAI endpoint as on Linux, over Winsock
-$(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+$(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) -lws2_32
 
 # the gate charsiu pull runs on every download: the gguf parser (the device
 # layer only because compat_win.c reports through it)
-$(B)/win/charsiu_check.exe: $(CHARSIU)/tools/charsiu_check.c $(CHARSIU)/src/gguf.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+$(B)/win/charsiu_check.exe: $(CHARSIU)/tools/charsiu_check.c win/gguf_win.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # charsiu's perplexity and logits tool (its RK3588 day-one step 3 prints the
 # logits fnv64 the board must match on the CPU and on the NPU)
-$(B)/win/charsiu_ppl.exe: $(CHARSIU)/tools/charsiu_ppl.c $(LLM) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+$(B)/win/charsiu_ppl.exe: $(CHARSIU)/tools/charsiu_ppl.c $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # charsiu's RK3588 board tests, unchanged: the int8 control and the int32
@@ -175,13 +180,18 @@ $(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h $(TOP)/include/rk
                     $(TOP)/drivers/rknpumcdm/nmtemp.h $(TOP)/drivers/rknpumcdm/nmpage.h | $(B)/host
 	$(CC) $(HCFLAGS) -I$(TOP)/drivers/rknpumcdm -pedantic -fsanitize=address,undefined -o $@ test/mcdmtest.c
 
-host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
-      $(B)/host/mcdmtest
+# compat/cpu_topo.h under charsiu's own cluster reader (src/sched.h)
+$(B)/host/topotest: test/topotest.c compat/cpu_topo.h $(CHARSIU)/src/sched.h | $(B)/host
+	$(CC) $(HCFLAGS) -I$(CHARSIU)/src -fsanitize=address,undefined -o $@ test/topotest.c
 
-check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest
+host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
+      $(B)/host/mcdmtest $(B)/host/topotest
+
+check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest
 	$(B)/host/devtest
 	$(B)/host/escapetest
 	$(B)/host/mcdmtest
+	$(B)/host/topotest
 
 $(B)/host/libmcheck: test/libmcheck.c $(LIBM_SRC) | $(B)/host
 	for f in $(LIBM_SRC); do \
@@ -193,6 +203,13 @@ $(B)/host/libmcheck: test/libmcheck.c $(LIBM_SRC) | $(B)/host
 
 libm-check: $(B)/host/libmcheck
 	$(B)/host/libmcheck
+
+# charsiu's own proof that its SDOT kernels give the scalar kernels' bits,
+# built with the flags the Windows build uses; an SDOT CPU only
+sdot-check: | $(B)/host
+	$(CC) $(CFLAGS_C) $(CPPFLAGS_C) -DCHARSIU_BUILD=\"sdot-check\" -w -o $(B)/host/sdot_exact \
+	    $(CHARSIU)/tests/sdot_exact.c $(LLM) $(CHARSIU)/src/device.c -lm -lpthread
+	$(B)/host/sdot_exact
 
 # ---- the Linux reference ---------------------------------------------------
 
@@ -218,4 +235,4 @@ $(B)/win $(B)/host $(B)/linux:
 clean:
 	rm -rf $(B)
 
-.PHONY: all win host check libm-check linux-ref clean
+.PHONY: all win host check libm-check sdot-check linux-ref clean
