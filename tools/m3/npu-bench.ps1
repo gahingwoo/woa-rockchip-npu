@@ -20,12 +20,16 @@
 #   no-sdot    pinned, SDOT off
 #   no-pin     SDOT, not pinned
 #   wide       MCDM only: CHARSIU_MCDM_WIDE_READ=1
+#   cached     MCDM only: CHARSIU_MCDM_CACHED=1
 #
-# The table: the NPU clock in MHz while it worked, as the driver measured it
-# (a * marks a run in which it dropped for heat; - is a build that does not
-# say), median tok/s for prompt and decode with the lowest and highest rep,
-# decode ms a token, the CPU's share of a decode call in us, and (MCDM) the
-# driver's part of a D3DKMTRender in us. "vs" lines call a difference
+# The table: "NPU MHz" is the NPU clock while it worked, as the driver
+# measured it (a * marks a run in which it dropped for heat; - is a build
+# that does not say), then median tok/s for prompt and decode with the lowest
+# and highest rep, decode ms a token, the CPU's share of a decode call in us,
+# and (MCDM) the driver's part of a D3DKMTRender in us. "CPU MHz" is the slowest big
+# core, measured before and after every run. A run where it moved by more than
+# 10 % or is below 75 % of full clock is marked and left out of the medians
+# ("!2": two left out; "!all": no run was clean, so all are used). "vs" lines call a difference
 # only when the two ranges do not overlap. Results go to Out\results.csv,
 # so a KMDF run and an MCDM run with the same -Out compare too.
 #
@@ -91,10 +95,111 @@ $ArmEnv = @{
     'no-sdot' = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0' }
     'no-pin'  = @{ CHARSIU_WIN_SYSFS = '0' }
     'wide'    = @{ CHARSIU_MCDM_WIDE_READ = '1' }
+    'cached'  = @{ CHARSIU_MCDM_CACHED = '1' }
 }
-$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'wide')
+$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'wide', 'cached')
+$McdmOnly = @('wide', 'cached')
 $Arms = @($Arms | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($a in $Arms) { if ($ArmOrder -notcontains $a) { Say "STOP: no arm '$a' (one of $($ArmOrder -join ', '))"; exit 1 } }
+
+# The clock of the big cores, measured: a chain of one-cycle operations that
+# each need the one before. Windows' own number says what it asked for, not
+# what the core runs at.
+$ClockSrc = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class NpuBenchClock
+{
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern UIntPtr SetThreadAffinityMask(IntPtr t, UIntPtr mask);
+    [DllImport("kernel32.dll")] static extern bool GetSystemCpuSetInformation(byte[] b, int len, out int ret, IntPtr p, int f);
+    [DllImport("powrprof.dll")] static extern int CallNtPowerInformation(int level, IntPtr i, int il, byte[] o, int ol);
+    public static int[] Big()
+    {
+        int need, top = -1;
+        List<int> l = new List<int>();
+        GetSystemCpuSetInformation(null, 0, out need, GetCurrentProcess(), 0);
+        byte[] b = new byte[need];
+        if (!GetSystemCpuSetInformation(b, need, out need, GetCurrentProcess(), 0)) return l.ToArray();
+        for (int o = 0; o < need; o += BitConverter.ToInt32(b, o))
+        {
+            if (b[o + 18] > top) { top = b[o + 18]; l.Clear(); }
+            if (b[o + 18] == top) l.Add(b[o + 14]);
+        }
+        return l.ToArray();
+    }
+    public static int FullMhz(int cpu)
+    {
+        byte[] b = new byte[Environment.ProcessorCount * 24];
+        return CallNtPowerInformation(11, IntPtr.Zero, 0, b, b.Length) == 0 ? BitConverter.ToInt32(b, cpu * 24 + 4) : 0;
+    }
+    static ulong sink;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static ulong Chain(int n, ulong a, ulong b)
+    {
+        ulong x = a;
+        for (; n > 0; n--)
+        {
+            CHAIN
+        }
+        return x;
+    }
+    public static int Mhz(int cpu, int ms)
+    {
+        List<double> l = new List<double>();
+        Thread t = new Thread(delegate()
+        {
+            Thread.BeginThreadAffinity();
+            SetThreadAffinityMask(GetCurrentThread(), (UIntPtr)(1UL << cpu));
+            Stopwatch w = Stopwatch.StartNew();
+            while (w.ElapsedMilliseconds < ms)
+            {
+                long s = Stopwatch.GetTimestamp();
+                sink += Chain(2000, (ulong)s, 0x9E3779B97F4A7C15UL);
+                double us = (Stopwatch.GetTimestamp() - s) * 1e6 / Stopwatch.Frequency;
+                if (w.ElapsedMilliseconds > ms / 2) l.Add(2000 * 128 / us);
+            }
+        });
+        t.Start();
+        t.Join();
+        if (l.Count == 0) return 0;
+        l.Sort();
+        return (int)l[l.Count / 2];
+    }
+}
+'@
+$BigCores = @()
+$FullMhz = 0
+try {
+    if (-not ('NpuBenchClock' -as [type])) { Add-Type -TypeDefinition ($ClockSrc.Replace('CHAIN', 'x^=a;x+=b;' * 64)) }
+    $BigCores = @([NpuBenchClock]::Big())
+    if ($BigCores.Count) { $FullMhz = [NpuBenchClock]::FullMhz($BigCores[0]) }
+} catch { Say "the CPU clock is not measured: $($_.Exception.Message)" }
+
+# The slowest big core, MHz (0: not measured). RK3588's two big clusters have a clock each.
+function Cpu-Mhz {
+    $lo = 0
+    foreach ($c in $BigCores) {
+        $m = [NpuBenchClock]::Mhz($c, 120)
+        if ($m -gt 0 -and ($lo -eq 0 -or $m -lt $lo)) { $lo = $m }
+    }
+    return $lo
+}
+function Cpu-Bad([double]$a, [double]$b) {
+    if ($a -le 0 -or $b -le 0) { return $false }
+    return ([Math]::Abs($a - $b) -gt 0.1 * [Math]::Max($a, $b)) -or ($FullMhz -gt 0 -and [Math]::Min($a, $b) -lt 0.75 * $FullMhz)
+}
+# A column that older result files do not have.
+function Col($row, [string]$name) {
+    $p = $row.PSObject.Properties[$name]
+    if ($p -and "$($p.Value)" -ne '') { return Num "$($p.Value)" }
+    return 0.0
+}
 
 function Quote-Arg([string]$s) {
     if ($s -ne '' -and $s -notmatch '[\s"]') { return $s }
@@ -140,9 +245,9 @@ function Last([string]$t, [string]$re) {
 
 $script:Prof = @()
 function Bench([string]$drv) {
-    $list = @($ArmOrder | Where-Object { ($_ -ne 'wide' -or $drv -eq 'mcdm') -and (-not $Arms.Count -or $Arms -contains $_) })
+    $list = @($ArmOrder | Where-Object { ($McdmOnly -notcontains $_ -or $drv -eq 'mcdm') -and (-not $Arms.Count -or $Arms -contains $_) })
     if (-not $list.Count) { return }
-    Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens"
+    Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens; big cores at $(Cpu-Mhz) of $FullMhz MHz"
     $exact = @{}
     $script:Hot = 0.0       # the driver counts drops since its start
     foreach ($arm in $list) {
@@ -160,7 +265,9 @@ function Bench([string]$drv) {
         $order = @($list)
         if ($i % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($arm in $order) {
+            $mhz0 = Cpu-Mhz
             $r = Run 'charsiu_run.exe' @($Model, '-f', $Prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') (Env-Of $drv $arm) (Join-Path $Log "run-$drv-$arm-$i.txt")
+            $mhz1 = Cpu-Mhz
             $hot0 = $script:Hot
             $script:Hot = Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat'
             $body = ("$($r.Stdout)" -split "`n" | Where-Object { $_ -notmatch 'tok/s|^\[' }) -join "`n"
@@ -179,30 +286,41 @@ function Bench([string]$drv) {
                 hot = F ((Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat') - $hot0) '0'
                 sdot = [int]($r.Text -match 'CPU share of decode calls [^\n]*[^o] SDOT\)')
                 pinned = [int]($r.Text -match 'on the fast ones')
+                cpu_mhz0 = $mhz0
+                cpu_mhz1 = $mhz1
+                cpu_bad = [int](Cpu-Bad $mhz0 $mhz1)
             }
+            if ($row.cpu_bad) { Say "  $arm rep ${i}: the big cores ran at $mhz0 MHz before and $mhz1 MHz after (full $FullMhz): this run is marked" }
+            if ($arm -eq 'cached' -and $r.Text -notmatch 'heaps cached') { Say "  cached rep ${i}: cached heaps are NOT on (run-$drv-$arm-$i.txt says why)" }
             if ((Num $row.gen) -le 0) { Say "  $arm rep ${i}: no speed line, exit $($r.Code) (run-$drv-$arm-$i.txt)" }
             $rows += $row
         }
     }
-    # a results.csv from a build without the clock columns: add them, empty
-    if ((Test-Path $Csv) -and (Get-Content $Csv -TotalCount 1) -notmatch '"mhz"') {
-        $old = @(Import-Csv $Csv | Select-Object stamp, driver, arm, rep, rc, exact, md5, prompt, gen, cpu_us, render_us, mhz, hot, sdot, pinned)
-        $old | ForEach-Object { $_.mhz = '0'; $_.hot = '0' }
-        $old | Export-Csv -NoTypeInformation -Encoding ASCII -Path $Csv
+    # results of an older version of this script: give them the new columns
+    if (Test-Path $Csv) {
+        $have = @((Get-Content $Csv -TotalCount 1) -split ',' | ForEach-Object { $_.Trim('"') })
+        if ($rows.Count -and @($rows[0].PSObject.Properties.Name | Where-Object { $have -notcontains $_ }).Count) {
+            $old = @(Import-Csv $Csv)
+            $old | Select-Object -Property @($rows[0].PSObject.Properties.Name) | Export-Csv -NoTypeInformation -Encoding ASCII -Path $Csv
+        }
     }
     $rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Path $Csv
     $t = @($rows | ForEach-Object { $_.md5 } | Sort-Object -Unique)
     if ($t.Count -ne 1) { Say "  TEXT DIFFERS between runs: $($t -join ' ')" }
     foreach ($arm in $list) {
-        $bad = @($rows | Where-Object { $_.arm -eq $arm -and (($arm -in 'now', 'wide') -and (-not $_.sdot -or -not $_.pinned)) })
+        $bad = @($rows | Where-Object { $_.arm -eq $arm -and (($arm -in 'now', 'wide', 'cached') -and (-not $_.sdot -or -not $_.pinned)) })
         if ($bad.Count) { Say "  ${arm}: SDOT or pinning is NOT on in $($bad.Count) run(s): see 'charsiu: CPUs' and 'CPU share' in run-$drv-$arm-1.txt" }
         $e = Env-Of $drv $arm
         $e['CHARSIU_NPU3588_PROF'] = '1'
         $r = Run 'charsiu_run.exe' @($Model, '-f', $Prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') $e (Join-Path $Log "prof-$drv-$arm.txt")
-        $m = [regex]::Matches($r.Text, 'submit ([0-9.]+), wait ([0-9.]+), sums\+fini ([0-9.]+) \((\d+) calls\)')
+        $m = [regex]::Matches($r.Text, 'prep [0-9.]+, [^\r\n]*?submit [0-9.]+, wait [0-9.]+, sums\+fini [0-9.]+ \(\d+ calls\)')
         if ($m.Count) {
-            $v = $m[$m.Count - 1].Groups
-            $script:Prof += "  $drv ${arm}: submit $($v[1].Value), wait $($v[2].Value), sums+fini $($v[3].Value)"
+            $script:Prof += "  $drv ${arm}: $($m[$m.Count - 1].Value)"
+        }
+        # MCDM: where a job's time goes, core 0's device
+        foreach ($re in 'rknpumcdm stages: [1-9]\d* jobs, [^\r\n]*', 'rknpumcdm cached heaps: [^\r\n]*') {
+            $m = [regex]::Match($r.Text, $re)
+            if ($m.Success) { $script:Prof += "    $($m.Value)" }
         }
     }
 }
@@ -237,22 +355,27 @@ foreach ($d in 'kmdf', 'mcdm') {
         $last = @($g | Sort-Object stamp)[-1].stamp
         $g = @($g | Where-Object { $_.stamp -eq $last -and $_.rc -eq '0' -and (Num $_.gen) -gt 0 })
         if (-not $g.Count) { continue }
+        $clean = @($g | Where-Object { (Col $_ 'cpu_bad') -eq 0 })
+        $mark = if ($clean.Count -eq $g.Count) { '' } elseif ($clean.Count) { " !$($g.Count - $clean.Count)" } else { ' !all' }
+        if ($clean.Count) { $g = $clean }
         $col = @{}
+        $cm = @($g | ForEach-Object { Col $_ 'cpu_mhz0'; Col $_ 'cpu_mhz1' } | Where-Object { $_ -gt 0 } | Sort-Object)
+        $cpumhz = if ($cm.Count) { "$(F $cm[0] '0')..$(F $cm[-1] '0')$mark" } else { '-' }
         foreach ($c in 'prompt', 'gen', 'cpu_us', 'render_us', 'mhz', 'hot') {
-            $v = @($g | ForEach-Object { Num $_.$c } | Sort-Object)
+            $v = @($g | ForEach-Object { Col $_ $c } | Sort-Object)
             $col[$c] = @($v[[int][Math]::Floor(($v.Count - 1) / 2)], $v[0], $v[-1])
         }
-        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+') }
+        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; cpumhz = $cpumhz; exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+') }
     }
 }
 Say ''
-Say ('{0,-5} {1,-8} {8,5} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text', 'MHz')
+Say ('{0,-5} {1,-8} {8,7} {2,-24} {3,-22} {4,8} {5,8} {6,9} {9,-16} {7}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text', 'NPU MHz', 'CPU MHz')
 foreach ($k in $sum.Keys) {
     $s = $sum[$k]; $p = $s.c['prompt']; $g = $s.c['gen']
     $mhz = if ($s.c['mhz'][0] -gt 0) { "$(F $s.c['mhz'][0] '0')$(if ($s.c['hot'][2] -gt 0) { '*' })" } else { '-' }
-    Say ('{0,-5} {1,-8} {8,5} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f $s.d, $s.arm,
+    Say ('{0,-5} {1,-8} {8,7} {2,-24} {3,-22} {4,8} {5,8} {6,9} {9,-16} {7}' -f $s.d, $s.arm,
         "$(F $p[0] '0.0') ($(F $p[1] '0.0')..$(F $p[2] '0.0'))", "$(F $g[0] '0.00') ($(F $g[1] '0.00')..$(F $g[2] '0.00'))",
-        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)", $mhz)
+        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)", $mhz, $s.cpumhz)
 }
 function Versus([string]$a, [string]$b) {
     if (-not $sum.Contains($a) -or -not $sum.Contains($b)) { return }
@@ -268,6 +391,7 @@ function Versus([string]$a, [string]$b) {
 }
 foreach ($d in 'kmdf', 'mcdm') { foreach ($arm in 'now', 'no-sdot', 'no-pin') { Versus "$d $arm" "$d before" } }
 Versus 'mcdm wide' 'mcdm now'
+Versus 'mcdm cached' 'mcdm now'
 Versus 'mcdm before' 'kmdf before'
 Versus 'mcdm now' 'kmdf now'
 if ($script:Prof.Count) {

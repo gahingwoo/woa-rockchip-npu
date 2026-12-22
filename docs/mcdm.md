@@ -270,7 +270,8 @@ overrides it.
 | `CHARSIU_MCDM_ALIST` | `all` | | `status`: a Render lists only the status ring's heap |
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
-| `CHARSIU_MCDM_WIDE_READ` | 0 | | 1: the driver reads a job's streams from the write-combined heap 32 bytes a load instead of 8. Not board-tested |
+| `CHARSIU_MCDM_WIDE_READ` | 0 | | 1: the driver reads a job's streams from the write-combined heap 32 bytes a load instead of 8 |
+| `CHARSIU_MCDM_CACHED` | 0 | | 1: the heaps are mapped cached, so results are read through the CPU caches. The driver cleans a job's inputs before it starts and invalidates its outputs when it ends. Needs a driver with it; `ESCAPE_TASKS` and `ALIST=status` are then ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps. Not board-tested |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`

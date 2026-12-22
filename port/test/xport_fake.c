@@ -651,6 +651,13 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 	return r;
 }
 
+void rkx_note_outs(struct rkx *x, const unsigned int *handles, unsigned int n)
+{
+	(void)x;
+	(void)handles;
+	(void)n;
+}
+
 unsigned int rkx_queue_depth(struct rkx *x)
 {
 	(void)x;

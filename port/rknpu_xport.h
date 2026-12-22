@@ -46,6 +46,14 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
  */
 unsigned int rkx_queue_depth(struct rkx *x);
 
+/*
+ * The buffers the next SUBMIT's jobs write (charsiu's out_handles), for a
+ * transport that can invalidate them when the job ends
+ * (CHARSIU_MCDM_CACHED). A hint: a buffer it is not told of, or cannot take,
+ * is invalidated at its PREP_BO. The others ignore it.
+ */
+void rkx_note_outs(struct rkx *x, const unsigned int *handles, unsigned int n);
+
 /* Sleep about `us` microseconds, or just yield the CPU for 0. */
 void rkx_pause(unsigned int us);
 

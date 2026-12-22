@@ -255,6 +255,8 @@ VOID NmNodeKick(_In_ NM_ADAPTER *A, _In_ ULONG N);
 VOID NmMcdmInfo(_In_ NM_ADAPTER *A, _Out_ rknpu_mcdm_info *Info);
 NTSTATUS NmAllocInfo(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_ const rknpu_mcdm_alloc_in *In,
                      _Out_ rknpu_mcdm_alloc_out *Out);
+NTSTATUS NmRangeSync(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_ const rknpu_mcdm_sync_in *In,
+                     _Out_ rknpu_mcdm_sync_out *Out);
 NTSTATUS APIENTRY NmCreateDevice(IN_CONST_HANDLE hAdapter, DXGKARG_CREATEDEVICE *Arg);
 NTSTATUS APIENTRY NmDestroyDevice(IN_CONST_HANDLE hDevice);
 NTSTATUS APIENTRY NmCreateContext(IN_CONST_HANDLE hDevice, DXGKARG_CREATECONTEXT *Arg);

@@ -1277,6 +1277,16 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 			bytes += b;
 		}
 	}
+	/* what the last chunk's end makes readable: every chunk before it is
+	 * done by then (one at a time, or in order) */
+	if (dev->cached) {
+		unsigned outs[64], n = 0, k;
+
+		for (i = 0; i < job_count; i++)
+			for (k = 0; k < jobs[i].out_count && n < 64; k++)
+				outs[n++] = jobs[i].out_handles[k];
+		rkx_note_outs(dev->x, outs, n);
+	}
 	if (dev->async)
 		async_post(dev, &m7);
 	else

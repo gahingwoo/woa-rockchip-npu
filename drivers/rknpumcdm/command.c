@@ -257,6 +257,10 @@ NmHeapUnmap(
     PMDL mdl;
     PVOID va;
 
+    /* a cached heap leaves nothing in the caches for pages that go (the
+     * NPU is done with them: VidMm unmaps after the last job) */
+    if (Al->Bo.Cached && Al->Bo.Kva != NULL)
+        RknpuDcCleanInvalidate(Al->Bo.Kva, Al->Bo.Size);
     NpuLockAcquire(A->Npu.BoLock);
     NpuMmuClearLocked(&A->Npu, Al->Iova, Al->Size, Al->MappedPages);
     mdl = Al->Mdl;
@@ -275,7 +279,8 @@ NmHeapUnmap(
 
 /*
  * VidMm maps a heap into the aperture: the same pages go into the NPU
- * IOMMU at the heap's address, and into the kernel, write-combined, for
+ * IOMMU at the heap's address, and into the kernel, write-combined (cached
+ * for a RKNPU_MCDM_ALLOC_CACHED heap, as the caller's mapping is), for
  * the stream copy and the status write. VidMm keeps the pages until the
  * unmap has run (maliwddm memory.c). The view is an MDL of our own that
  * lists VidMm's page frames: VidMm's MDL may already be mapped to system
@@ -353,7 +358,7 @@ NmHeapMapRun(
     }
     if (Al->Mdl)
         NmHeapUnmap(A, Al);     /* mapped again without an unmap */
-    va = (PUCHAR)MmMapLockedPagesSpecifyCache(Mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+    va = (PUCHAR)MmMapLockedPagesSpecifyCache(Mdl, KernelMode, Al->Bo.Cached ? MmCached : MmWriteCombined, NULL, FALSE,
                                               NormalPagePriority | MdlMappingNoExecute);
     if (!va) {
         NmMdlFree(Mdl);
@@ -436,7 +441,8 @@ NmCreateAllocation(
 
         info->hAllocation = NULL;
         if (in == NULL || info->PrivateDriverDataSize < sizeof(*in) || in->magic != RKNPU_MCDM_ALLOC_MAGIC ||
-            (in->flags & ~RKNPU_MCDM_ALLOC_HEAP) || in->size == 0 ||
+            (in->flags & ~(RKNPU_MCDM_ALLOC_HEAP | RKNPU_MCDM_ALLOC_CACHED)) ||
+            in->flags == RKNPU_MCDM_ALLOC_CACHED || in->size == 0 ||
             in->size > ((in->flags & RKNPU_MCDM_ALLOC_HEAP) ? RKNPU_MCDM_HEAP_MAX : NM_SEGMENT_SIZE)) {
             status = STATUS_INVALID_PARAMETER;
             break;
@@ -465,7 +471,7 @@ NmCreateAllocation(
             }
             al->Bo.Dma = al->Iova;
             al->Bo.Size = al->Size;
-            al->Bo.Cached = FALSE;
+            al->Bo.Cached = (in->flags & RKNPU_MCDM_ALLOC_CACHED) != 0;
             InterlockedIncrement(&a->Heaps);
             InterlockedAdd(&a->HeapKib, (LONG)(al->Size >> 10));
         }
@@ -485,6 +491,11 @@ NmCreateAllocation(
         info->Flags.Value = 0;
         info->Flags.CpuVisible = TRUE;  /* not Cached: the segment is not coherent, so VidMm maps it
                                          * write-combined, as the kernel view is */
+        /* unless the caller asked for it and does the maintenance: then both
+         * views are cached (maliwddm memory.c MW_ALLOC_CACHED does the same
+         * in its non-coherent aperture segment) */
+        if (heap && al->Bo.Cached)
+            info->Flags.Cached = TRUE;
     }
     if (!NT_SUCCESS(status)) {
         UINT j;
@@ -635,6 +646,69 @@ NmAllocInfo(
     Out->flags = al->Flags;
     Out->size = al->Size;
     return STATUS_SUCCESS;
+}
+
+/* The buffer of the device's that holds all of [Addr, Addr + Size), mapped,
+ * or NULL. BoLock held. */
+static PNPU_BO
+NmRangeBoLocked(
+    _In_ NM_ADAPTER *A,
+    _In_ NM_DEVICE *Dev,
+    _In_ ULONG Addr,
+    _In_ ULONG Size
+    )
+{
+    PNPU_BO bo = NpuMmuOwnerLocked(&A->Npu, Addr);
+
+    if (bo == NULL || bo->Owner != (NPU_OWNER)Dev || bo->Kva == NULL ||
+        !rknpu_mcdm_range_in(Addr, Size, bo->Dma, bo->Size))
+        return NULL;
+    return bo;
+}
+
+/* IOCTL_RKNPU_MCDM_SYNC (escape.c): cache maintenance on a range of the
+ * calling device's heaps. PASSIVE_LEVEL. */
+NTSTATUS
+NmRangeSync(
+    _In_ NM_ADAPTER *A,
+    _In_ NM_DEVICE *Dev,
+    _In_ const rknpu_mcdm_sync_in *In,
+    _Out_ rknpu_mcdm_sync_out *Out
+    )
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG addr = In->npu_address, left = In->size, i;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (In->reserved != 0 || In->op > RKNPU_MCDM_SYNC_CHECK || left == 0 ||
+        (In->op == RKNPU_MCDM_SYNC_CHECK && (left > RKNPU_MCDM_CHECK_MAX || (left & 3) || (addr & 3))))
+        return STATUS_INVALID_PARAMETER;
+    /* a piece at a time, so a large buffer does not keep a Render out */
+    while (left && NT_SUCCESS(status)) {
+        ULONG n = left < (1u << 20) ? left : (1u << 20);
+        PNPU_BO bo;
+        PUCHAR va;
+
+        NpuLockAcquire(A->Npu.BoLock);
+        bo = NmRangeBoLocked(A, Dev, addr, n);
+        if (bo == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            va = (PUCHAR)bo->Kva + (addr - bo->Dma);
+            if (In->op == RKNPU_MCDM_SYNC_CHECK) {
+                for (i = 0; i < n; i += 4)
+                    Out->sum += *(volatile ULONG *)(va + i);
+            } else if (In->op == RKNPU_MCDM_SYNC_CLEAN) {
+                RknpuDcClean(va, n);
+            } else {
+                RknpuDcCleanInvalidate(va, n);
+            }
+        }
+        NpuLockRelease(A->Npu.BoLock);
+        addr += n;
+        left -= n;
+    }
+    return status;
 }
 
 /* --------------------------------------------------------------- paging */
@@ -1146,6 +1220,8 @@ NmRender(
     NM_DMA_PRIV rec;
     NM_ALLOCATION *sal = NULL;
     rknpu_mcdm_job job;
+    rknpu_mcdm_sync_list sync;
+    NM_INVAL inval[RKNPU_MCDM_INVALS_MAX];
     ULONG len, slot = 0, gen = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
     NM_NODE *q;
     NTSTATUS status;
@@ -1181,6 +1257,26 @@ NmRender(
         InterlockedIncrement(&q->Refused);
         NmLog(a, L"RenderRefused", (ULONG)why);
         return STATUS_INVALID_PARAMETER;
+    }
+    sync.cleans = sync.invals = 0;
+    if (job.flags & RKNPU_MCDM_JOB_SYNC) {
+        /* the list follows the job's tasks; read once, checked as copied */
+        ULONG at = rknpu_mcdm_job_bytes(job.task_count), have = Arg->CommandLength - at;
+
+        if (have > sizeof(sync))
+            have = (ULONG)sizeof(sync);
+        RtlZeroMemory(&sync, sizeof(sync));
+        __try {
+            RtlCopyMemory(&sync, (const UCHAR *)Arg->pCommand + at, have);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            InterlockedIncrement(&q->Refused);
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (!rknpu_mcdm_sync_ok(&sync, have)) {
+            InterlockedIncrement(&q->Refused);
+            NmLog(a, L"RenderRefusedSync", sync.cleans << 16 | (sync.invals & 0xFFFF));
+            return STATUS_INVALID_PARAMETER;
+        }
     }
     if (!dev->Admitted) {
         InterlockedIncrement(&q->Refused);
@@ -1229,6 +1325,34 @@ NmRender(
                 }
         }
     }
+    /* cached heaps: the job's inputs to memory now, and where its outputs
+     * are for the end. An output's heap must be in the list, as the status's
+     * is: its view then stands until the job has ended. */
+    for (i = 0; NT_SUCCESS(status) && i < sync.cleans + sync.invals; i++) {
+        PNPU_BO bo = NmRangeBoLocked(a, dev, sync.r[i].npu_address, sync.r[i].size);
+        ULONG off, k;
+
+        if (bo == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        off = sync.r[i].npu_address - bo->Dma;
+        if (i < sync.cleans) {
+            RknpuDcClean((PUCHAR)bo->Kva + off, sync.r[i].size);
+            continue;
+        }
+        for (k = 0; k < Arg->AllocationListSize; k++)
+            if (Arg->pAllocationList[k].hDeviceSpecificAllocation ==
+                (HANDLE)CONTAINING_RECORD(bo, NM_ALLOCATION, Bo))
+                break;
+        if (k == Arg->AllocationListSize) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        inval[i - sync.cleans].Alloc = CONTAINING_RECORD(bo, NM_ALLOCATION, Bo);
+        inval[i - sync.cleans].Off = off;
+        inval[i - sync.cleans].Size = sync.r[i].size;
+    }
     NpuLockRelease(a->Npu.BoLock);
     if (!NT_SUCCESS(status)) {
         (VOID)NmCtxSlotFree(ctx, slot, gen);
@@ -1247,6 +1371,8 @@ NmRender(
     rec.Seq = job.seq;
     rec.Ctx = ctx;
     rec.StatusAlloc = sal;
+    rec.Invals = sync.invals;
+    RtlCopyMemory(rec.Inval, inval, sync.invals * sizeof(inval[0]));
     RtlCopyMemory(rec.Tasks, job.tasks, job.task_count * sizeof(rknpu_task));
     /* M3: the render's own time and its end, for the job's status
      * (render_us, sched_us): where a job's time goes before it runs */
@@ -1302,9 +1428,15 @@ NmWriteStatus(
     )
 {
     rknpu_mcdm_status s;
+    ULONG i;
 
     if (Qj->StatusKva == NULL)
         return;
+    /* cached outputs: no line of them outlives the job, so what the caller
+     * reads once it sees the status is what the NPU wrote (a speculative
+     * read may have brought lines back while it ran, so not before) */
+    for (i = 0; i < Qj->Invals; i++)
+        RknpuDcCleanInvalidate(Qj->InvalKva[i], Qj->InvalSize[i]);
     RtlZeroMemory(&s, sizeof(s));
     s.seq = Qj->Seq;
     s.result = J->Result;
@@ -1664,6 +1796,25 @@ NmSubmitCommand(
          * and until the completion: its view stands still meanwhile */
         if (priv->StatusAlloc != NULL && ((NM_ALLOCATION *)priv->StatusAlloc)->Bo.Kva != NULL)
             qj.StatusKva = (PUCHAR)((NM_ALLOCATION *)priv->StatusAlloc)->Bo.Kva + priv->StatusOff;
+        {
+            ULONG i;
+
+            /* likewise the outputs' heaps. One without a view (never, while
+             * it is listed) leaves the job without a status: the caller
+             * then invalidates its outputs itself (MCDM_SYNC) */
+            for (i = 0; i < priv->Invals; i++) {
+                PUCHAR kva = (PUCHAR)((NM_ALLOCATION *)priv->Inval[i].Alloc)->Bo.Kva;
+
+                if (kva == NULL) {
+                    qj.StatusKva = NULL;
+                    qj.Invals = 0;
+                    break;
+                }
+                qj.InvalKva[i] = kva + priv->Inval[i].Off;
+                qj.InvalSize[i] = priv->Inval[i].Size;
+                qj.Invals = i + 1;
+            }
+        }
         RtlCopyMemory(qj.Tasks, priv->Tasks, priv->TaskCount * sizeof(rknpu_task));
     } else {
         if (priv != NULL)       /* a job for another node: dropped */
@@ -2102,7 +2253,8 @@ NmMcdmInfo(
     Info->cancels = (unsigned int)A->Cancels;
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
     /* the paging node's work (nmpage.h) */
-    Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_WIDE;
+    Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_WIDE |
+                  RKNPU_MCDM_CAP_CACHED;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;
     Info->paging_ops_node = (unsigned int)A->PageOpsNode;

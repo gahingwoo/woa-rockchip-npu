@@ -39,6 +39,7 @@
 #define NMQUEUE_H
 
 #include "rknpu_ioctl.h"
+#include "rknpu_mcdm.h"
 
 #define NMQ_DEPTH               16u     /* entries a core node holds */
 #define NMQ_NOTES_MAX           2u
@@ -70,6 +71,9 @@ typedef struct nmq_job {
     long long RenderQpc;        /* M3: DxgkDdiRender's return; 0 for an empty entry */
     long long SubmitQpc;
     long long StartQpc;
+    unsigned int Invals;        /* output ranges to invalidate when it has ended */
+    unsigned int InvalSize[RKNPU_MCDM_INVALS_MAX];
+    unsigned char *InvalKva[RKNPU_MCDM_INVALS_MAX];
     rknpu_task Tasks[RKNPU_MAX_TASKS];
 } nmq_job;
 
