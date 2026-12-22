@@ -252,6 +252,9 @@ typedef struct _CORE_STATE {
     volatile LONG   IsrCount;
     volatile LONG   IsrUnclaimed;
     volatile LONG   DpcCount;
+#ifdef RKNPU_MCDM
+    volatile LONG   MmuReady;       /* paging is on, as the driver left it (iommu.c) */
+#endif
     ULONG           LastPcStatus;
     ULONG           LastMmuIntStatus[RKNPU_MMUS_PER_CORE];
     ULONG           LastMmuFault[RKNPU_MMUS_PER_CORE];
@@ -371,6 +374,7 @@ typedef struct _DEVICE_CONTEXT {
     LIST_ENTRY      BoHash[RKNPU_BO_HASH];
 
     /* M7 */
+    ULONG           MmuCheck;       /* Device Parameters\NpuMmuCheck, a test: 1 reads the IOMMU for every job */
     ULONG           TaskGapUs;      /* Device Parameters\NpuTaskGapUs, a test: wait before a task starts */
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
 

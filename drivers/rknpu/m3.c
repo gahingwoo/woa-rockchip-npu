@@ -268,6 +268,9 @@ NpuM3DeviceInit(
         RtlInitUnicodeString(&name, L"M7WakeBoost");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->WakeBoost = v > 8 ? 8 : (KPRIORITY)v;
+        RtlInitUnicodeString(&name, L"NpuMmuCheck");
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
+            Ctx->MmuCheck = v;
         RtlInitUnicodeString(&name, L"NpuTaskGapUs");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->TaskGapUs = v > 50 ? 50 : v;

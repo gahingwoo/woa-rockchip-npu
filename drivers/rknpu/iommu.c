@@ -520,6 +520,16 @@ NpuMmuEnsureLocked(
 
     if (!Ctx->Mmu.On || !Ctx->Mmu.Dt)
         return STATUS_INVALID_DEVICE_STATE;
+#ifdef RKNPU_MCDM
+    /*
+     * A render of one context comes while the core starts or runs another's
+     * job: SUBMIT's "the core has no job" does not hold here. The registers
+     * are then left alone. Only this driver turns paging off, and that, a
+     * failed enable and a fault with no job clear MmuReady.
+     */
+    if (!Ctx->MmuCheck && Ctx->Core[N].MmuReady)
+        return STATUS_SUCCESS;
+#endif
     for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         if (!(MmuRd(Ctx, N, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING) ||
             ((MmuRd(Ctx, N, i, RK_MMU_DTE_ADDR) ^ want) & ~0xFu))
@@ -530,9 +540,21 @@ NpuMmuEnsureLocked(
         for (i = 0; i < NpuMmuCount(Ctx, N); i++)
             if (MmuRd(Ctx, N, i, RK_MMU_INT_MASK) != RK_MMU_IRQ_MASK)
                 MmuWr(Ctx, N, i, RK_MMU_INT_MASK, RK_MMU_IRQ_MASK);
+#ifdef RKNPU_MCDM
+        InterlockedExchange(&Ctx->Core[N].MmuReady, 1);
+#endif
         return STATUS_SUCCESS;
     }
+#ifdef RKNPU_MCDM
+    {
+        NTSTATUS status = MmuEnable(Ctx, N);
+
+        InterlockedExchange(&Ctx->Core[N].MmuReady, NT_SUCCESS(status));
+        return status;
+    }
+#else
     return MmuEnable(Ctx, N);
+#endif
 }
 
 /* rk_iommu_disable(): paging off, DTE_ADDR 0, interrupts masked. BoLock held. */
@@ -544,6 +566,9 @@ NpuMmuDisableLocked(
 {
     ULONG i;
 
+#ifdef RKNPU_MCDM
+    InterlockedExchange(&Ctx->Core[N].MmuReady, 0);
+#endif
     if (!Ctx->Mmu.On || !NpuSafeToRead(Ctx))
         return;
     if (MmuCondition(Ctx, N, MMU_NO_PAGING) && MmuRd(Ctx, N, 0, RK_MMU_DTE_ADDR) == 0 &&
@@ -598,8 +623,12 @@ NpuMmuIsr(
             InterlockedIncrement(&core->MmuFaults);
             if (core->Job.InFlight)
                 NpuM3JobFaultLocked(Ctx, N, iova, (st << 8) | (ms & 0xFF));
-            else
+            else {
                 MmuWr(Ctx, N, i, RK_MMU_INT_MASK, 0);
+#ifdef RKNPU_MCDM
+                InterlockedExchange(&core->MmuReady, 0);
+#endif
+            }
         }
     }
     return ours;

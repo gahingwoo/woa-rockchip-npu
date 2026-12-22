@@ -4,7 +4,7 @@
  *   npu_cache_test [seconds, default 300] [seed]
  *   npu_cache_test live [seconds, default 60] [processes, 3] [cores, 3] [lanes, 2] [kinds, 2]
  *                       [tasks, 3] [shape, 0] [extras, 1]
- *   npu_cache_test matrix [seconds a run, default 5] [runs, default 3]
+ *   npu_cache_test matrix [seconds a run, default 5] [runs, default 3] [only this row]
  *
  * "live": that many processes at once run step 3 and nobody dies. lanes: jobs
  * outstanding on a device; kinds 1: every job on a cached device only,
@@ -54,6 +54,7 @@
 #include "charsiu.h"
 #include "charsiu_rk3588.h"
 #include "rknpu_ioctl.h"
+#include "rknpu_mcdm.h"
 #include "../rknpu_xport.h"
 
 #define CORES      3
@@ -685,6 +686,52 @@ static int live(int argc, char **argv)
 	return bad ? 1 : 0;
 }
 
+/* the driver's own counts, no job running */
+struct counts {
+	unsigned on[CORES], faults[CORES], done[CORES], preempted[CORES], dropped[CORES], resets[CORES], deep[CORES];
+};
+
+static void count_now(struct counts *c)
+{
+	rknpu_info info;
+	rknpu_mcdm_info mi;
+	unsigned got = 0, i;
+	int err = 0;
+	struct rkx *x = rkx_open(NULL, &err);
+
+	memset(c, 0, sizeof(*c));
+	if (!x)
+		return;
+	memset(&info, 0, sizeof(info));
+	memset(&mi, 0, sizeof(mi));
+	if (!rkx_ioctl(x, IOCTL_RKNPU_GET_INFO, NULL, 0, &info, sizeof(info), &got))
+		for (i = 0; i < CORES; i++) {
+			c->on[i] = info.core[i].mmu_enables;
+			c->faults[i] = info.core[i].mmu_faults;
+			c->done[i] = info.core[i].jobs_completed;
+		}
+	/* rknpumcdm only: 0 from rknpu.sys */
+	if (!rkx_ioctl(x, IOCTL_RKNPU_MCDM_INFO, NULL, 0, &mi, sizeof(mi), &got))
+		for (i = 0; i < CORES; i++) {
+			c->preempted[i] = mi.preempted[i];
+			c->dropped[i] = mi.dropped[i];
+			c->resets[i] = mi.engine_resets[i];
+			c->deep[i] = mi.queue_max[i];
+		}
+	rkx_close(x);
+}
+
+static void count_print(const struct counts *a, const struct counts *b)
+{
+	unsigned i;
+
+	for (i = 0; i < CORES; i++)
+		printf("   core %u: %u jobs, IOMMU turned on %u times, %u faults, %u preempted, %u dropped, %u resets, "
+		       "queue at most %u\n", i, b->done[i] - a->done[i], b->on[i] - a->on[i],
+		       b->faults[i] - a->faults[i], b->preempted[i] - a->preempted[i], b->dropped[i] - a->dropped[i],
+		       b->resets[i] - a->resets[i], b->deep[i]);
+}
+
 /* one thing left out at a time; every run is a process of its own */
 static int matrix(int argc, char **argv)
 {
@@ -704,7 +751,8 @@ static int matrix(int argc, char **argv)
 	};
 	const unsigned rows = sizeof(row) / sizeof(row[0]);
 	unsigned seconds = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 5;
-	unsigned runs = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 0) : 3, i, j, bad[16] = { 0 }, all = 0;
+	unsigned runs = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 0) : 3;
+	unsigned only = argc > 4 ? (unsigned)strtoul(argv[4], NULL, 0) : 0, i, j, bad[16] = { 0 }, all = 0;
 	char s[16];
 
 	if (!seconds || !runs)
@@ -713,6 +761,7 @@ static int matrix(int argc, char **argv)
 	for (j = 0; j < runs; j++)              /* rows interleaved, so a drift does not favour one */
 		for (i = 0; i < rows; i++) {
 			const char *const *a = row[i].a;
+			struct counts c0, c1;
 			int r;
 #ifdef _WIN32
 			char path[MAX_PATH * 3], quoted[MAX_PATH * 3 + 2];
@@ -721,8 +770,11 @@ static int matrix(int argc, char **argv)
 			pid_t p;
 #endif
 
+			if (only && only != i + 1)
+				continue;
 			printf("%u.%u %s\n", i + 1, j + 1, row[i].what);
 			fflush(stdout);
+			count_now(&c0);
 #ifdef _WIN32
 			(void)argv;
 			if (!GetModuleFileNameA(NULL, path, sizeof(path)))
@@ -740,10 +792,13 @@ static int matrix(int argc, char **argv)
 			r = p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st);
 #endif
 			bad[i] += r != 0;
+			count_now(&c1);
+			count_print(&c0, &c1);
 		}
 	printf("failed runs of %u, %u s each:\n", runs, seconds);
 	for (i = 0; i < rows; i++) {
-		printf("  %2u  %u  %s\n", i + 1, bad[i], row[i].what);
+		if (!only || only == i + 1)
+			printf("  %2u  %u  %s\n", i + 1, bad[i], row[i].what);
 		all += bad[i];
 	}
 	printf("%s: matrix\n", all ? "FAIL" : "PASS");

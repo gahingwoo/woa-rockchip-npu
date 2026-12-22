@@ -380,6 +380,7 @@ change, delete the value to go back):
 | `NpuRingMHz` | 1000 | the ring's highest clock; 0: leave the ring as the firmware set it |
 | `NpuReadMargin` | 2 | 0 to 7; 8: leave it as it is |
 | `NpuClockIdle` | 1 | 0: stay at the full clock between jobs |
+| `NpuMmuCheck` | 0 | 1: read the IOMMU registers before every job, as older builds did (`rknpumcdm` only) |
 | `NpuTaskGapUs` | 0 | wait this many microseconds (50 at most) before each task starts, at any clock |
 
 `NpuRingNow` in that key is what came out: MHz in the low 16 bits, then 8
