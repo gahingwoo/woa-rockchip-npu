@@ -235,7 +235,9 @@ ZapLines(
         return;
     for (n = 0; n < NpuCores(Ctx); n++) {
         for (i = 0; i < NpuMmuCount(Ctx, n); i++) {
-            if (!(MmuRd(Ctx, n, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING))
+            /* The driver's own word first: STATUS read while a job runs has
+             * been seen to say off, and a zap left out is a stale line. */
+            if (!Ctx->Core[n].MmuReady && !(MmuRd(Ctx, n, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING))
                 continue;       /* turning it on zaps the whole TLB */
             for (p = 0; p < Pages; p++)
                 MmuWr(Ctx, n, i, RK_MMU_ZAP_ONE_LINE, Iova + p * PAGE_SIZE);
@@ -517,15 +519,19 @@ NpuMmuEnsureLocked(
 {
     ULONG want = MkDteV2((ULONGLONG)Ctx->Mmu.DtPa.QuadPart), i;
     BOOLEAN ok = TRUE;
+    NTSTATUS status;
 
     if (!Ctx->Mmu.On || !Ctx->Mmu.Dt)
         return STATUS_INVALID_DEVICE_STATE;
 #ifdef RKNPU_MCDM
     /*
      * A render of one context comes while the core starts or runs another's
-     * job: SUBMIT's "the core has no job" does not hold here. The registers
-     * are then left alone. Only this driver turns paging off, and that, a
-     * failed enable and a fault with no job clear MmuReady.
+     * job: SUBMIT's "the core has no job" does not hold here. Read then, the
+     * registers now and then do not show what was written, and MmuEnable
+     * below reset the IOMMU under the running job: hung jobs and wrong
+     * outputs (TaishanPi 4M, npu_cache_test). So they are left alone. Only
+     * this driver turns paging off, and that and a failed enable clear
+     * MmuReady.
      */
     if (!Ctx->MmuCheck && Ctx->Core[N].MmuReady)
         return STATUS_SUCCESS;
@@ -540,21 +546,12 @@ NpuMmuEnsureLocked(
         for (i = 0; i < NpuMmuCount(Ctx, N); i++)
             if (MmuRd(Ctx, N, i, RK_MMU_INT_MASK) != RK_MMU_IRQ_MASK)
                 MmuWr(Ctx, N, i, RK_MMU_INT_MASK, RK_MMU_IRQ_MASK);
-#ifdef RKNPU_MCDM
         InterlockedExchange(&Ctx->Core[N].MmuReady, 1);
-#endif
         return STATUS_SUCCESS;
     }
-#ifdef RKNPU_MCDM
-    {
-        NTSTATUS status = MmuEnable(Ctx, N);
-
-        InterlockedExchange(&Ctx->Core[N].MmuReady, NT_SUCCESS(status));
-        return status;
-    }
-#else
-    return MmuEnable(Ctx, N);
-#endif
+    status = MmuEnable(Ctx, N);
+    InterlockedExchange(&Ctx->Core[N].MmuReady, NT_SUCCESS(status));
+    return status;
 }
 
 /* rk_iommu_disable(): paging off, DTE_ADDR 0, interrupts masked. BoLock held. */
@@ -566,9 +563,7 @@ NpuMmuDisableLocked(
 {
     ULONG i;
 
-#ifdef RKNPU_MCDM
     InterlockedExchange(&Ctx->Core[N].MmuReady, 0);
-#endif
     if (!Ctx->Mmu.On || !NpuSafeToRead(Ctx))
         return;
     if (MmuCondition(Ctx, N, MMU_NO_PAGING) && MmuRd(Ctx, N, 0, RK_MMU_DTE_ADDR) == 0 &&
@@ -586,6 +581,25 @@ NpuMmuDisableLocked(
     }
     (VOID)MmuUnstall(Ctx, N);
 }
+
+#ifdef RKNPU_MCDM
+/* NpuMcdmJobStartLocked, the core's interrupt lock held: undo NpuMmuIsr's
+ * mask, which NpuMmuEnsureLocked does for rknpu.sys. */
+VOID
+NpuMmuUnmaskLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    ULONG i;
+
+    if (!Ctx->Core[N].MmuMasked)
+        return;
+    Ctx->Core[N].MmuMasked = FALSE;
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++)
+        MmuWr(Ctx, N, i, RK_MMU_INT_MASK, RK_MMU_IRQ_MASK);
+}
+#endif
 
 /* ----------------------------------------------------------------- ISR */
 
@@ -626,7 +640,7 @@ NpuMmuIsr(
             else {
                 MmuWr(Ctx, N, i, RK_MMU_INT_MASK, 0);
 #ifdef RKNPU_MCDM
-                InterlockedExchange(&core->MmuReady, 0);
+                core->MmuMasked = TRUE;     /* the next job's start unmasks it */
 #endif
             }
         }
@@ -706,7 +720,7 @@ MmuClearPtes(
         return;
     for (n = 0; n < NpuCores(Ctx); n++)
         for (i = 0; i < NpuMmuCount(Ctx, n); i++)
-            if (MmuRd(Ctx, n, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING)
+            if (Ctx->Core[n].MmuReady || (MmuRd(Ctx, n, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING))
                 MmuWr(Ctx, n, i, RK_MMU_COMMAND, RK_MMU_CMD_ZAP_CACHE);
 }
 

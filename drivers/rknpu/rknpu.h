@@ -252,9 +252,8 @@ typedef struct _CORE_STATE {
     volatile LONG   IsrCount;
     volatile LONG   IsrUnclaimed;
     volatile LONG   DpcCount;
-#ifdef RKNPU_MCDM
     volatile LONG   MmuReady;       /* paging is on, as the driver left it (iommu.c) */
-#endif
+    BOOLEAN         MmuMasked;      /* rknpumcdm: a fault with no job masked the IOMMU's interrupt (interrupt lock) */
     ULONG           LastPcStatus;
     ULONG           LastMmuIntStatus[RKNPU_MMUS_PER_CORE];
     ULONG           LastMmuFault[RKNPU_MMUS_PER_CORE];
@@ -524,6 +523,9 @@ NTSTATUS NpuMmuMapLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PMDL Mdl, _In_ SIZE_T Si
 VOID NpuMmuUnmapLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T Size);
 PNPU_BO NpuMmuOwnerLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova);
 NTSTATUS NpuMmuEnsureLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+#ifdef RKNPU_MCDM
+VOID NpuMmuUnmaskLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+#endif
 VOID NpuMmuDisableLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 BOOLEAN NpuMmuIsr(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 

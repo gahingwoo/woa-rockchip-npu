@@ -2292,6 +2292,7 @@ NpuMcdmJobStartLocked(
     __dsb(_ARM64_BARRIER_SY);
 #endif
     NpuClkBusy(Ctx);
+    NpuMmuUnmaskLocked(Ctx, N);
     j->InFlight = TRUE;
     j->T0 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobStartLocked(Ctx, N, SubmitQpc);
