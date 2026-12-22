@@ -58,6 +58,7 @@
 #define RKNPU_MCDM_CAP_TEMP     0x00000004u /* M2: the temperature fields are there */
 #define RKNPU_MCDM_CAP_PAGING   0x00000008u /* the paging node's fields are there (RKNPU_MCDM_INFO_V4_SIZE) */
 #define RKNPU_MCDM_CAP_STAGES   0x00000010u /* M3: rknpu_mcdm_status has render_us and sched_us */
+#define RKNPU_MCDM_CAP_WIDE     0x00000020u /* a job may set RKNPU_MCDM_JOB_WIDE_READ */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -200,6 +201,11 @@ typedef struct rknpu_mcdm_alloc {
 #define RKNPU_MCDM_JOB_MAGIC    0x424A4E52u     /* "RNJB" */
 #define RKNPU_MCDM_STATUS_ALIGN 64u
 
+/* rknpu_mcdm_job.flags. WIDE_READ: the driver reads this job's streams out
+ * of the write-combined heap 32 bytes a load instead of 8. The same bytes
+ * are copied and checked; only a driver with RKNPU_MCDM_CAP_WIDE takes it. */
+#define RKNPU_MCDM_JOB_WIDE_READ 0x00000001u
+
 typedef struct rknpu_mcdm_job {
     unsigned int magic;                 /* RKNPU_MCDM_JOB_MAGIC */
     unsigned int version;               /* RKNPU_MCDM_VERSION */
@@ -208,7 +214,7 @@ typedef struct rknpu_mcdm_job {
     unsigned long long seq;             /* the caller's, echoed in the status (nonzero) */
     unsigned int status_addr;           /* NPU address of an rknpu_mcdm_status in one of the
                                          * caller's heaps, RKNPU_MCDM_STATUS_ALIGN aligned */
-    unsigned int flags;                 /* 0 */
+    unsigned int flags;                 /* RKNPU_MCDM_JOB_WIDE_READ, or 0 */
     rknpu_task tasks[RKNPU_MAX_TASKS];
 } rknpu_mcdm_job;
 
@@ -254,7 +260,7 @@ RKNPU_INLINE int rknpu_mcdm_job_check(const rknpu_mcdm_job *j, unsigned int len,
         return RKNPU_MCDM_JOB_TASKS;
     if (len < rknpu_mcdm_job_bytes(j->task_count))
         return RKNPU_MCDM_JOB_SHORT;
-    if (j->flags != 0 || j->seq == 0)
+    if ((j->flags & ~RKNPU_MCDM_JOB_WIDE_READ) || j->seq == 0)
         return RKNPU_MCDM_JOB_FLAGS;
     if (j->status_addr == 0 || (j->status_addr & (RKNPU_MCDM_STATUS_ALIGN - 1u)))
         return RKNPU_MCDM_JOB_STATUS;

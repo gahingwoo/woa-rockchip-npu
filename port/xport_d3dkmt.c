@@ -68,6 +68,7 @@ struct rkx_kmt {
     int render;                         /* the M1 path is on */
     SRWLOCK lock;
     unsigned int cores;
+    unsigned int job_flags;             /* RKNPU_MCDM_JOB_*, for every job */
     KMT_HANDLE pq;                      /* the paging queue MakeResident waits on */
     KMT_HANDLE pq_sync;
     volatile UINT64 *pq_fence;
@@ -117,6 +118,7 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
                      getenv("CHARSIU_MCDM_SPIN_US"), getenv("CHARSIU_MCDM_ALIST"),
                      getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
     cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
+    cfg.wide_read = getenv("CHARSIU_MCDM_WIDE_READ") && atoi(getenv("CHARSIU_MCDM_WIDE_READ")) != 0;
     return TRUE;
 }
 
@@ -666,6 +668,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     for (try = 0; try < 2; try++) {
         job = (rknpu_mcdm_job *)d->cmd;
         len = rkx_mcdm_pack(job, &s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
+        job->flags = k->job_flags;
         for (i = 0; i < nheaps; i++) {
             d->alist[i].hAllocation = heaps[i];
             d->alist[i].Value = 1;      /* WriteOperation */
@@ -1066,6 +1069,7 @@ static const char *render_init(struct rkx_kmt *k)
     k->pq = pq.hPagingQueue;
     k->pq_sync = pq.hSyncObject;
     k->pq_fence = (volatile UINT64 *)pq.FenceValueCPUVirtualAddress;
+    k->job_flags = rkx_mcdm_job_flags(&cfg, mi.caps);
     k->cores = mi.cores < RKNPU_NUM_CORES ? mi.cores : RKNPU_NUM_CORES;
     mcdm_heap_init(&k->heap, RKNPU_BO_MAX_TOTAL_IOMMU, kmt_grow, kmt_drop, k);
     /* the first heap and the status ring now: if VidMm, Lock2 or the
@@ -1183,9 +1187,9 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
             if (cfg.spin_us != RKX_MCDM_SPIN_AUTO)
                 snprintf(sp, sizeof(sp), "%u us", cfg.spin_us);
             fprintf(stderr, "charsiu: rknpumcdm: jobs go through D3DKMTRender (M1); M3: queue %u a device, "
-                    "signal %s, spin %s, allocation list %s, jobs of at most %u tasks by escape\n", cfg.queue,
+                    "signal %s, spin %s, allocation list %s, jobs of at most %u tasks by escape, streams read %u bytes a load\n", cfg.queue,
                     cfg.lazy_signal ? "lazy" : "always", sp, cfg.alist_status ? "status heap" : "every heap",
-                    cfg.escape_tasks);
+                    cfg.escape_tasks, k->job_flags & RKNPU_MCDM_JOB_WIDE_READ ? 32u : 8u);
         }
     }
     return k;

@@ -205,7 +205,12 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         0: the M3 board run's behaviour, RKNPU_JOB_UNKNOWN
  *                         (and one stderr line a job from device_rknpu.c)
  *
- * CHARSIU_MCDM_FAST sets none of the last three.
+ *   CHARSIU_MCDM_WIDE_READ  0 (default); 1: ask the driver to read the jobs'
+ *                         streams out of the write-combined heap 32 bytes a
+ *                         load instead of 8 (RKNPU_MCDM_JOB_WIDE_READ; an
+ *                         older driver is never asked)
+ *
+ * CHARSIU_MCDM_FAST sets none of the last four.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -220,6 +225,7 @@ struct rkx_mcdm_cfg {
     int alist_status;               /* CHARSIU_MCDM_ALIST=status */
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
+    int wide_read;                  /* CHARSIU_MCDM_WIDE_READ, default 0 */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -254,6 +260,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->alist_status = 0;
     c->escape_tasks = 0;
     c->rewait = 1;
+    c->wide_read = 0;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */
@@ -270,6 +277,12 @@ static inline void rkx_mcdm_cfg_of2(const char *fast, const char *queue, const c
     }
     if (c->escape_tasks)
         c->queue = 1;
+}
+
+/* rknpu_mcdm_job.flags for this process on a driver with these caps. */
+static inline unsigned int rkx_mcdm_job_flags(const struct rkx_mcdm_cfg *c, unsigned int caps)
+{
+    return c->wide_read && (caps & RKNPU_MCDM_CAP_WIDE) ? RKNPU_MCDM_JOB_WIDE_READ : 0;
 }
 
 /* CHARSIU_MCDM_REWAIT: only "0" turns it off. */

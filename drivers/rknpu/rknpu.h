@@ -510,7 +510,7 @@ VOID NpuMmuReleaseLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T 
 NTSTATUS NpuMcdmCopyStreamsLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER Owner, _In_ ULONG N,
                                   _Inout_updates_(Count) rknpu_task *Tasks, _In_ ULONG Count,
                                   _Out_writes_bytes_(DstBytes) PUCHAR Dst, _In_ ULONG DstDma, _In_ ULONG DstBytes,
-                                  _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _Out_ ULONG *Key);
+                                  _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _In_ BOOLEAN Wide, _Out_ ULONG *Key);
 VOID NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
                            _In_ ULONG Count, _In_ NPU_OWNER Owner, _In_ ULONG CbufKey, _In_ ULONGLONG Seq,
                            _In_ LONGLONG SubmitQpc);
@@ -521,5 +521,7 @@ NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 /* cache.asm (M6): data cache maintenance by VA to the point of coherency, then DSB SY */
 VOID RknpuDcClean(_In_ PVOID Va, _In_ SIZE_T Length);
 VOID RknpuDcCleanInvalidate(_In_ PVOID Va, _In_ SIZE_T Length);
+VOID RknpuNcRead(_Out_writes_bytes_all_(Length) PVOID Dst, _In_reads_bytes_(Length) const VOID *Src,
+                 _In_ SIZE_T Length);
 
 #endif

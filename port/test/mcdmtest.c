@@ -103,7 +103,11 @@ static void test_job(void)
     CHECK(rknpu_mcdm_job_check(&bad, sizeof(bad), 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_TASKS);
     bad = j; bad.seq = 0;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
-    bad = j; bad.flags = 1;
+    bad = j; bad.flags = RKNPU_MCDM_JOB_WIDE_READ;
+    CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_OK);
+    bad = j; bad.flags = 2;
+    CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
+    bad = j; bad.flags = RKNPU_MCDM_JOB_WIDE_READ | 0x80000000u;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
     bad = j; bad.status_addr = 0;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_STATUS);
@@ -1186,6 +1190,12 @@ static void test_m3(void)
     CHECK(!c.alist_status && c.escape_tasks == RKNPU_MAX_TASKS && rkx_mcdm_by_escape(&c, RKNPU_MAX_TASKS));
     rkx_mcdm_cfg_of2(NULL, "3", NULL, NULL, NULL, "-1", &c);
     CHECK(c.escape_tasks == 0 && c.queue == 3);
+    /* WIDE_READ: off by default, and never asked of a driver that lacks it */
+    CHECK(!c.wide_read && rkx_mcdm_job_flags(&c, 0xFFFFFFFFu) == 0);
+    c.wide_read = 1;
+    CHECK(rkx_mcdm_job_flags(&c, RKNPU_MCDM_CAP_RENDER | RKNPU_MCDM_CAP_STAGES) == 0);
+    CHECK(rkx_mcdm_job_flags(&c, RKNPU_MCDM_CAP_WIDE) == RKNPU_MCDM_JOB_WIDE_READ);
+    c.wide_read = 0;
     /* M3b: a WAIT again for a job a POLL already saw finish is answered
      * from its record, on by default; only "0" turns it off */
     CHECK(c.rewait == 1 && rkx_mcdm_rewait_of(NULL) && rkx_mcdm_rewait_of("1") && !rkx_mcdm_rewait_of("0"));
