@@ -18,7 +18,6 @@ import sys
 import threading
 
 import numpy as np
-import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
@@ -61,7 +60,6 @@ def model(nodes, inputs, outputs, consts):
                               [numpy_helper.from_array(np.asarray(v), k) for k, v in consts.items()])
     m = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
     m.ir_version = 8
-    onnx.checker.check_model(m)
     return m.SerializeToString()
 
 

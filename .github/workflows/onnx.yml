@@ -41,17 +41,20 @@ jobs:
       - name: In ONNX Runtime
         run: |
           set -eux
+          bad=0
           for v in "$ORT_NEW" "$ORT_OLD"; do
             python -m venv "$RUNNER_TEMP/ort-$v"
             "$RUNNER_TEMP/ort-$v/bin/pip" install -q numpy onnx "onnxruntime==$v"
-            "$RUNNER_TEMP/ort-$v/bin/python" onnx/test/test_ep.py onnx/build/host/librknpu_ep_fake.so
+            "$RUNNER_TEMP/ort-$v/bin/python" onnx/test/test_ep.py onnx/build/host/librknpu_ep_fake.so || bad=1
           done
+          exit $bad
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/models
           key: onnx-models-${{ hashFiles('onnx/test/models.py') }}
           restore-keys: onnx-models-
       - name: Five real models
+        if: ${{ !cancelled() }}
         run: |
           set -eux
           "$RUNNER_TEMP/ort-$ORT_NEW/bin/python" onnx/test/models.py onnx/build/host/librknpu_ep_fake.so "$RUNNER_TEMP/models" | tee models.md
