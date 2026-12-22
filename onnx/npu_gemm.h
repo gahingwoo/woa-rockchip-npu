@@ -31,7 +31,7 @@ struct gemm_mat;
  * driver's answer is kept for the life of the process. */
 int gemm_probe(char *what, size_t len);
 
-/* NULL if the NPU would not open */
+/* NULL if the NPU would not open. One caller at a time. */
 struct gemm_dev *gemm_open(unsigned cores);
 void gemm_close(struct gemm_dev *d);
 

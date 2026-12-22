@@ -79,7 +79,11 @@ void charsiu_port_crash_handler_install(void)
 {
 }
 
-/* rkx_npu_lock() waits for the other charsiu process; look before it does */
+/*
+ * rkx_npu_lock() waits for the other charsiu process; look before it does.
+ * Only until this process has the lock: it keeps it for life, and a mutex a
+ * second thread asks for looks the same as another process's.
+ */
 static int other_process(void)
 {
 	HANDLE m = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Global\\charsiu-npu");
@@ -146,11 +150,12 @@ static int bo_need(struct charsiu_device *dev, struct charsiu_bo *bo, size_t siz
 
 struct gemm_dev *gemm_open(unsigned cores)
 {
+	static int locked;
 	struct gemm_dev *d;
 	unsigned i;
 
 	guest_defaults();
-	if (other_process())
+	if (!locked && other_process())
 		return NULL;
 	d = calloc(1, sizeof(*d));
 	if (!d)
@@ -163,6 +168,7 @@ struct gemm_dev *gemm_open(unsigned cores)
 			return NULL;
 		}
 	}
+	locked = 1;
 	return d;
 }
 
