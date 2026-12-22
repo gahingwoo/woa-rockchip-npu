@@ -8,3 +8,6 @@ tools/m3gen/build/
 
 # port/ (make win, host, linux-ref)
 port/build/
+
+# onnx/ (make headers, win, host)
+onnx/build/

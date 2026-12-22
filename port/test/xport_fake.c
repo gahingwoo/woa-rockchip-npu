@@ -48,6 +48,9 @@
  *   CHARSIU_MCDM_CACHED  as on rknpumcdm: 0 write-combined, 2 PREP_BO does
  *                        nothing; read when a device is opened
  *   RKNPU_FAKE_STALE     N: every Nth PREP_BO misses the buffer's last line
+ *   RKNPU_FAKE_WRONG     N: the Nth SUBMIT's first output word has a bit wrong
+ *
+ *   RKNPU_FAKE_FAIL      N: the Nth SUBMIT and every one after it fails (-EIO)
  *
  * M6: a cached buffer counts the PREP_BO and FINI_BO it gets, and SUBMIT
  * refuses (-EIO, logged) a job whose stream buffer was written through its
@@ -80,6 +83,18 @@
 #include "../rknpu_xport.h"
 #ifdef RKNPU_FAKE_SIM
 #include "charsiu_npu3588.h"
+#endif
+
+#ifdef _WIN32
+#include <malloc.h>
+static int posix_memalign(void **p, size_t align, size_t size)
+{
+	*p = _aligned_malloc(size, align);
+	return *p ? 0 : ENOMEM;
+}
+#define free_aligned(p) _aligned_free(p)
+#else
+#define free_aligned(p) free(p)
 #endif
 
 struct fbo {
@@ -123,6 +138,7 @@ static unsigned long long n_ufini, n_uprep;     /* M7: the same done by the call
 static int m4, m6, m7;          /* m7: answer as the M7 driver (no M8) */
 static unsigned fake_queue = 1;  /* RKNPU_FAKE_QUEUE */
 static unsigned long long n_queued;
+static unsigned long long fail_at, wrong_at, n_asked;     /* RKNPU_FAKE_FAIL, _WRONG */
 static unsigned soc = 0x3576u, ncores = 2;      /* RKNPU_FAKE_SOC */
 static const rknpu_rc_rules *rules = &rknpu_rc_rules_rk3576;
 static unsigned dst_reg = RKNPU_RC_DPU_DST_ADDR;
@@ -154,7 +170,7 @@ static void bo_drop(struct fbo *b)
 {
 	if (b->dram != b->mem)
 		free(b->dram);
-	free(b->mem);
+	free_aligned(b->mem);
 }
 
 /* the scan: (target << 16 | reg) -> count, for values inside a buffer */
@@ -186,6 +202,10 @@ static void init(void)
 	m7 = m6 || getenv("RKNPU_FAKE_M7") != NULL;
 	e = getenv("RKNPU_FAKE_QUEUE");
 	fake_queue = e && atoi(e) > 1 ? (unsigned)atoi(e) : 1;
+	e = getenv("RKNPU_FAKE_FAIL");
+	fail_at = e ? strtoull(e, NULL, 0) : 0;
+	e = getenv("RKNPU_FAKE_WRONG");
+	wrong_at = e ? strtoull(e, NULL, 0) : 0;
 	e = getenv("RKNPU_FAKE_SOC");
 	if (e && !strcmp(e, "3588")) {
 		soc = RKNPU_SOC_RK3588;
@@ -312,6 +332,9 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 		if ((in->tasks[i].regcmd & 0xF) || !in->tasks[i].regcmd_count ||
 		    in->tasks[i].regcmd_count > RKNPU_MAX_REGCMD)
 			return -EINVAL;
+	n_asked++;
+	if (fail_at && n_asked >= fail_at)
+		return -EIO;
 	j = &core_job[in->core];
 	if (j->active && fake_queue > 1 && j->owner == x) {
 		n_queued++;             /* M3: behind its own job, which ends first */
@@ -376,6 +399,13 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 				fprintf(stderr, "rknpu-fake: not computed: %s\n", no);
 				return -EACCES;
 			}
+			for (k = 0; wrong_at && n_asked == wrong_at && !i && k < fetched; k++)
+				if (dst[k] && RKNPU_RC_REG(dst[k]) == dst_reg) {
+					unsigned char *o = sim_at(x, RKNPU_RC_VALUE(dst[k]), 4, 1);
+
+					if (o)
+						o[1] ^= 1;
+				}
 		}
 #endif
 		if (regs_path)
@@ -607,7 +637,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		if (nbo == capbo) {
 			struct fbo *nb = realloc(bos, (capbo ? capbo * 2 : 256) * sizeof(*bos));
 
-			if (!nb) { free(mem); r = -ENOMEM; break; }
+			if (!nb) { free_aligned(mem); r = -ENOMEM; break; }
 			bos = nb;
 			capbo = capbo ? capbo * 2 : 256;
 		}
@@ -618,7 +648,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 #ifdef RKNPU_FAKE_SIM
 		if (x->cached) {
 			bos[nbo].dram = calloc(1, size);
-			if (!bos[nbo].dram) { free(mem); r = -ENOMEM; break; }
+			if (!bos[nbo].dram) { free_aligned(mem); r = -ENOMEM; break; }
 		}
 #endif
 		bos[nbo].owner = x;
