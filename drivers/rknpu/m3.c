@@ -2179,8 +2179,6 @@ NpuM3FreeAll(
  * NpuCopyStreamsLocked, into Dst (DstDma for the NPU, DstBytes long)
  * instead of the core's arena, checked in Shadow (cached, the driver's
  * own, at least DstBytes). Tasks are rewritten to point at the copies.
- * Wide: read a write-combined heap 32 bytes a load (cache.asm RknpuNcRead;
- * a stream is 16-byte aligned and a multiple of 16 long).
  * BoLock held, PASSIVE_LEVEL.
  */
 NTSTATUS
@@ -2194,7 +2192,6 @@ NpuMcdmCopyStreamsLocked(
     _In_ ULONG DstDma,
     _In_ ULONG DstBytes,
     _Out_writes_bytes_(DstBytes) PUCHAR Shadow,
-    _In_ BOOLEAN Wide,
     _Out_ ULONG *Key
     )
 {
@@ -2223,10 +2220,7 @@ NpuMcdmCopyStreamsLocked(
              * stand in for what the caller wrote since (no-op otherwise:
              * the kernel never dirties these lines). */
             RknpuDcCleanInvalidate((PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes);
-            if (Wide)
-                RknpuNcRead(Shadow + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes);
-            else
-                NpuDevCopy(Shadow + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes, TRUE);
+            NpuDevCopy(Shadow + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes, TRUE);
         }
         status = NpuCheckEntriesLocked(Ctx, &l, (const ULONGLONG *)(Shadow + at), fetched, t->regcmd, N);
         if (!NT_SUCCESS(status))

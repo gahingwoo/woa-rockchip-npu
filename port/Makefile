@@ -59,7 +59,8 @@ DEV_FAKE := device_rknpu.c test/xport_fake.c
 
 WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gemm_test.exe \
            $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
-           $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe
+           $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe \
+           $(B)/win/npu_cache_test.exe
 
 all: win
 
@@ -134,6 +135,12 @@ $(B)/win/npumcdmtest.exe: $(TOP)/tools/npumcdmtest/npumcdmtest.c d3dkmt_min.h xp
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $(TOP)/tools/npumcdmtest/npumcdmtest.c $(B)/win/rk3588_gemm_bench-lib.o \
 	    $(CHARSIU)/src/job_rk3588.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o $(WLDFLAGS)
 
+# MCDM: jobs on cached heaps against the same jobs on write-combined ones
+# (CHARSIU_MCDM_CACHED), bit by bit, for about 5 minutes
+$(B)/win/npu_cache_test.exe: test/npucachetest.c $(CHARSIU)/src/job_rk3588.c \
+                             $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
 # The math must come from libm.o, not from UCRT: no exe may import these.
 win: $(WIN_EXE)
 	@for e in $(WIN_EXE); do \
@@ -165,6 +172,13 @@ $(B)/host/rk3588_gemm_test-fake: $(CHARSIU)/tools/rk3588_gemm_test.c $(CHARSIU)/
                                  $(DEV_FAKE) | $(B)/host
 	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-fake\" -o $@ $^ -lm -lpthread
 
+# npu_cache_test on an NPU that computes behind caches that are not coherent
+# (xport_fake.c, RKNPU_FAKE_SIM): make check runs it a second, and once more
+# with a line left stale now and then, which it must find
+$(B)/host/npu_cache_test-fake: test/npucachetest.c $(CHARSIU)/src/job_rk3588.c $(CHARSIU)/src/npu3588_sim.c \
+                               $(DEV_FAKE) | $(B)/host
+	$(CC) $(HCFLAGS) -DRKNPU_FAKE_SIM -o $@ $^ -lm -lpthread
+
 # MCDM M0: the escape tunnel's layout, checks, errnos and a round trip
 # through a stand-in for drivers/rknpumcdm/escape.c
 $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_escape.h \
@@ -186,13 +200,16 @@ $(B)/host/topotest: test/topotest.c compat/cpu_topo.h $(CHARSIU)/src/sched.h | $
 	$(CC) $(HCFLAGS) -I$(CHARSIU)/src -fsanitize=address,undefined -o $@ test/topotest.c
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
-      $(B)/host/mcdmtest $(B)/host/topotest
+      $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake
 
-check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest
+check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake
 	$(B)/host/devtest
 	$(B)/host/escapetest
 	$(B)/host/mcdmtest
 	$(B)/host/topotest
+	RKNPU_FAKE_SOC=3588 $(B)/host/npu_cache_test-fake 1 1
+	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \
+	    test $$? = 1 && grep -q '^FAIL: ' $(B)/host/stale.txt
 
 $(B)/host/libmcheck: test/libmcheck.c $(LIBM_SRC) | $(B)/host
 	for f in $(LIBM_SRC); do \

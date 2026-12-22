@@ -270,8 +270,7 @@ overrides it.
 | `CHARSIU_MCDM_ALIST` | `all` | | `status`: a Render lists only the status ring's heap |
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
-| `CHARSIU_MCDM_WIDE_READ` | 0 | | 1: the driver reads a job's streams from the write-combined heap 32 bytes a load instead of 8 |
-| `CHARSIU_MCDM_CACHED` | 0 | | 1: the heaps are mapped cached, so results are read through the CPU caches. The driver cleans a job's inputs before it starts and invalidates its outputs when it ends. Needs a driver with it; `ESCAPE_TASKS` and `ALIST=status` are then ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps. Not board-tested |
+| `CHARSIU_MCDM_CACHED` | 1 on RK3588 | | 0: write-combined heaps, as before. 1: cached heaps. The driver writes a job's inputs back to memory before it starts and invalidates its outputs when it ends. `npu_cache_test.exe` tests it. Off when `ESCAPE_TASKS` or `ALIST=status` is set, unless this is set to 1; then those two are ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
@@ -331,6 +330,20 @@ Send back `C:\mcdm\m3b`. If no Render arm is within 5%, the next thing
 to try is `PatchList` 0 (the table above): restart the device and run
 `-Arms mcdm-lean,mcdm-async`.
 
+## Test: cached heaps
+
+On the MCDM driver, charsiu closed, about 6 minutes:
+
+```
+C:\mcdm\npu_cache_test.exe
+```
+
+It runs the same random jobs on cached and on write-combined heaps and
+compares the outputs bit by bit. Expect `PASS` (exit 0). In step 2 most jobs
+differ on purpose. `FAIL` (1) means a wrong result: set
+`CHARSIU_MCDM_CACHED=0` and send the output. `VOID` or `NOT RUN` (2) proves
+nothing. A number gives other seconds, a second one repeats a seed.
+
 ## NPU clock
 
 RK3588 only, both drivers. If the firmware offers 1 GHz (setup, "NPU
@@ -364,6 +377,9 @@ restart, switch with `npu-driver.ps1`, then run it without `-Both` once on
 each driver with the same `-Out`. Every row must say `True` (the logits are
 exact). Send back `C:\mcdm\bench`.
 
+If the CPU clock is stuck low, it says `STOP`, prints what it has and exits
+3. Restart Windows and run it again.
+
 The arm `before` turns off what this build adds on Windows, for both
 drivers:
 
@@ -371,6 +387,7 @@ drivers:
 |---|---|---|
 | `CHARSIU_NPU3588_CPU_SDOT`, `CHARSIU_CPU_SDOT` | 1 | the CPU's share of a decode call without the SDOT instructions |
 | `CHARSIU_WIN_SYSFS` | 1 | charsiu does not see which cores are fast and pins nothing |
+| `CHARSIU_MCDM_CACHED` | 1 | MCDM only: write-combined heaps (the arm `uncached` turns off only this) |
 
 ## One process at a time, and GpuMmu
 

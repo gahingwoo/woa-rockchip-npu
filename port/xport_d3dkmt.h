@@ -205,20 +205,19 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         0: the M3 board run's behaviour, RKNPU_JOB_UNKNOWN
  *                         (and one stderr line a job from device_rknpu.c)
  *
- *   CHARSIU_MCDM_WIDE_READ  0 (default); 1: ask the driver to read the jobs'
- *                         streams out of the write-combined heap 32 bytes a
- *                         load instead of 8 (RKNPU_MCDM_JOB_WIDE_READ; an
- *                         older driver is never asked)
+ *   CHARSIU_MCDM_CACHED   1 on the RK3588 (rkx_mcdm_cached_of): the heaps are
+ *                         mapped cached, so charsiu reads the NPU's results
+ *                         through the CPU caches, and the driver a job's
+ *                         streams. The maintenance rides on the jobs
+ *                         (rknpu_mcdm_sync_list). Only with a driver that has
+ *                         it and when a check of the two mappings passes.
+ *                         0: write-combined heaps. ESCAPE_TASKS and
+ *                         ALIST=status need those, so either turns it off,
+ *                         unless it is set to 1: then they are ignored.
+ *                         2 is npu_cache_test's control, which must fail:
+ *                         cached, and the outputs are never invalidated
  *
- *   CHARSIU_MCDM_CACHED   0 (default); 1: the heaps are mapped cached, so
- *                         charsiu reads the NPU's results through the CPU
- *                         caches, and the driver a job's streams. The
- *                         maintenance rides on the jobs (rknpu_mcdm_sync_list).
- *                         Only with a driver that has it and when a check of
- *                         the two mappings passes; ESCAPE_TASKS and ALIST=status
- *                         are then off
- *
- * CHARSIU_MCDM_FAST sets none of the last five.
+ * CHARSIU_MCDM_FAST sets none of the last four.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -233,8 +232,6 @@ struct rkx_mcdm_cfg {
     int alist_status;               /* CHARSIU_MCDM_ALIST=status */
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
-    int wide_read;                  /* CHARSIU_MCDM_WIDE_READ, default 0 */
-    int cached;                     /* CHARSIU_MCDM_CACHED, default 0 */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -269,8 +266,6 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->alist_status = 0;
     c->escape_tasks = 0;
     c->rewait = 1;
-    c->wide_read = 0;
-    c->cached = 0;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */
@@ -289,10 +284,18 @@ static inline void rkx_mcdm_cfg_of2(const char *fast, const char *queue, const c
         c->queue = 1;
 }
 
-/* rknpu_mcdm_job.flags for this process on a driver with these caps. */
-static inline unsigned int rkx_mcdm_job_flags(const struct rkx_mcdm_cfg *c, unsigned int caps)
+/*
+ * CHARSIU_MCDM_CACHED (v, or NULL) for one device: 0 write-combined heaps,
+ * 1 cached, 2 cached without the invalidation (the test's control).
+ */
+static inline int rkx_mcdm_cached_of(const char *v, const struct rkx_mcdm_cfg *c, unsigned int caps,
+                                     unsigned int soc)
 {
-    return c->wide_read && (caps & RKNPU_MCDM_CAP_WIDE) ? RKNPU_MCDM_JOB_WIDE_READ : 0;
+    if (!(caps & RKNPU_MCDM_CAP_CACHED))
+        return 0;
+    if (v && *v)
+        return !strcmp(v, "0") ? 0 : !strcmp(v, "2") ? 2 : 1;
+    return soc == RKNPU_SOC_RK3588 && !c->escape_tasks && !c->alist_status;
 }
 
 /*

@@ -1303,8 +1303,7 @@ NmRender(
     if (NT_SUCCESS(status))
         status = NpuMcdmCopyStreamsLocked(&a->Npu, (NPU_OWNER)dev, ctx->Node, job.tasks, job.task_count,
                                           ctx->Ring + (SIZE_T)slot * NM_SLOT_BYTES,
-                                          ctx->RingDma + slot * NM_SLOT_BYTES, NM_SLOT_BYTES, ctx->Shadow,
-                                          (job.flags & RKNPU_MCDM_JOB_WIDE_READ) != 0, &key);
+                                          ctx->RingDma + slot * NM_SLOT_BYTES, NM_SLOT_BYTES, ctx->Shadow, &key);
     if (NT_SUCCESS(status)) {
         /* The status heap: the device's, mapped, and in this DMA buffer's
          * list. The chunk table may name a CREATE_BO buffer too, so the
@@ -2253,8 +2252,7 @@ NmMcdmInfo(
     Info->cancels = (unsigned int)A->Cancels;
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
     /* the paging node's work (nmpage.h) */
-    Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_WIDE |
-                  RKNPU_MCDM_CAP_CACHED;
+    Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_CACHED;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;
     Info->paging_ops_node = (unsigned int)A->PageOpsNode;

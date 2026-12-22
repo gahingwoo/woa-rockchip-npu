@@ -636,9 +636,9 @@ static struct charsiu_device *open_dev(const char *path)
 	dev->m7path = dev->m8 && env_long("CHARSIU_RKNPU_M7SUBMIT", 0) != 0;
 	dev->fuse = dev->m7 && dev->cached && env_long("CHARSIU_RKNPU_FUSE", 1) != 0;
 	dev->ucache = dev->cached && env_long("CHARSIU_RKNPU_UCACHE", 1) != 0 && rkx_dc_usable();
-	/* MCDM M3: the Render path may queue a device's jobs (CHARSIU_MCDM_QUEUE);
-	 * cached buffers would need a FINI per job that a queue cannot defer */
-	dev->qmax = dev->cached ? 1 : rkx_queue_depth(x);
+	/* MCDM M3: the Render path may queue a device's jobs (CHARSIU_MCDM_QUEUE).
+	 * KMDF has a depth of 1; on MCDM a job carries its own maintenance */
+	dev->qmax = rkx_queue_depth(x);
 	if (dev->qmax < 1)
 		dev->qmax = 1;
 	pthread_mutex_init(&dev->lock, NULL);

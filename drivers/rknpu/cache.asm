@@ -14,14 +14,6 @@
 //   VOID RknpuDcClean(PVOID Va, SIZE_T Length)            dc cvac,  then dsb sy
 //   VOID RknpuDcCleanInvalidate(PVOID Va, SIZE_T Length)  dc civac, then dsb sy
 //
-//   VOID RknpuNcRead(PVOID Dst, const VOID *Src, SIZE_T Length)
-//
-// copies out of write-combined (Normal non-cacheable) memory with LDNP of
-// two Q registers: every load of such memory goes to DRAM, so 32 bytes a
-// load is a quarter of the trips of NpuDevCopy's 8. Src and Length are
-// multiples of 16 (a register stream always is); Dst is ordinary memory.
-// Only V0 to V3 are used, which are volatile in the Windows ARM64 ABI.
-//
 // The line size is CTR_EL0.DminLine (64 bytes on Cortex-A72 and A53).
 //
 // Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
@@ -30,7 +22,6 @@
 
 	EXPORT RknpuDcClean
 	EXPORT RknpuDcCleanInvalidate
-	EXPORT RknpuNcRead
 	AREA   s_RknpuCache, CODE, READONLY
 
 RknpuDcClean
@@ -67,29 +58,6 @@ RknpuDcCleanInvalidate_loop
 	blo   RknpuDcCleanInvalidate_loop
 RknpuDcCleanInvalidate_done
 	dsb   sy
-	ret
-
-RknpuNcRead
-	cmp   x2, #64
-	blo   RknpuNcRead_tail
-RknpuNcRead_loop
-	ldnp  q0, q1, [x1]
-	ldnp  q2, q3, [x1, #32]
-	stp   q0, q1, [x0]
-	stp   q2, q3, [x0, #32]
-	add   x1, x1, #64
-	add   x0, x0, #64
-	sub   x2, x2, #64
-	cmp   x2, #64
-	bhs   RknpuNcRead_loop
-RknpuNcRead_tail
-	cmp   x2, #16
-	blo   RknpuNcRead_done
-	ldr   q0, [x1], #16
-	str   q0, [x0], #16
-	sub   x2, x2, #16
-	b     RknpuNcRead_tail
-RknpuNcRead_done
 	ret
 
 	END

@@ -104,11 +104,11 @@ static void test_job(void)
     CHECK(rknpu_mcdm_job_check(&bad, sizeof(bad), 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_TASKS);
     bad = j; bad.seq = 0;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
-    bad = j; bad.flags = RKNPU_MCDM_JOB_WIDE_READ;
-    CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_OK);
+    bad = j; bad.flags = 1;         /* never given out */
+    CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
     bad = j; bad.flags = 4;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
-    bad = j; bad.flags = RKNPU_MCDM_JOB_WIDE_READ | 0x80000000u;
+    bad = j; bad.flags = RKNPU_MCDM_JOB_SYNC | 0x80000000u;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
     bad = j; bad.status_addr = 0;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_STATUS);
@@ -1191,12 +1191,23 @@ static void test_m3(void)
     CHECK(!c.alist_status && c.escape_tasks == RKNPU_MAX_TASKS && rkx_mcdm_by_escape(&c, RKNPU_MAX_TASKS));
     rkx_mcdm_cfg_of2(NULL, "3", NULL, NULL, NULL, "-1", &c);
     CHECK(c.escape_tasks == 0 && c.queue == 3);
-    /* WIDE_READ: off by default, and never asked of a driver that lacks it */
-    CHECK(!c.wide_read && rkx_mcdm_job_flags(&c, 0xFFFFFFFFu) == 0);
-    c.wide_read = 1;
-    CHECK(rkx_mcdm_job_flags(&c, RKNPU_MCDM_CAP_RENDER | RKNPU_MCDM_CAP_STAGES) == 0);
-    CHECK(rkx_mcdm_job_flags(&c, RKNPU_MCDM_CAP_WIDE) == RKNPU_MCDM_JOB_WIDE_READ);
-    c.wide_read = 0;
+    /* CACHED: on for the RK3588 when nothing is said, never on a driver
+     * without it; ESCAPE_TASKS and ALIST=status turn off only the default */
+    rkx_mcdm_cfg_of2(NULL, NULL, NULL, NULL, NULL, NULL, &c);
+    CHECK(rkx_mcdm_cached_of(NULL, &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 1);
+    CHECK(rkx_mcdm_cached_of("", &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 1);
+    CHECK(rkx_mcdm_cached_of(NULL, &c, RKNPU_MCDM_CAP_CACHED, 0x3576u) == 0);
+    CHECK(rkx_mcdm_cached_of(NULL, &c, RKNPU_MCDM_CAP_CACHED, 0) == 0);
+    CHECK(rkx_mcdm_cached_of("0", &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 0);
+    CHECK(rkx_mcdm_cached_of("1", &c, RKNPU_MCDM_CAP_CACHED, 0x3576u) == 1);
+    CHECK(rkx_mcdm_cached_of("2", &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 2);
+    CHECK(rkx_mcdm_cached_of("1", &c, ~RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 0);
+    rkx_mcdm_cfg_of2(NULL, NULL, NULL, NULL, "status", NULL, &c);
+    CHECK(rkx_mcdm_cached_of(NULL, &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 0);
+    CHECK(rkx_mcdm_cached_of("1", &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 1);
+    rkx_mcdm_cfg_of2(NULL, NULL, NULL, NULL, NULL, "4", &c);
+    CHECK(rkx_mcdm_cached_of(NULL, &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 0);
+    CHECK(rkx_mcdm_cached_of("1", &c, RKNPU_MCDM_CAP_CACHED, RKNPU_SOC_RK3588) == 1);
     /* M3b: a WAIT again for a job a POLL already saw finish is answered
      * from its record, on by default; only "0" turns it off */
     CHECK(c.rewait == 1 && rkx_mcdm_rewait_of(NULL) && rkx_mcdm_rewait_of("1") && !rkx_mcdm_rewait_of("0"));
@@ -1359,13 +1370,6 @@ static void test_cached(void)
     CHECK(!rkx_mcdm_prepped(9, 9, 8));                      /* still running, failed, or no record */
     CHECK(!rkx_mcdm_prepped(9, 10, 10));                    /* a later job may have written it */
     CHECK(!rkx_mcdm_prepped(0, 9, 9) && !rkx_mcdm_prepped(0, 0, 0));    /* never listed */
-    /* the switch: off by default, on with nothing else */
-    {
-        struct rkx_mcdm_cfg c;
-
-        rkx_mcdm_cfg_of2("1", NULL, NULL, NULL, NULL, NULL, &c);
-        CHECK(!c.cached);
-    }
 }
 
 int main(void)

@@ -1,0 +1,641 @@
+/*
+ * npucachetest.c - npu_cache_test.exe: are cached NPU buffers exact?
+ *
+ *   npu_cache_test [seconds, default 300] [seed]
+ *
+ * For rknpumcdm on the RK3588, where CHARSIU_MCDM_CACHED decides how a
+ * device's heaps are mapped. Every job runs twice, on a device with cached
+ * heaps and on one with write-combined heaps (which need no maintenance),
+ * and the two whole output buffers are compared bit by bit, then the results
+ * with the CPU's. Random shapes, sizes, offsets, cores and orders; two jobs
+ * outstanding on a device; buffers freed and made again; the CPU reads the
+ * output buffer while the NPU writes it, and sometimes writes it before.
+ *
+ *   1. child processes that check a few jobs and then die with jobs running
+ *   2. controls that must FAIL: no invalidation (CHARSIU_MCDM_CACHED=2), and
+ *      inputs never written back. If they pass, this test cannot see a
+ *      stale line and says so
+ *   3. the test, for `seconds`
+ *
+ * Exit: 0 exact, 1 a difference or a failed job, 2 the test could not run or
+ * proves nothing.
+ *
+ * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include "charsiu.h"
+#include "charsiu_rk3588.h"
+#include "rknpu_ioctl.h"
+#include "../rknpu_xport.h"
+
+#define CORES      3
+#define LANES      2            /* jobs outstanding on one device */
+#define TASKS      3
+#define REG_WORDS  512u
+#define KMAX       512u
+#define NMAX       512u
+#define HMAX       32u
+#define IN_MARGIN  32768u       /* the feature DMA reads past the input */
+#define CHILDREN   20
+#define DIED       77
+#define WAIT_NS    5000000000ll
+
+struct shape {
+	unsigned h, k, n;
+	size_t in, wt, out;     /* offsets */
+};
+
+struct lane {
+	struct charsiu_bo in[2], wt[2], out[2], reg[2];         /* [0] cached, [1] write-combined */
+	unsigned char *last;    /* the output buffer as last compared */
+	struct shape t[TASKS];
+	unsigned tasks;
+	int kept;               /* t[] may be used again */
+	uint8_t *a[TASKS], *b[TASKS];
+};
+
+static struct charsiu_device *dev[CORES][2];
+static struct lane lanes[CORES][LANES];
+static int no_fini;             /* the second control */
+static int quiet;               /* a control: count, do not print */
+static uint64_t rs;
+static unsigned long long n_jobs, n_bad, n_wrong, n_bytes, n_remade, n_big;
+
+static uint64_t rnd64(void)
+{
+	rs ^= rs >> 12;
+	rs ^= rs << 25;
+	rs ^= rs >> 27;
+	return rs * 0x2545F4914F6CDD1Dull;
+}
+
+static unsigned rnd(unsigned n)         /* 0 .. n - 1 */
+{
+	return (unsigned)((rnd64() >> 32) % n);
+}
+
+static void fill(void *p, size_t n)     /* n a multiple of 8 */
+{
+	uint64_t *w = p;
+	size_t i;
+
+	for (i = 0; i < n / 8; i++)
+		w[i] = rnd64();
+}
+
+static void die(const char *what)
+{
+	printf("STOP: %s\n", what);
+	fflush(stdout);
+	exit(1);
+}
+
+static void *mem(size_t n)
+{
+	void *p = malloc(n);
+
+	if (!p)
+		die("out of memory");
+	return p;
+}
+
+/* a size between lo and hi, small ones as likely as large ones */
+static size_t rnd_size(size_t lo, size_t hi)
+{
+	size_t s = lo;
+
+	while (s < hi && rnd(4))
+		s += s / 2;
+	s += rnd((unsigned)(s / 2));
+	return ((s < hi ? s : hi) + 4095) & ~(size_t)4095;      /* the driver's rounding, so the end is the end */
+}
+
+static void lane_free(struct lane *l, unsigned core)
+{
+	unsigned i;
+
+	for (i = 0; i < 2; i++) {
+		if (l->in[i].handle) charsiu_bo_free(dev[core][i], &l->in[i]);
+		if (l->wt[i].handle) charsiu_bo_free(dev[core][i], &l->wt[i]);
+		if (l->out[i].handle) charsiu_bo_free(dev[core][i], &l->out[i]);
+		if (l->reg[i].handle) charsiu_bo_free(dev[core][i], &l->reg[i]);
+		memset(&l->in[i], 0, sizeof(l->in[i]));
+		memset(&l->wt[i], 0, sizeof(l->wt[i]));
+		memset(&l->out[i], 0, sizeof(l->out[i]));
+		memset(&l->reg[i], 0, sizeof(l->reg[i]));
+	}
+	free(l->last);
+	l->last = NULL;
+	l->kept = 0;
+}
+
+static void lane_make(struct lane *l, unsigned core)
+{
+	size_t in = rnd_size(40960, 262144) + IN_MARGIN, wt = rnd_size(65536, 1048576);
+	/* over 512 KiB a job's end does not invalidate it, PREP_BO does */
+	size_t out = rnd(4) ? rnd_size(8192, 524288) : rnd_size(528384, 1572864), j;
+	unsigned i;
+
+	for (i = 0; i < 2; i++) {
+		if (charsiu_bo_alloc(dev[core][i], in, &l->in[i]) || charsiu_bo_alloc(dev[core][i], wt, &l->wt[i]) ||
+		    charsiu_bo_alloc(dev[core][i], out, &l->out[i]) ||
+		    charsiu_bo_alloc(dev[core][i], TASKS * 5120u + 4096u, &l->reg[i]))
+			die("a buffer would not allocate");
+		/* a new buffer reads as zeros: nothing of its last owner in a cache */
+		for (j = 0; j + 8 <= l->out[i].size; j += 8)
+			if (*(uint64_t *)((char *)l->out[i].map + j)) {
+				printf("  core %u: a new %s buffer is not zero at %zu\n", core,
+				       i ? "write-combined" : "cached", j);
+				n_bad++;
+				break;
+			}
+	}
+	if (l->out[0].size != l->out[1].size)
+		die("two buffers of one size differ in size");
+	l->last = mem(l->out[0].size);
+	memset(l->last, 0, l->out[0].size);
+	l->kept = 0;
+	n_remade++;
+	n_big += l->out[0].size > 524288;
+}
+
+static void mm_of(struct rk3588_mm *mm, const struct shape *t)
+{
+	memset(mm, 0, sizeof(*mm));
+	mm->w = 1;
+	mm->h = t->h;
+	mm->k = t->k;
+	mm->n = t->n;
+	mm->input_zp = mm->weight_zp = mm->output_zp = 0x80;
+	mm->input_scale = mm->weight_scale = mm->output_scale = 1.0f;
+	mm->out_i32 = 1;
+	mm->in_slack = 1;
+}
+
+/* the tasks one after another in every buffer, with random gaps, the last
+ * output up to the very end of its buffer every other time */
+static void lane_shape(struct lane *l)
+{
+	size_t in = 0, wt = 0, out = 0, end = l->out[0].size;
+	unsigned want = 1 + rnd(TASKS), i;
+
+	l->tasks = 0;
+	for (i = 0; i < want; i++) {
+		struct shape *t = &l->t[l->tasks];
+		struct rk3588_mm mm;
+		size_t ib, wb, ob;
+
+		t->h = 4u << rnd(4);
+		t->k = 32 * (1 + rnd(KMAX / 32));
+		t->n = 32 * (1 + rnd(NMAX / 32));
+		in += 256 * (size_t)rnd(16);
+		wt += 1024 * (size_t)rnd(8);
+		for (;;) {
+			mm_of(&mm, t);
+			ib = rk3588_input_bytes(&mm);
+			wb = rk3588_weight_bytes(&mm);
+			ob = rk3588_output_bytes(&mm);
+			if (in + ib + IN_MARGIN <= l->in[0].size && wt + wb <= l->wt[0].size && out + ob <= end)
+				break;
+			if (t->n > 32) t->n = t->n / 64 * 32;
+			else if (t->h > 4) t->h /= 2;
+			else if (t->k > 32) t->k = t->k / 64 * 32;
+			else break;
+		}
+		if (in + ib + IN_MARGIN > l->in[0].size || wt + wb > l->wt[0].size || out + ob > end)
+			break;
+		out += 256 * (size_t)rnd((unsigned)((end - out - ob) / 256 / (want - i) + 1));
+		if (i + 1 == want && rnd(2))
+			out = (end - ob) & ~(size_t)255;
+		t->in = in;
+		t->wt = wt;
+		t->out = out;
+		in = (in + ib + 255) & ~(size_t)255;
+		wt = (wt + wb + 1023) & ~(size_t)1023;
+		out = (out + ob + 255) & ~(size_t)255;
+		l->tasks++;
+	}
+	if (!l->tasks)
+		die("no shape fits a buffer");
+}
+
+/* write the lane's inputs, sometimes only a part of them, and submit it */
+static void lane_submit(struct lane *l, unsigned core)
+{
+	struct charsiu_task task[2][TASKS];
+	int all = !l->kept || rnd(2), weights = all || !rnd(3), scribble = !rnd(4);
+	unsigned i, j, order = rnd(2);
+
+	if (all)
+		lane_shape(l);
+	for (j = 0; j < l->tasks; j++) {
+		fill(l->a[j], (size_t)l->t[j].h * l->t[j].k);
+		if (weights)
+			fill(l->b[j], (size_t)l->t[j].n * l->t[j].k);
+	}
+	if (scribble)
+		memset(l->last, (int)rnd(256), l->out[0].size);
+	for (i = 0; i < 2; i++) {
+		struct charsiu_device *d = dev[core][i];
+
+		if (scribble) {
+			if (charsiu_bo_prep(d, &l->out[i], WAIT_NS))
+				die("a PREP of an idle output buffer failed");
+			memcpy(l->out[i].map, l->last, l->out[i].size);
+			charsiu_bo_fini(d, &l->out[i]);
+		}
+		if (rnd(2)) {
+			charsiu_bo_prep(d, &l->in[i], WAIT_NS);
+			charsiu_bo_prep(d, &l->wt[i], WAIT_NS);
+		}
+		charsiu_bo_prep(d, &l->reg[i], WAIT_NS);
+		for (j = 0; j < l->tasks; j++) {
+			struct rk3588_mm mm;
+			size_t at = j * 5120u + 64 * (size_t)rnd(16), words;
+
+			mm_of(&mm, &l->t[j]);
+			mm.input_addr = (uint32_t)(l->in[i].dma_address + l->t[j].in);
+			mm.weight_addr = (uint32_t)(l->wt[i].dma_address + l->t[j].wt);
+			mm.output_addr = (uint32_t)(l->out[i].dma_address + l->t[j].out);
+			rk3588_pack_input(&mm, l->a[j], (uint8_t *)l->in[i].map + l->t[j].in);
+			if (weights)
+				rk3588_pack_weights(&mm, l->b[j], (uint8_t *)l->wt[i].map + l->t[j].wt);
+			words = rk3588_emit_matmul(&mm, (uint64_t *)((char *)l->reg[i].map + at), REG_WORDS);
+			if (!words) {
+				printf("  M %u K %u N %u\n", l->t[j].h, l->t[j].k, l->t[j].n);
+				die("the emitter refused a shape");
+			}
+			task[i][j].regcmd = (uint32_t)(l->reg[i].dma_address + at);
+			task[i][j].regcmd_count = (uint32_t)words;
+		}
+		if (i || !no_fini) {
+			charsiu_bo_fini(d, &l->in[i]);
+			if (weights)
+				charsiu_bo_fini(d, &l->wt[i]);
+		}
+		charsiu_bo_fini(d, &l->reg[i]);
+	}
+	for (j = 0; j < 2; j++) {
+		uint32_t ins[2], outs[1];
+		struct charsiu_joblist job;
+
+		i = j ^ order;
+		ins[0] = l->in[i].handle;
+		ins[1] = l->wt[i].handle;
+		outs[0] = l->out[i].handle;
+		memset(&job, 0, sizeof(job));
+		job.tasks = task[i];
+		job.task_count = l->tasks;
+		job.in_handles = ins;
+		job.in_count = 2;
+		job.out_handles = outs;
+		job.out_count = 1;
+		if (charsiu_submit_jobs(dev[core][i], &job, 1))
+			die("a job was refused");
+	}
+	l->kept = 1;
+	n_jobs++;
+}
+
+/* put lines of the cached output into this CPU's caches while the NPU writes */
+static void lane_peek(struct lane *l)
+{
+	static volatile unsigned sink;
+	unsigned i, lines = (unsigned)(l->out[0].size / 64), n = rnd(2000);
+
+	for (i = 0; i < n; i++)
+		sink += *(volatile unsigned *)((char *)l->out[0].map + 64 * (size_t)rnd(lines));
+}
+
+static void lane_check(struct lane *l, unsigned core)
+{
+	unsigned i, j, first = rnd(2);
+	const unsigned char *c = l->out[0].map, *u = l->out[1].map;
+	size_t size = l->out[0].size, at;
+
+	for (i = 0; i < 2; i++)
+		if (charsiu_bo_prep(dev[core][i ^ first], &l->out[i ^ first], WAIT_NS))
+			die((i ^ first) ? "a job failed or timed out on the write-combined device" :
+			    "a job failed or timed out on the cached device");
+	n_bytes += size;
+	if (memcmp(c, u, size)) {
+		size_t lo = size, hi = 0, bad = 0, stale = 0;
+
+		for (at = 0; at < size; at++)
+			if (c[at] != u[at]) {
+				lo = at < lo ? at : lo;
+				hi = at;
+				bad++;
+				stale += c[at] == l->last[at];
+			}
+		if (!quiet && n_bad < 20)
+			printf("  DIFFERENT: job %llu, core %u, output of %zu bytes: %zu bytes from %zu to %zu, "
+			       "%zu of them as before the job (stale)\n", n_jobs, core, size, bad, lo, hi, stale);
+		n_bad++;
+	} else {
+		static int32_t *got;
+		int32_t want;
+
+		if (!got)
+			got = mem(HMAX * NMAX * sizeof(*got));
+		for (j = 0; j < l->tasks; j++) {
+			const struct shape *t = &l->t[j];
+			struct rk3588_mm mm;
+			unsigned y, o, k, wrong = 0;
+
+			mm_of(&mm, t);
+			rk3588_unpack_output_i32(&mm, (const int32_t *)(c + t->out), got);
+			for (y = 0; y < t->h; y++)
+				for (o = 0; o < t->n; o++) {
+					const uint8_t *a = l->a[j] + (size_t)y * t->k, *b = l->b[j] + (size_t)o * t->k;
+
+					for (k = 0, want = 0; k < t->k; k++)
+						want += ((int)a[k] - 0x80) * ((int)b[k] - 0x80);
+					wrong += got[(size_t)y * t->n + o] != want;
+				}
+			if (wrong) {
+				if (!quiet && n_wrong < 20)
+					printf("  WRONG on both devices: job %llu, core %u, M %u K %u N %u: %u of %u "
+					       "results are not the CPU's\n", n_jobs, core, t->h, t->k, t->n, wrong,
+					       t->h * t->n);
+				n_wrong++;
+			}
+		}
+	}
+	memcpy(l->last, u, size);
+	/* and into the caches, all of it, for the next job to make stale */
+	lane_peek(l);
+}
+
+static int env_open(const char *cached)
+{
+	unsigned c;
+
+	setenv("CHARSIU_MCDM_CACHED", cached, 1);
+	for (c = 0; c < CORES; c++) {
+		dev[c][!strcmp(cached, "0")] = charsiu_open_rk3588(NULL);
+		if (!dev[c][!strcmp(cached, "0")])
+			return -1;
+	}
+	return 0;
+}
+
+/* the devices are dealt the cores in the order they are opened */
+static int group_open(const char *cached)
+{
+	unsigned c, i, t;
+
+	if (env_open(cached) || env_open("0"))
+		return -1;
+	for (c = 0; c < CORES; c++)
+		for (i = 0; i < LANES; i++) {
+			for (t = 0; t < TASKS; t++) {
+				lanes[c][i].a[t] = mem(HMAX * KMAX);
+				lanes[c][i].b[t] = mem(NMAX * KMAX);
+			}
+			lane_make(&lanes[c][i], c);
+		}
+	return 0;
+}
+
+static void group_close(void)
+{
+	unsigned c, i, t;
+
+	for (c = 0; c < CORES; c++) {
+		for (i = 0; i < LANES; i++) {
+			lane_free(&lanes[c][i], c);
+			for (t = 0; t < TASKS; t++) {
+				free(lanes[c][i].a[t]);
+				free(lanes[c][i].b[t]);
+			}
+		}
+		charsiu_close(dev[c][0]);
+		charsiu_close(dev[c][1]);
+	}
+}
+
+static void round_run(void)
+{
+	unsigned set, i, j, order[CORES * LANES], n = 0;
+
+	do
+		set = rnd(1u << (CORES * LANES));
+	while (!set);
+	for (i = 0; i < CORES * LANES; i++)
+		if (set >> i & 1)
+			order[n++] = i;
+	for (i = n; i > 1; i--) {
+		unsigned t = order[j = rnd(i)];
+
+		order[j] = order[i - 1];
+		order[i - 1] = t;
+	}
+	for (i = 0; i < n; i++) {
+		struct lane *l = &lanes[order[i] / LANES][order[i] % LANES];
+
+		/* its device may still run the other lane's job */
+		if (!rnd(24)) {
+			lane_free(l, order[i] / LANES);
+			lane_make(l, order[i] / LANES);
+		}
+		lane_submit(l, order[i] / LANES);
+	}
+	for (i = 0; i < n; i++)
+		lane_peek(&lanes[order[i] / LANES][order[i] % LANES]);
+	for (i = n; i > 1; i--) {
+		unsigned t = order[j = rnd(i)];
+
+		order[j] = order[i - 1];
+		order[i - 1] = t;
+	}
+	for (i = 0; i < n; i++)
+		lane_check(&lanes[order[i] / LANES][order[i] % LANES], order[i] / LANES);
+}
+
+/* what a device's heaps are with CHARSIU_MCDM_CACHED=v (NULL: unset) */
+static int bo_cached(const char *v)
+{
+	rknpu_info info;
+	struct rkx *x;
+	unsigned got = 0;
+	int err = 0, r;
+
+	if (v)
+		setenv("CHARSIU_MCDM_CACHED", v, 1);
+	else
+		unsetenv("CHARSIU_MCDM_CACHED");
+	x = rkx_open(NULL, &err);
+	if (!x)
+		return -1;
+	memset(&info, 0, sizeof(info));
+	r = rkx_ioctl(x, IOCTL_RKNPU_GET_INFO, NULL, 0, &info, sizeof(info), &got) ? -1 : (int)info.bo_cached;
+	rkx_close(x);
+	return r;
+}
+
+/* a child: a few checked jobs, then gone with jobs running */
+static int child(void)
+{
+	unsigned i;
+
+	if (group_open("1"))
+		return 2;
+	for (i = 0; i < 4; i++)
+		round_run();
+	if (n_bad || n_wrong)
+		return 1;
+	for (i = 0; i < CORES * LANES; i++)
+		lane_submit(&lanes[i % CORES][i / CORES], i % CORES);
+	fflush(stdout);
+#ifdef _WIN32
+	TerminateProcess(GetCurrentProcess(), DIED);
+#else
+	_exit(DIED);
+#endif
+	return 2;
+}
+
+static int spawn(const char *exe, unsigned long long seed)
+{
+	char s[32];
+
+	snprintf(s, sizeof(s), "%llu", seed);
+	fflush(stdout);
+#ifdef _WIN32
+	{
+		char path[MAX_PATH * 3], quoted[MAX_PATH * 3 + 2];
+
+		(void)exe;
+		if (!GetModuleFileNameA(NULL, path, sizeof(path)))
+			return -1;
+		snprintf(quoted, sizeof(quoted), "\"%s\"", path);
+		return (int)_spawnl(_P_WAIT, path, quoted, "--child", s, (char *)NULL);
+	}
+#else
+	{
+		int st = 0;
+		pid_t p = fork();
+
+		if (p == 0) {
+			execl(exe, exe, "--child", s, (char *)NULL);
+			_exit(2);
+		}
+		if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st))
+			return -1;
+		return WEXITSTATUS(st);
+	}
+#endif
+}
+
+/* a control: how many of these jobs came out different */
+static unsigned long long control(const char *cached, int without_fini, unsigned rounds)
+{
+	unsigned long long bad;
+	unsigned i;
+
+	n_bad = n_wrong = n_jobs = 0;
+	no_fini = without_fini;
+	quiet = 1;
+	if (group_open(cached))
+		die("a device did not open");
+	for (i = 0; i < rounds; i++)
+		round_run();
+	group_close();
+	bad = n_bad;
+	printf("   %llu of %llu jobs differ\n", bad, n_jobs);
+	fflush(stdout);
+	n_bad = n_wrong = n_jobs = n_bytes = n_remade = n_big = 0;
+	no_fini = quiet = 0;
+	return bad;
+}
+
+int main(int argc, char **argv)
+{
+	unsigned long long seed, t0, next;
+	unsigned seconds = 300, i, bad = 0;
+	int on, off, def;
+
+	if (!getenv("CHARSIU_NPU_TRANSPORT"))
+		setenv("CHARSIU_NPU_TRANSPORT", "mcdm", 1);
+	if (argc == 3 && !strcmp(argv[1], "--child")) {
+		rs = strtoull(argv[2], NULL, 0) | 1;
+		return child();
+	}
+	if (argc > 1)
+		seconds = (unsigned)strtoul(argv[1], NULL, 0);
+	seed = argc > 2 ? strtoull(argv[2], NULL, 0) : rkx_now_us() * 0x9E3779B97F4A7C15ull;
+	rs = seed | 1;
+	printf("npu_cache_test: seed %llu\n", seed);
+
+	def = bo_cached(NULL);
+	on = bo_cached("1");
+	off = bo_cached("0");
+	printf("heaps: %s by default, %s with CHARSIU_MCDM_CACHED=1, %s with 0\n",
+	       def < 0 ? "no device" : def ? "cached" : "write-combined",
+	       on < 0 ? "no device" : on ? "cached" : "write-combined",
+	       off < 0 ? "no device" : off ? "cached" : "write-combined");
+	if (on != 1 || off != 0) {
+		printf("NOT RUN: this needs rknpumcdm with cached heaps (npu-driver.ps1 -Use show)\n");
+		return 2;
+	}
+
+	printf("1. %u processes that die with jobs running\n", CHILDREN);
+	for (i = 0; i < CHILDREN; i++) {
+		int r = spawn(argv[0], rnd64());
+
+		if (r != DIED) {
+			printf("   process %u: exit %d, not %d\n", i + 1, r, DIED);
+			bad++;
+		}
+	}
+	printf("   %u of %u as expected\n", CHILDREN - bad, CHILDREN);
+
+	printf("2. controls, which must differ\n   without invalidation:\n");
+	if (!control("2", 0, 200)) {
+		printf("VOID: outputs that are never invalidated came out right, so this test proves nothing\n");
+		return 2;
+	}
+	printf("   without writing inputs back:\n");
+	if (!control("1", 1, 200)) {
+		printf("VOID: inputs that are never written back came out right, so this test proves nothing\n");
+		return 2;
+	}
+
+	printf("3. cached against write-combined, %u s\n", seconds);
+	fflush(stdout);
+	if (group_open("1"))
+		die("a device did not open");
+	t0 = rkx_now_us();
+	next = t0 + 30000000ull;
+	do {
+		round_run();
+		if (rkx_now_us() >= next) {
+			printf("   %llu s: %llu jobs, %llu different, %llu wrong\n", (rkx_now_us() - t0) / 1000000ull,
+			       n_jobs, n_bad, n_wrong);
+			fflush(stdout);
+			next += 30000000ull;
+		}
+	} while (rkx_now_us() - t0 < seconds * 1000000ull);
+	group_close();
+	printf("   %llu jobs on each device, %.1f GiB compared, buffers made %llu times (%llu with an output "
+	       "over 512 KiB)\n", n_jobs, (double)n_bytes / 1073741824.0, n_remade, n_big);
+	printf("%s: %llu jobs different, %llu tasks wrong on both, %u processes not as expected\n",
+	       n_bad || n_wrong || bad ? "FAIL" : "PASS", n_bad, n_wrong, bad);
+	return n_bad || n_wrong || bad ? 1 : 0;
+}

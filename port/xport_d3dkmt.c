@@ -68,13 +68,13 @@ struct rkx_kmt {
     int render;                         /* the M1 path is on */
     SRWLOCK lock;
     unsigned int cores;
-    unsigned int job_flags;             /* RKNPU_MCDM_JOB_*, for every job */
     KMT_HANDLE pq;                      /* the paging queue MakeResident waits on */
     KMT_HANDLE pq_sync;
     volatile UINT64 *pq_fence;
     struct mcdm_heap heap;
     /* CHARSIU_MCDM_CACHED */
-    int cached;                         /* the heaps are mapped cached */
+    int cached;                         /* the heaps are mapped cached (rkx_mcdm_cached_of) */
+    int check_failed;                   /* a new heap's two mappings do not agree */
     unsigned int outs[64], nouts;       /* the next SUBMIT's output buffers (rkx_note_outs) */
     unsigned long long done_seq;        /* the newest job seen to have ended well */
     unsigned long long clean_ranges, inval_ranges, inval_bytes, preps_free, syncs, sync_us;
@@ -123,14 +123,6 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
                      getenv("CHARSIU_MCDM_SPIN_US"), getenv("CHARSIU_MCDM_ALIST"),
                      getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
     cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
-    cfg.wide_read = getenv("CHARSIU_MCDM_WIDE_READ") && atoi(getenv("CHARSIU_MCDM_WIDE_READ")) != 0;
-    cfg.cached = getenv("CHARSIU_MCDM_CACHED") && atoi(getenv("CHARSIU_MCDM_CACHED")) != 0;
-    if (cfg.cached) {
-        /* an escaped job would need the maintenance by escape, and a job's
-         * output heaps must be in its list */
-        cfg.escape_tasks = 0;
-        cfg.alist_status = 0;
-    }
     return TRUE;
 }
 
@@ -357,7 +349,7 @@ static int cached_check(struct rkx_kmt *k, unsigned char *cpu, unsigned int npu)
     unsigned int round, i, sum, want, n = RKNPU_MCDM_CHECK_MAX / 4;
     int r;
 
-    for (round = 1; round <= 8; round++) {
+    for (round = 1; round <= 4; round++) {
         for (i = 0, want = 0; i < n; i++) {
             w[i] = (i + 1) * 0x9E3779B1u * round;
             want += w[i];
@@ -419,6 +411,21 @@ static int kmt_grow(void *ctx, unsigned long long size, struct mcdm_chunk *out)
         r = kmt_ioctl1(k, IOCTL_RKNPU_MCDM_ALLOC, &q, sizeof(q), &a, sizeof(a), &got);
         if (!r && (got < sizeof(a) || a.npu_address == 0 || a.size < size))
             r = -EIO;
+    }
+    /* every heap, both ends: Windows picks the cache types heap by heap */
+    if (!r && k->cached) {
+        r = cached_check(k, (unsigned char *)lk.pData, a.npu_address);
+        if (r == -EINVAL && make_resident(k, &ai.hAllocation, 1) == 0)
+            r = cached_check(k, (unsigned char *)lk.pData, a.npu_address);
+        if (!r && size > 2 * RKNPU_MCDM_CHECK_MAX)
+            r = cached_check(k, (unsigned char *)lk.pData + (size - RKNPU_MCDM_CHECK_MAX),
+                             a.npu_address + (unsigned int)(size - RKNPU_MCDM_CHECK_MAX));
+        if (r == -EIO) {
+            k->check_failed = 1;
+            if (k->render)      /* not the first heap: too late to change kinds */
+                fprintf(stderr, "charsiu: rknpumcdm: the driver and this process do not see each other's writes "
+                        "to a new cached heap, so it is not used: set CHARSIU_MCDM_CACHED=0\n");
+        }
     }
     if (r) {
         KMT_DESTROYALLOCATION da;
@@ -727,7 +734,7 @@ static int job_sync(struct rkx_kmt *k, const rknpu_submit_m7_in *m7, unsigned in
                     return r;
             }
         }
-    for (i = 0; i < k->nouts; i++) {
+    for (i = 0; i < k->nouts && k->cached != 2; i++) {
         b = mcdm_find(&k->heap, k->outs[i]);
         if (!b)
             continue;
@@ -749,7 +756,7 @@ static int bo_prep(struct rkx_kmt *k, unsigned int handle)
     if (b) {
         copy = *b;
         npu = k->heap.heaps[b->chunk].npu + (unsigned int)b->off;
-        done = rkx_mcdm_prepped(b->inval_seq, k->seq, k->done_seq);
+        done = k->cached == 2 || rkx_mcdm_prepped(b->inval_seq, k->seq, k->done_seq);
         k->preps_free += done;
     }
     ReleaseSRWLockExclusive(&k->lock);
@@ -787,7 +794,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     memset(&m7, 0, sizeof(m7));
     memcpy(&m7, in, inlen < sizeof(m7) ? inlen : sizeof(m7));
     sync.cleans = sync.invals = 0;
-    if (rkx_mcdm_by_escape(&cfg, s.task_count))
+    if (!k->cached && rkx_mcdm_by_escape(&cfg, s.task_count))
         return esc_submit(k, in, inlen, out, outlen, got);
 
     AcquireSRWLockExclusive(&k->lock);
@@ -798,7 +805,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         return r;
     }
     nheaps = mcdm_heap_list(&k->heap, heaps, MCDM_HEAPS_MAX);
-    if (cfg.alist_status && k->status_alloc) {
+    if (cfg.alist_status && !k->cached && k->status_alloc) {
         /* M3: only the status ring's heap; the rest stay resident by
          * MakeResident and are found by their fixed NPU addresses */
         heaps[0] = k->status_alloc;
@@ -826,7 +833,6 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     for (try = 0; try < 2; try++) {
         job = (rknpu_mcdm_job *)d->cmd;
         len = rkx_mcdm_pack(job, &s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
-        job->flags = k->job_flags;
         if (k->cached) {
             if (d->cmd_size < len + rknpu_mcdm_sync_bytes(sync.cleans + sync.invals)) {
                 ReleaseSRWLockExclusive(&k->lock);
@@ -1246,13 +1252,15 @@ static void cached_said(const char *why)
     static LONG said;
 
     if (InterlockedIncrement(&said) == 1)
-        fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_CACHED=1, but %s: write-combined heaps\n", why);
+        fprintf(stderr, "charsiu: rknpumcdm: %s: write-combined heaps\n", why);
 }
 
 /* M1 on this device, if the driver and Windows have it. 0, or why not. */
 static const char *render_init(struct rkx_kmt *k)
 {
     rknpu_mcdm_info mi;
+    rknpu_info info;
+    const char *cached;
     KMT_CREATEPAGINGQUEUE pq;
     unsigned int got = 0;
     LONG st;
@@ -1274,29 +1282,24 @@ static const char *render_init(struct rkx_kmt *k)
     k->pq = pq.hPagingQueue;
     k->pq_sync = pq.hSyncObject;
     k->pq_fence = (volatile UINT64 *)pq.FenceValueCPUVirtualAddress;
-    k->job_flags = rkx_mcdm_job_flags(&cfg, mi.caps);
     k->cores = mi.cores < RKNPU_NUM_CORES ? mi.cores : RKNPU_NUM_CORES;
-    k->cached = cfg.cached && (mi.caps & RKNPU_MCDM_CAP_CACHED);
-    if (cfg.cached && !k->cached)
-        cached_said("the driver has no cached heaps");
+    memset(&info, 0, sizeof(info));
+    if (kmt_ioctl1(k, IOCTL_RKNPU_GET_INFO, NULL, 0, &info, sizeof(info), &got))
+        info.soc = 0;
+    /* read for every device, so that npu_cache_test has both kinds at once */
+    cached = getenv("CHARSIU_MCDM_CACHED");
+    k->cached = rkx_mcdm_cached_of(cached, &cfg, mi.caps, info.soc);
+    if (cached && *cached && strcmp(cached, "0") && !k->cached)
+        cached_said("CHARSIU_MCDM_CACHED is set, but the driver has no cached heaps");
     mcdm_heap_init(&k->heap, RKNPU_BO_MAX_TOTAL_IOMMU, kmt_grow, kmt_drop, k);
-    if (k->cached) {
-        int r = status_ensure(k);
-
-        if (!r) {
-            r = cached_check(k, (unsigned char *)k->status_cpu, k->status_npu);
-            memset((void *)k->status_cpu, 0, MCDM_STATUS_SLOTS * sizeof(rknpu_mcdm_status));
-        }
-        if (r) {
-            /* as without the switch, on a heap of the other kind */
-            cached_said(r == -EIO ? "the driver and this process do not see each other's writes" :
-                        "a cached heap could not be made or checked");
-            mcdm_heap_fini(&k->heap);
-            k->status_bo = 0;
-            k->status_cpu = NULL;
-            k->cached = 0;
-            mcdm_heap_init(&k->heap, RKNPU_BO_MAX_TOTAL_IOMMU, kmt_grow, kmt_drop, k);
-        }
+    if (k->cached && status_ensure(k)) {
+        cached_said(k->check_failed ? "the driver and this process do not see each other's writes to a cached heap" :
+                    "a cached heap could not be made");
+        mcdm_heap_fini(&k->heap);
+        k->status_bo = 0;
+        k->status_cpu = NULL;
+        k->cached = 0;
+        mcdm_heap_init(&k->heap, RKNPU_BO_MAX_TOTAL_IOMMU, kmt_grow, kmt_drop, k);
     }
     /* the first heap and the status ring now: if VidMm, Lock2 or the
      * driver refuse a heap, this device stays on the escape path */
@@ -1413,9 +1416,9 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
             if (cfg.spin_us != RKX_MCDM_SPIN_AUTO)
                 snprintf(sp, sizeof(sp), "%u us", cfg.spin_us);
             fprintf(stderr, "charsiu: rknpumcdm: jobs go through D3DKMTRender (M1); M3: queue %u a device, "
-                    "signal %s, spin %s, allocation list %s, jobs of at most %u tasks by escape, streams read %u bytes a load, heaps %s\n", cfg.queue,
-                    cfg.lazy_signal ? "lazy" : "always", sp, cfg.alist_status ? "status heap" : "every heap",
-                    cfg.escape_tasks, k->job_flags & RKNPU_MCDM_JOB_WIDE_READ ? 32u : 8u,
+                    "signal %s, spin %s, allocation list %s, jobs of at most %u tasks by escape, heaps %s\n", cfg.queue,
+                    cfg.lazy_signal ? "lazy" : "always", sp, cfg.alist_status && !k->cached ? "status heap" : "every heap",
+                    k->cached ? 0 : cfg.escape_tasks, k->cached == 2 ? "cached, outputs NOT invalidated (a test)" :
                     k->cached ? "cached" : "write-combined");
         }
     }

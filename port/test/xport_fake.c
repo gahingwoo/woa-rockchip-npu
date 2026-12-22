@@ -40,6 +40,15 @@
  *                        too, as drivers before rknpu-bigbuf; otherwise the
  *                        device total there, and 64 MiB in bypass (M4) mode
  *
+ * Built with RKNPU_FAKE_SIM (npu_cache_test-fake, with charsiu's
+ * npu3588_sim.c) the jobs are computed, and a cached buffer has a memory of
+ * its own behind the mapping: FINI_BO copies the mapping there, PREP_BO
+ * copies it back, and the NPU sees only the memory. A maintenance step that
+ * is missing gives a wrong result, as on the board.
+ *   CHARSIU_MCDM_CACHED  as on rknpumcdm: 0 write-combined, 2 PREP_BO does
+ *                        nothing; read when a device is opened
+ *   RKNPU_FAKE_STALE     N: every Nth PREP_BO misses the buffer's last line
+ *
  * M6: a cached buffer counts the PREP_BO and FINI_BO it gets, and SUBMIT
  * refuses (-EIO, logged) a job whose stream buffer was written through its
  * mapping and never FINIed, which is the bug a cached buffer turns into
@@ -69,10 +78,14 @@
 #include "rknpu_ioctl.h"
 #include "rknpu_regcmd.h"
 #include "../rknpu_xport.h"
+#ifdef RKNPU_FAKE_SIM
+#include "charsiu_npu3588.h"
+#endif
 
 struct fbo {
 	unsigned handle, addr, size;
 	void *mem;
+	void *dram;             /* RKNPU_FAKE_SIM: what the NPU sees; else mem */
 	const struct rkx *owner;
 	int mapped;
 	int dirty;              /* M6: CPU access since the last FINI_BO */
@@ -80,6 +93,7 @@ struct fbo {
 
 struct rkx {
 	int open;
+	int cached;             /* 1; RKNPU_FAKE_SIM: CHARSIU_MCDM_CACHED */
 };
 
 struct fjob {
@@ -112,6 +126,36 @@ static unsigned long long n_queued;
 static unsigned soc = 0x3576u, ncores = 2;      /* RKNPU_FAKE_SOC */
 static const rknpu_rc_rules *rules = &rknpu_rc_rules_rk3576;
 static unsigned dst_reg = RKNPU_RC_DPU_DST_ADDR;
+
+static void bo_fini(struct fbo *b)
+{
+	b->dirty = 0;
+	if (b->dram != b->mem)
+		memcpy(b->dram, b->mem, b->size);
+}
+
+static void bo_prep(struct fbo *b)
+{
+	static unsigned long long n;
+	static int stale = -1;
+	unsigned keep = 0;
+
+	b->dirty = 1;
+	if (b->dram == b->mem || b->owner->cached == 2)
+		return;
+	if (stale < 0)
+		stale = getenv("RKNPU_FAKE_STALE") ? atoi(getenv("RKNPU_FAKE_STALE")) : 0;
+	if (stale > 0 && ++n % (unsigned)stale == 0)
+		keep = 64;
+	memcpy(b->mem, b->dram, b->size - keep);
+}
+
+static void bo_drop(struct fbo *b)
+{
+	if (b->dram != b->mem)
+		free(b->dram);
+	free(b->mem);
+}
 
 /* the scan: (target << 16 | reg) -> count, for values inside a buffer */
 #define SCAN_SLOTS 4096
@@ -237,6 +281,16 @@ static unsigned long long fake_ns(void)
 /* M8: this host's copy and check time, as the driver's phases would say it */
 static unsigned long long f_copy_ns, f_check_ns;
 
+#ifdef RKNPU_FAKE_SIM
+static void *sim_at(void *ctx, uint32_t addr, size_t len, int write)
+{
+	struct fbo *b = find_range(ctx, addr, (unsigned)len);
+
+	(void)write;
+	return b ? (unsigned char *)b->dram + (addr - b->addr) : NULL;
+}
+#endif
+
 static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, rknpu_submit_out *out)
 {
 	unsigned long long t0 = fake_ns(), tc = 0, tk = 0, ta, tb;
@@ -274,7 +328,7 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 			if (!find(x, m->clean[i]))
 				return -EINVAL;     /* STATUS_INVALID_HANDLE */
 		for (i = 0; i < m->clean_count; i++) {
-			find(x, m->clean[i])->dirty = 0;
+			bo_fini(find(x, m->clean[i]));
 			n_clean++;
 		}
 	}
@@ -288,7 +342,7 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 
 		if (!b)
 			return -EINVAL;
-		if (!m4 && b->dirty) {
+		if (x->cached && !m4 && b->dirty) {
 			n_unfini++;
 			fprintf(stderr, "rknpu-fake: stream 0x%08x is in a cached buffer written "
 				"since its last FINI_BO\n", in->tasks[i].regcmd);
@@ -296,7 +350,7 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 		}
 		if (at + fetched * 8 > sizeof(arena))
 			return -E2BIG;
-		src = (const uint64_t *)((unsigned char *)b->mem + (in->tasks[i].regcmd - b->addr));
+		src = (const uint64_t *)((unsigned char *)b->dram + (in->tasks[i].regcmd - b->addr));
 		dst = (uint64_t *)(arena + at);
 		ta = fake_ns();
 		memcpy(dst, src, fetched * 8);
@@ -313,6 +367,17 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 				(unsigned long long)dst[bad], rknpu_rc_why(why));
 			return -EACCES;
 		}
+#ifdef RKNPU_FAKE_SIM
+		{
+			const char *no = "";
+
+			if (rk3588_sim_task(dst, fetched, sim_at, x, &no)) {
+				n_refused++;
+				fprintf(stderr, "rknpu-fake: not computed: %s\n", no);
+				return -EACCES;
+			}
+		}
+#endif
 		if (regs_path)
 			for (k = 0; k < fetched; k++)
 				if (dst[k])
@@ -393,7 +458,7 @@ static int do_wait(struct rkx *x, const rknpu_wait_in *in, unsigned inlen, rknpu
 	b = find(x, prep);
 	if (!b)
 		return -EINVAL;
-	b->dirty = 1;           /* as PREP_BO: the CPU may write it from here */
+	bo_prep(b);             /* the CPU may write it from here */
 	n_prep++;
 	n_wprep++;
 	o->m7_flags |= RKNPU_WAIT_OUT_PREPPED;
@@ -452,6 +517,11 @@ struct rkx *rkx_open(const char *path, int *err)
 		return NULL;
 	}
 	x->open = 1;
+	x->cached = 1;
+#ifdef RKNPU_FAKE_SIM
+	if (getenv("CHARSIU_MCDM_CACHED"))
+		x->cached = atoi(getenv("CHARSIU_MCDM_CACHED"));
+#endif
 	return x;
 }
 
@@ -468,7 +538,7 @@ void rkx_close(struct rkx *x)
 	for (i = 0; i < nbo;) {
 		if (bos[i].owner == x) {
 			total -= bos[i].size;
-			free(bos[i].mem);
+			bo_drop(&bos[i]);
 			bos[i] = bos[--nbo];
 		} else {
 			i++;
@@ -511,7 +581,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		if (!m4) {
 			i->m6_version = RKNPU_M6_VERSION;
 			i->mem_mode = RKNPU_MEM_IOMMU;
-			i->bo_cached = 1;
+			i->bo_cached = x->cached != 0;
 		}
 		if (!m6)
 			i->m7_version = RKNPU_M7_VERSION;
@@ -544,7 +614,13 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		bos[nbo].handle = ++next_handle;
 		bos[nbo].addr = (unsigned)next_addr;
 		bos[nbo].size = size;
-		bos[nbo].mem = mem;
+		bos[nbo].mem = bos[nbo].dram = mem;
+#ifdef RKNPU_FAKE_SIM
+		if (x->cached) {
+			bos[nbo].dram = calloc(1, size);
+			if (!bos[nbo].dram) { free(mem); r = -ENOMEM; break; }
+		}
+#endif
 		bos[nbo].owner = x;
 		bos[nbo].mapped = 0;
 		next_addr += size + 4096;
@@ -556,7 +632,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		if (size > bo_max_seen)
 			bo_max_seen = size;
 		req.size = size;
-		req.flags = m4 ? 0 : RKNPU_BO_CACHED;
+		req.flags = m4 || !x->cached ? 0 : RKNPU_BO_CACHED;
 		req.handle = bos[nbo - 1].handle;
 		req.dma_address = bos[nbo - 1].addr;
 		memcpy(out, &req, sizeof(req));
@@ -594,7 +670,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		if (r)
 			break;
 		total -= b->size;
-		free(b->mem);
+		bo_drop(b);
 		*b = bos[--nbo];
 		break;
 	}
@@ -609,10 +685,10 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		if (!b || bs.flags || (unsigned long long)bs.offset + bs.length > b->size) { r = -EINVAL; break; }
 		if (code == IOCTL_RKNPU_PREP_BO) {
 			n_prep++;
-			b->dirty = 1;
+			bo_prep(b);
 		} else {
 			n_fini++;
-			b->dirty = 0;
+			bo_fini(b);
 		}
 		break;
 	}
@@ -728,11 +804,13 @@ static void fake_dc(const void *p, size_t n, int dirty)
 	pthread_mutex_lock(&lk);
 	for (i = 0; i < nbo; i++)
 		if (bos[i].mem == p) {
-			bos[i].dirty = dirty;
-			if (dirty)
+			if (dirty) {
+				bo_prep(&bos[i]);
 				n_uprep++;
-			else
+			} else {
+				bo_fini(&bos[i]);
 				n_ufini++;
+			}
 			break;
 		}
 	pthread_mutex_unlock(&lk);
