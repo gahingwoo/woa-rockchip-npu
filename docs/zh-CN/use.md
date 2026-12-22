@@ -6,14 +6,14 @@ Windows 本身用 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/blob/
 
 ## 需要准备
 
-- 0.4.1 之后的 edk2-rk3576 固件（下一个正式版发布前用它的 [`ci` 构建](https://edk2-rk3576.gahingwoo.com/flash.zh-CN.html#滚动的-ci-构建)）。
+- edk2-rk3576 固件 [0.5.0 或更新](https://github.com/gahingwoo/edk2-rk3576/releases/latest)。
 - 本仓库同一次 CI 运行的两个产物：`rknpu-m7-arm64`（驱动、`rknputest.exe`、`signer.cer`、`rknpu-reinstall.ps1`、`rknpu-perfcounters.ps1`）和 `charsiu-m7-arm64`（`charsiu_run.exe` 和基准测试脚本）。
 - 一个模型。跑过的是 unsloth 的 `Llama-3.2-1B-Instruct-Q8_0.gguf`（sha256 `3f87a880...`，约 1.3 GB）。C 盘空间不多，可以放在 U 盘或另一个分区上。
 - SoC 上装风扇（见"已知问题"）。
 
 ## 步骤
 
-1. 在固件设置的 ACPI / Device Tree 页打开 "NPU (experimental)"，保存并重启。在 UEFI Shell 里：`setvar AcpiNpu -guid 8b4f2e3d-ac5e-4f9b-c2d6-3e7e9f1b4d8c -bs -rt -nv =01`，然后 `reset`。
+1. 在固件设置的 ACPI / Device Tree 页确认 "NPU (experimental)" 已打开（默认打开）；没有的话打开并重启。在 UEFI Shell 里：`setvar AcpiNpu -guid 8b4f2e3d-ac5e-4f9b-c2d6-3e7e9f1b4d8c -bs -rt -nv =01`，然后 `reset`。
 2. 在 Windows 里：`w32tm /resync /force`。
 3. 把两个产物解压到同一个文件夹，比如 `C:\rknpu`。
 4. 用管理员身份信任签名证书，并暂存驱动：
@@ -75,8 +75,7 @@ woa-rockchip 的 `rk3576-tools-arm64` 工具包会自动注册，其中的 rk-mo
 | 约 3 tok/s | 没有设第 7 步的七个 `CHARSIU_*` 变量，`charsiu_run.exe` 就在 CPU 上跑。`charsiu` 命令会自动设置 |
 | 12.91 tok/s 而不是 16 | 没装风扇，SoC 降频（2026-11-25 那次没开风扇） |
 | 普通命令提示符打不开 `\\.\RKNPU` | 默认只有管理员能用，除非设了 `UserAccess = 1`（[charsiu.md](charsiu.md#谁能用-npu)） |
-| 没有 `ACPI\RKCP3576` 设备 | 设置里的 "NPU (experimental)" 没打开，它默认关闭 |
-| ArmSoM CM5-IO | 它的固件没有 NPU 选项（ROCK 4D 的固件有，在 edk2-rk3576 `main` 上） |
+| 没有 `ACPI\RKCP3576` 设备 | 设置里的 "NPU (experimental)" 没打开 |
 
 ## 撤销
 

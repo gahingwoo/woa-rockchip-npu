@@ -11,14 +11,15 @@
 | 功能 | 状态 |
 |---|---|
 | 驱动、两个 NPU 核心、驱动管理的 IOMMU | 板测通过（JLCLab (LCKFB) TaishanPi 3M） |
-| Radxa ROCK 4D | 板测通过：驱动能绑定（edk2-rk3576 `main`）；没在上面测过速度 |
+| Radxa ROCK 4D | 板测通过：驱动能绑定（edk2-rk3576 0.5.0 或更新）；没在上面测过速度 |
 | charsiu 在 NPU 上运行，`charsiu_run` | 板测通过（TaishanPi 3M） |
 | 性能计数器（`RK3576 NPU`） | 板测通过（TaishanPi 3M） |
 | SUBMIT 分阶段计时（`rknputest submit-stats`） | 仅 CI |
 | `charsiu` 命令、`charsiu serve`、安装脚本 | 仅 CI |
-| ArmSoM CM5-IO | 没试过：它的固件没有 NPU 选项 |
+| ArmSoM CM5-IO | 在 Windows 10 上板测通过（见 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/blob/main/README.zh-CN.md) 的状态表） |
 | RK3588（JLCLab (LCKFB) TaishanPi 4M）：`rknpu.sys`、三个核心、charsiu 的 RK3588 后端 | 板测通过：驱动和 `rknputest info`（[RK3588](docs/rk3588.md)，英文） |
-| RK3588 MCDM 驱动（`rknpumcdm.sys`，Windows 26100 及以后） | 板测通过：作业经 dxgkrnl、任务管理器 NPU 曲线、charsiu 输出一致；解码比 KMDF 慢（[MCDM](docs/mcdm.md)，英文） |
+| RK3588 MCDM 驱动（`rknpumcdm.sys`，Windows 26100 及以后） | 板测通过：作业经 dxgkrnl、任务管理器 NPU 曲线、charsiu 输出一致（[MCDM](docs/mcdm.md)，英文） |
+| RK3588 NPU 跑 1 GHz | 板测通过：压力测试没有错误结果，读提示词 393 tok/s，生成 20.1 tok/s；固件要比 v1.1-tspi4m.1 新，否则是 750 MHz |
 
 驱动和 charsiu 随 [woa-rockchip 0.8.0](https://github.com/gahingwoo/woa-rockchip/releases/tag/0.8.0) 及以后的版本发布（驱动包和工具包），本仓库没有单独的正式版。板测之后请更新这张表（以及 README.md 里的那张）。
 

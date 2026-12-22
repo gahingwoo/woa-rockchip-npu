@@ -5,7 +5,7 @@ How the NPU driver and the charsiu port work, and their settings.
 ## Shape
 
 - **Firmware** ([edk2-rk3576](https://github.com/gahingwoo/edk2-rk3576)):
-  behind the setup option "NPU (experimental)", off by default, `Npu.c` sets
+  behind the setup option "NPU (experimental)", on by default, `Npu.c` sets
   the RK806 BUCK2 rail to 800 mV (750 mV at 786 MHz computes wrong), powers
   PD_NPU, then NPUTOP, then NPU0 and NPU1, sets the clock to GPLL/2 = 594 MHz,
   and installs `Npu.asl`: `ACPI\RKCP3576`, registers at `0x27700000`,
@@ -21,8 +21,9 @@ How the NPU driver and the charsiu port work, and their settings.
   `port/libm` is Arm's optimized-routines `expf`, `sinf`, `cosf`, `powf`,
   bit-identical to arm64 glibc on all 2^32 inputs.
 
-An MCDM (compute-only WDDM) driver for DirectML or Windows ML is not
-planned: on Windows 11 23H2, the newest release RK3576 can run, MCDM needs a
+This page is about the RK3576. The RK3588 also has an MCDM (compute-only WDDM)
+driver, see [mcdm.md](../mcdm.md). For DirectML or Windows ML none is
+planned on the RK3576: on Windows 11 23H2, the newest release RK3576 can run, MCDM needs a
 D3D12 compute driver that compiles shaders, and this NPU is fixed-function.
 
 ## Memory: the driver owns the IOMMU

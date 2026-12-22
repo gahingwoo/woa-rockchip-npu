@@ -17,14 +17,15 @@ the firmware and Windows come first.
 | Feature | Status |
 |---|---|
 | Driver, both NPU cores, driver-managed IOMMU | board-tested (JLCLab (LCKFB) TaishanPi 3M) |
-| Radxa ROCK 4D | board-tested: the driver binds (edk2-rk3576 `main`); no speed measured there |
+| Radxa ROCK 4D | board-tested: the driver binds (edk2-rk3576 0.5.0 or later); no speed measured there |
 | charsiu on the NPU, `charsiu_run` | board-tested (TaishanPi 3M) |
 | Performance counters (`RK3576 NPU`) | board-tested (TaishanPi 3M) |
 | SUBMIT phase timing (`rknputest submit-stats`) | CI only |
 | `charsiu` commands, `charsiu serve`, installer | CI only |
-| ArmSoM CM5-IO | not tried: its firmware has no NPU option |
+| ArmSoM CM5-IO | board-tested on Windows 10 (in [woa-rockchip](https://github.com/gahingwoo/woa-rockchip#rk3576-boards)'s table) |
 | RK3588 (JLCLab (LCKFB) TaishanPi 4M): `rknpu.sys`, three cores, charsiu's RK3588 backend | board-tested: driver and `rknputest info` ([RK3588](docs/rk3588.md)) |
-| RK3588 MCDM driver (`rknpumcdm.sys`, Windows 26100 and later) | board-tested: jobs through dxgkrnl, Task Manager NPU graphs, charsiu exact; decode slower than KMDF ([MCDM](docs/mcdm.md)) |
+| RK3588 MCDM driver (`rknpumcdm.sys`, Windows 26100 and later) | board-tested: jobs through dxgkrnl, Task Manager NPU graphs, charsiu exact ([MCDM](docs/mcdm.md)) |
+| RK3588 NPU at 1 GHz | board-tested: no wrong result in the stress test, 393 tok/s prompt and 20.1 tok/s decode; needs firmware newer than v1.1-tspi4m.1, otherwise 750 MHz |
 
 The driver and charsiu ship in
 [woa-rockchip 0.8.0](https://github.com/gahingwoo/woa-rockchip/releases/tag/0.8.0)

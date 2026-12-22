@@ -12,9 +12,8 @@ but has only run in CI; the steps below are the ones run on the board.
 
 ## What you need
 
-- edk2-rk3576 firmware newer than 0.4.1 (its
-  [`ci` build](https://edk2-rk3576.gahingwoo.com/flash.html#the-rolling-ci-build)
-  until the next release).
+- edk2-rk3576 firmware
+  [0.5.0 or later](https://github.com/gahingwoo/edk2-rk3576/releases/latest).
 - From one CI run of this repository: the `rknpu-m7-arm64` artifact (driver,
   `rknputest.exe`, `signer.cer`, `rknpu-reinstall.ps1`,
   `rknpu-perfcounters.ps1`) and `charsiu-m7-arm64` (`charsiu_run.exe` and
@@ -26,8 +25,8 @@ but has only run in CI; the steps below are the ones run on the board.
 
 ## Steps
 
-1. In firmware setup, ACPI / Device Tree page, turn on "NPU (experimental)",
-   save and restart. From the UEFI Shell:
+1. In firmware setup, ACPI / Device Tree page, check that "NPU
+   (experimental)" is on, the default. If not, turn it on and restart. From the UEFI Shell:
    `setvar AcpiNpu -guid 8b4f2e3d-ac5e-4f9b-c2d6-3e7e9f1b4d8c -bs -rt -nv =01`,
    then `reset`.
 2. In Windows: `w32tm /resync /force`.
@@ -104,8 +103,7 @@ environment variables. The table is in
 | about 3 tok/s | `charsiu_run.exe` runs on the CPU unless the seven `CHARSIU_*` variables in step 7 are set. The `charsiu` command sets them for you |
 | 12.91 tok/s, not 16 | no fan: the SoC throttles (2026-11-25 run, fan off) |
 | `\\.\RKNPU` refused from an ordinary prompt | the device is administrators only unless `UserAccess = 1` is set ([charsiu.md](charsiu.md#who-may-use-the-npu)) |
-| no `ACPI\RKCP3576` device | "NPU (experimental)" is off in setup; it is off by default |
-| ArmSoM CM5-IO | its firmware has no NPU option (the ROCK 4D's has, on edk2-rk3576 `main`) |
+| no `ACPI\RKCP3576` device | "NPU (experimental)" is off in setup |
 
 ## Back out
 
