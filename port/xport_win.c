@@ -161,6 +161,12 @@ unsigned int rkx_queue_depth(struct rkx *x)
 	return x && x->k ? rkx_kmt_queue_depth(x->k) : 1;
 }
 
+void rkx_note_outs(struct rkx *x, const unsigned int *handles, unsigned int n)
+{
+	if (x && x->k)
+		rkx_kmt_note_outs(x->k, handles, n);
+}
+
 void rkx_pause(unsigned int us)
 {
 	if (us < 1000)

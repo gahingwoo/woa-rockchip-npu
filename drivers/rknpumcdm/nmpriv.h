@@ -28,9 +28,17 @@
 #define NMPRIV_H
 
 #include "rknpu_ioctl.h"
+#include "rknpu_mcdm.h"
 
 #define NM_DMA_PRIV_MAGIC       0x31504D4Eu     /* "NMP1" */
 #define NM_SLOTS                4u              /* a context's stream slots */
+
+/* An output range of a cached heap, invalidated when the job has ended. */
+typedef struct _NM_INVAL {
+    void *Alloc;                /* NM_ALLOCATION: a heap of this DMA buffer's allocation list */
+    unsigned int Off;           /* into it */
+    unsigned int Size;
+} NM_INVAL;
 
 /* A job DMA buffer's private data: what DxgkDdiRender checked. */
 typedef struct _NM_DMA_PRIV {
@@ -46,6 +54,9 @@ typedef struct _NM_DMA_PRIV {
     long long RenderQpc;        /* M3: when DxgkDdiRender returned it (QPC) */
     void *Ctx;                  /* NM_CONTEXT */
     void *StatusAlloc;          /* NM_ALLOCATION: a heap of this DMA buffer's allocation list */
+    unsigned int Invals;        /* RKNPU_MCDM_JOB_SYNC: ranges in Inval */
+    unsigned int Pad;
+    NM_INVAL Inval[RKNPU_MCDM_INVALS_MAX];
     rknpu_task Tasks[RKNPU_MAX_TASKS];  /* pointing at the slot's copies */
 } NM_DMA_PRIV;
 
@@ -84,7 +95,8 @@ static __inline NM_DMA_PRIV *nm_priv_find(void *base, unsigned int size, unsigne
         return 0;
     p = (NM_DMA_PRIV *)((unsigned char *)base + start);
     if (p->Magic != NM_DMA_PRIV_MAGIC || p->Node >= nodes || p->TaskCount == 0 ||
-        p->TaskCount > RKNPU_MAX_TASKS || p->Slot >= NM_SLOTS || p->Ctx == 0)
+        p->TaskCount > RKNPU_MAX_TASKS || p->Slot >= NM_SLOTS || p->Ctx == 0 ||
+        p->Invals > RKNPU_MCDM_INVALS_MAX)
         return 0;
     return p;
 }

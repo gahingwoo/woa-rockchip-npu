@@ -105,7 +105,7 @@ static void test_job(void)
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
     bad = j; bad.flags = RKNPU_MCDM_JOB_WIDE_READ;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_OK);
-    bad = j; bad.flags = 2;
+    bad = j; bad.flags = 4;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
     bad = j; bad.flags = RKNPU_MCDM_JOB_WIDE_READ | 0x80000000u;
     CHECK(rknpu_mcdm_job_check(&bad, len, 1, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_FLAGS);
@@ -1266,8 +1266,85 @@ static void test_m3(void)
     CHECK(offsetof(rknpu_mcdm_status, render_us) == 56 && offsetof(rknpu_mcdm_status, sched_us) == 60);
 }
 
+/* CHARSIU_MCDM_CACHED: the maintenance list, as the transport builds it and
+ * the driver takes it, and when a PREP has nothing left to do */
+static void test_cached(void)
+{
+    static unsigned char cmd[4096];
+    rknpu_mcdm_job *j = (rknpu_mcdm_job *)cmd;
+    rknpu_mcdm_sync_list l, got;
+    rknpu_submit_in s;
+    unsigned int len, at, i;
+
+    memset(&s, 0, sizeof(s));
+    s.core = 1;
+    s.task_count = 3;
+    for (i = 0; i < 3; i++) {
+        s.tasks[i].regcmd = 0x100000u + i * 4096u;
+        s.tasks[i].regcmd_count = 100;
+    }
+    len = rkx_mcdm_pack(j, &s, 7, 0x200000u);
+    memset(&l, 0, sizeof(l));
+    CHECK(rkx_mcdm_sync_put(j, len, &l) == len && !(j->flags & RKNPU_MCDM_JOB_SYNC));     /* nothing to do */
+    CHECK(rkx_mcdm_sync_clean(&l, 0x300000u, 4096));
+    CHECK(rkx_mcdm_sync_clean(&l, 0x400000u, 100u << 20));  /* cleans have no size limit */
+    CHECK(rkx_mcdm_sync_inval(&l, 0x500000u, 256u << 10));
+    CHECK(!rkx_mcdm_sync_clean(&l, 0x600000u, 4096));       /* cleans come first */
+    CHECK(rkx_mcdm_sync_inval(&l, 0x500000u, 256u << 10) && l.invals == 1);    /* named twice */
+    CHECK(rkx_mcdm_sync_inval(&l, 0x700000u, 256u << 10));  /* exactly the limit */
+    CHECK(!rkx_mcdm_sync_inval(&l, 0x800000u, 4096) && l.invals == 2);
+    at = len;
+    len = rkx_mcdm_sync_put(j, len, &l);
+    CHECK(len == at + 8 + 4 * 8 && at == rknpu_mcdm_job_bytes(3));
+    CHECK(rknpu_mcdm_job_check(j, len, 1, 3, 1u << 20) == RKNPU_MCDM_JOB_OK);
+    /* the driver's reading of it */
+    memset(&got, 0, sizeof(got));
+    memcpy(&got, cmd + at, len - at);
+    CHECK(rknpu_mcdm_sync_ok(&got, len - at) && got.cleans == 2 && got.invals == 2 && got.r[2].npu_address == 0x500000u);
+    CHECK(!rknpu_mcdm_sync_ok(&got, len - at - 1) && !rknpu_mcdm_sync_ok(&got, 7) && !rknpu_mcdm_sync_ok(&got, 0));
+    got.r[3].size += 1;
+    CHECK(!rknpu_mcdm_sync_ok(&got, len - at));             /* over the interrupt's limit */
+    got.r[3].size = 0xFFFFFFFFu;
+    CHECK(!rknpu_mcdm_sync_ok(&got, len - at));
+    got.r[3].size = 0;
+    CHECK(!rknpu_mcdm_sync_ok(&got, len - at));
+    got = l;
+    got.cleans = 0xFFFFFFF0u;
+    got.invals = 0x10u;                                     /* a sum that wraps */
+    CHECK(!rknpu_mcdm_sync_ok(&got, sizeof(got)));
+    got.cleans = 0;
+    got.invals = RKNPU_MCDM_INVALS_MAX + 1;
+    CHECK(!rknpu_mcdm_sync_ok(&got, sizeof(got)));
+    /* the largest list and job fit a command buffer */
+    memset(&l, 0, sizeof(l));
+    for (i = 0; i < RKNPU_M7_MAX_CLEAN; i++)
+        CHECK(rkx_mcdm_sync_clean(&l, 0x1000000u + i * 4096u, 4096));
+    CHECK(!rkx_mcdm_sync_clean(&l, 0x2000000u, 4096));
+    for (i = 0; i < RKNPU_MCDM_INVALS_MAX; i++)
+        CHECK(rkx_mcdm_sync_inval(&l, 0x3000000u + i * 4096u, 4096));
+    CHECK(!rkx_mcdm_sync_inval(&l, 0x4000000u, 4096) && rknpu_mcdm_sync_ok(&l, sizeof(l)));
+    CHECK(sizeof(rknpu_mcdm_job) + sizeof(l) <= sizeof(cmd));
+    /* a range is the caller's only if all of it is in the buffer */
+    CHECK(rknpu_mcdm_range_in(0x100000u, 4096, 0x100000u, 4096));
+    CHECK(!rknpu_mcdm_range_in(0x100001u, 4096, 0x100000u, 4096) && !rknpu_mcdm_range_in(0xFFFFFu, 1, 0x100000u, 4096));
+    CHECK(!rknpu_mcdm_range_in(0xFFFFF000u, 0xFFFFFFFFu, 0xFFFFF000u, 4096));
+    /* PREP: free only for the newest job's own outputs, once it ended well */
+    CHECK(rkx_mcdm_prepped(9, 9, 9));
+    CHECK(!rkx_mcdm_prepped(9, 9, 8));                      /* still running, failed, or no record */
+    CHECK(!rkx_mcdm_prepped(9, 10, 10));                    /* a later job may have written it */
+    CHECK(!rkx_mcdm_prepped(0, 9, 9) && !rkx_mcdm_prepped(0, 0, 0));    /* never listed */
+    /* the switch: off by default, on with nothing else */
+    {
+        struct rkx_mcdm_cfg c;
+
+        rkx_mcdm_cfg_of2("1", NULL, NULL, NULL, NULL, NULL, &c);
+        CHECK(!c.cached);
+    }
+}
+
 int main(void)
 {
+    test_cached();
     test_job();
     test_priv();
     test_status();

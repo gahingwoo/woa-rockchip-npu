@@ -1,9 +1,9 @@
 /*
  * escape.c - rknpumcdm: the KMDF driver's IOCTLs over D3DKMTEscape (M0),
- *            and M1's two of its own
+ *            and the Render path's three of its own
  *
  * include/rknpu_escape.h has the layout; include/rknpu_mcdm.h the M1 codes
- * (MCDM_INFO, MCDM_ALLOC), answered here before the core sees the escape. Each escape is handed to the same
+ * (MCDM_INFO, MCDM_ALLOC) and MCDM_SYNC, answered here before the core sees the escape. Each escape is handed to the same
  * three dispatchers rknpu.sys uses (hw.c NpuM2DeviceControl, m3.c
  * NpuM3CallerIoctl and NpuM3DeviceControl) with the buffers the I/O manager
  * would have given them, and with the D3DKMT device as the handle that
@@ -67,7 +67,7 @@ NmIoctl(
     return status;
 }
 
-/* MCDM_INFO and MCDM_ALLOC (include/rknpu_mcdm.h), METHOD_BUFFERED. */
+/* MCDM_INFO, MCDM_ALLOC and MCDM_SYNC (include/rknpu_mcdm.h), METHOD_BUFFERED. */
 static NTSTATUS
 NmMcdmIoctl(
     _In_ NM_ADAPTER *A,
@@ -89,6 +89,18 @@ NmMcdmIoctl(
         *Info = Req->OutLen < sizeof(mi) ? Req->OutLen : sizeof(mi);
         RtlCopyMemory(Req->Out, &mi, *Info);
         return STATUS_SUCCESS;
+    } else if (Code == IOCTL_RKNPU_MCDM_SYNC) {
+        rknpu_mcdm_sync_in in;
+        NTSTATUS status;
+
+        if (Req->In == NULL || Req->InLen < sizeof(in) || Req->Out == NULL ||
+            Req->OutLen < sizeof(rknpu_mcdm_sync_out))
+            return STATUS_BUFFER_TOO_SMALL;
+        in = *(const rknpu_mcdm_sync_in *)Req->In;      /* one buffer: copy the input first */
+        status = NmRangeSync(A, Dev, &in, (rknpu_mcdm_sync_out *)Req->Out);
+        if (NT_SUCCESS(status))
+            *Info = sizeof(rknpu_mcdm_sync_out);
+        return status;
     } else {
         rknpu_mcdm_alloc_in in;
         NTSTATUS status;
@@ -213,8 +225,9 @@ NmEscape(
         req.OutLen = outLen;
     }
 
-    /* M1: the Render path's two codes, answered here */
-    if (h->ioctl == IOCTL_RKNPU_MCDM_INFO || h->ioctl == IOCTL_RKNPU_MCDM_ALLOC) {
+    /* the Render path's own codes, answered here */
+    if (h->ioctl == IOCTL_RKNPU_MCDM_INFO || h->ioctl == IOCTL_RKNPU_MCDM_ALLOC ||
+        h->ioctl == IOCTL_RKNPU_MCDM_SYNC) {
         status = NmMcdmIoctl(a, dev, &req, h->ioctl, &got);
     } else if (h->ioctl == IOCTL_RKNPU_SUBMIT) {
         /* M1: a core whose dxgkrnl queue has work is busy for SUBMIT, and

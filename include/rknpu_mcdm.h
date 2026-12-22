@@ -49,8 +49,10 @@
  */
 #define RKNPU_FN_MCDM_INFO      0x8F0
 #define RKNPU_FN_MCDM_ALLOC     0x8F1
+#define RKNPU_FN_MCDM_SYNC      0x8F2   /* RKNPU_MCDM_CAP_CACHED */
 #define IOCTL_RKNPU_MCDM_INFO   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_INFO, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_RKNPU_MCDM_ALLOC  CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_ALLOC, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_RKNPU_MCDM_SYNC   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_SYNC, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 /* rknpu_mcdm_info.caps */
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
@@ -59,6 +61,7 @@
 #define RKNPU_MCDM_CAP_PAGING   0x00000008u /* the paging node's fields are there (RKNPU_MCDM_INFO_V4_SIZE) */
 #define RKNPU_MCDM_CAP_STAGES   0x00000010u /* M3: rknpu_mcdm_status has render_us and sched_us */
 #define RKNPU_MCDM_CAP_WIDE     0x00000020u /* a job may set RKNPU_MCDM_JOB_WIDE_READ */
+#define RKNPU_MCDM_CAP_CACHED   0x00000040u /* RKNPU_MCDM_ALLOC_CACHED, RKNPU_MCDM_JOB_SYNC, MCDM_SYNC */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -183,10 +186,14 @@ typedef struct rknpu_mcdm_alloc_out {
 /* The private data of D3DKMTCreateAllocation2 for one heap. */
 #define RKNPU_MCDM_ALLOC_MAGIC  0x4E4D4B52u     /* "RKMN", as M0's */
 #define RKNPU_MCDM_ALLOC_HEAP   0x00000001u     /* an NPU heap: an IOVA, mapped with the aperture */
+/* With HEAP, on a driver with RKNPU_MCDM_CAP_CACHED: the heap is mapped
+ * cached for the caller and the driver. The NPU does not snoop, so the caller
+ * names what to clean and invalidate (rknpu_mcdm_sync_list, MCDM_SYNC). */
+#define RKNPU_MCDM_ALLOC_CACHED 0x00000002u
 
 typedef struct rknpu_mcdm_alloc {
     unsigned int magic;                 /* RKNPU_MCDM_ALLOC_MAGIC */
-    unsigned int flags;                 /* RKNPU_MCDM_ALLOC_HEAP, or 0 (M0's plain allocation) */
+    unsigned int flags;                 /* RKNPU_MCDM_ALLOC_HEAP (and _CACHED), or 0 (M0's plain allocation) */
     unsigned long long size;            /* bytes; rounded up to pages */
 } rknpu_mcdm_alloc;
 
@@ -205,6 +212,9 @@ typedef struct rknpu_mcdm_alloc {
  * of the write-combined heap 32 bytes a load instead of 8. The same bytes
  * are copied and checked; only a driver with RKNPU_MCDM_CAP_WIDE takes it. */
 #define RKNPU_MCDM_JOB_WIDE_READ 0x00000001u
+/* SYNC: an rknpu_mcdm_sync_list follows the tasks (RKNPU_MCDM_CAP_CACHED). */
+#define RKNPU_MCDM_JOB_SYNC     0x00000002u
+#define RKNPU_MCDM_JOB_FLAGS_ALL (RKNPU_MCDM_JOB_WIDE_READ | RKNPU_MCDM_JOB_SYNC)
 
 typedef struct rknpu_mcdm_job {
     unsigned int magic;                 /* RKNPU_MCDM_JOB_MAGIC */
@@ -214,7 +224,7 @@ typedef struct rknpu_mcdm_job {
     unsigned long long seq;             /* the caller's, echoed in the status (nonzero) */
     unsigned int status_addr;           /* NPU address of an rknpu_mcdm_status in one of the
                                          * caller's heaps, RKNPU_MCDM_STATUS_ALIGN aligned */
-    unsigned int flags;                 /* RKNPU_MCDM_JOB_WIDE_READ, or 0 */
+    unsigned int flags;                 /* RKNPU_MCDM_JOB_WIDE_READ, _SYNC */
     rknpu_task tasks[RKNPU_MAX_TASKS];
 } rknpu_mcdm_job;
 
@@ -223,6 +233,91 @@ RKNPU_INLINE unsigned int rknpu_mcdm_job_bytes(unsigned int n)
 {
     return (unsigned int)(sizeof(rknpu_mcdm_job) - sizeof(rknpu_task) * (RKNPU_MAX_TASKS - n));
 }
+
+/*
+ * Cached heaps (RKNPU_MCDM_ALLOC_CACHED): cache maintenance on a range of
+ * the caller's heaps, by its NPU address.
+ *
+ *   CLEAN        what the CPU wrote goes to memory, before the NPU reads it
+ *   CLEAN_INVAL  and the lines leave the caches, so the CPU's next read is
+ *                what the NPU wrote
+ *   CHECK        MCDM_SYNC only, at most RKNPU_MCDM_CHECK_MAX bytes: the sum
+ *                of the range's 32-bit words as the driver reads them. How
+ *                the caller finds out that Windows gave the two mappings
+ *                caches that agree, before it relies on them
+ *
+ * With a job, the CLEANs come first (cleans of them) and are done before it
+ * is queued; the CLEAN_INVALs (invals) are done when it has ended, before
+ * its status is written, so a caller that sees the status may read. Those
+ * run in the interrupt, hence RKNPU_MCDM_SYNC_ISR_MAX bytes a job; anything
+ * larger is the caller's to do with MCDM_SYNC after the job.
+ */
+#define RKNPU_MCDM_SYNC_CLEAN       0u
+#define RKNPU_MCDM_SYNC_CLEAN_INVAL 1u
+#define RKNPU_MCDM_SYNC_CHECK       2u
+#define RKNPU_MCDM_CHECK_MAX        4096u
+#define RKNPU_MCDM_CLEANS_MAX       32u     /* RKNPU_M7_MAX_CLEAN */
+#define RKNPU_MCDM_INVALS_MAX       16u
+#define RKNPU_MCDM_SYNC_ISR_MAX     (512u << 10)
+
+typedef struct rknpu_mcdm_range {
+    unsigned int npu_address;
+    unsigned int size;                  /* bytes, not 0 */
+} rknpu_mcdm_range;
+
+/* After the tasks of a job with RKNPU_MCDM_JOB_SYNC, at rknpu_mcdm_job_bytes(task_count). */
+typedef struct rknpu_mcdm_sync_list {
+    unsigned int cleans;                /* 0 .. RKNPU_MCDM_CLEANS_MAX */
+    unsigned int invals;                /* 0 .. RKNPU_MCDM_INVALS_MAX, after them */
+    rknpu_mcdm_range r[RKNPU_MCDM_CLEANS_MAX + RKNPU_MCDM_INVALS_MAX];
+} rknpu_mcdm_sync_list;
+
+RKNPU_INLINE unsigned int rknpu_mcdm_sync_bytes(unsigned int n)
+{
+    return 8u + (unsigned int)sizeof(rknpu_mcdm_range) * n;
+}
+
+/* The list as the driver takes it, `len` bytes of it there: 1 if it may be
+ * walked. Whose memory the ranges are is checked apart. */
+RKNPU_INLINE int rknpu_mcdm_sync_ok(const rknpu_mcdm_sync_list *s, unsigned int len)
+{
+    unsigned int i, isr = 0;
+
+    if (len < rknpu_mcdm_sync_bytes(0) || s->cleans > RKNPU_MCDM_CLEANS_MAX ||
+        s->invals > RKNPU_MCDM_INVALS_MAX || len < rknpu_mcdm_sync_bytes(s->cleans + s->invals))
+        return 0;
+    for (i = 0; i < s->cleans + s->invals; i++) {
+        if (s->r[i].size == 0 || s->r[i].npu_address == 0)
+            return 0;
+        if (i >= s->cleans) {
+            if (s->r[i].size > RKNPU_MCDM_SYNC_ISR_MAX - isr)
+                return 0;
+            isr += s->r[i].size;
+        }
+    }
+    return 1;
+}
+
+/* Is [addr, addr + size) inside a buffer at base of len bytes? */
+RKNPU_INLINE int rknpu_mcdm_range_in(unsigned int addr, unsigned int size, unsigned int base,
+                                     unsigned long long len)
+{
+    return addr >= base && (unsigned long long)(addr - base) + size <= len;
+}
+
+/* MCDM_SYNC, in */
+typedef struct rknpu_mcdm_sync_in {
+    unsigned int npu_address;
+    unsigned int size;                  /* bytes, inside one of the caller's heaps */
+    unsigned int op;                    /* RKNPU_MCDM_SYNC_* */
+    unsigned int reserved;              /* 0 */
+} rknpu_mcdm_sync_in;
+
+/* MCDM_SYNC, out */
+typedef struct rknpu_mcdm_sync_out {
+    unsigned int sum;                   /* CHECK */
+    unsigned int reserved;
+} rknpu_mcdm_sync_out;
 
 /*
  * What the driver checks before it looks at a stream: 0, or why not. len is
@@ -260,7 +355,7 @@ RKNPU_INLINE int rknpu_mcdm_job_check(const rknpu_mcdm_job *j, unsigned int len,
         return RKNPU_MCDM_JOB_TASKS;
     if (len < rknpu_mcdm_job_bytes(j->task_count))
         return RKNPU_MCDM_JOB_SHORT;
-    if ((j->flags & ~RKNPU_MCDM_JOB_WIDE_READ) || j->seq == 0)
+    if ((j->flags & ~RKNPU_MCDM_JOB_FLAGS_ALL) || j->seq == 0)
         return RKNPU_MCDM_JOB_FLAGS;
     if (j->status_addr == 0 || (j->status_addr & (RKNPU_MCDM_STATUS_ALIGN - 1u)))
         return RKNPU_MCDM_JOB_STATUS;
@@ -326,6 +421,8 @@ typedef char rknpu_mcdm_info_size_check[sizeof(rknpu_mcdm_info) == RKNPU_MCDM_IN
 typedef char rknpu_mcdm_alloc_in_size_check[sizeof(rknpu_mcdm_alloc_in) == 8 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_out_size_check[sizeof(rknpu_mcdm_alloc_out) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1];
+typedef char rknpu_mcdm_sync_list_size_check[sizeof(rknpu_mcdm_sync_list) == 8 + 8 * 48 ? 1 : -1];
+typedef char rknpu_mcdm_sync_in_size_check[sizeof(rknpu_mcdm_sync_in) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_job_size_check[sizeof(rknpu_mcdm_job) == 32 + 8 * RKNPU_MAX_TASKS ? 1 : -1];
 typedef char rknpu_mcdm_status_size_check[sizeof(rknpu_mcdm_status) == 64 ? 1 : -1];
 

@@ -49,6 +49,7 @@ struct mcdm_chunk {
 struct mcdm_bo {
     unsigned int chunk;             /* index into heaps[]; ~0u: free slot */
     unsigned long long off, size;
+    unsigned long long inval_seq;   /* cached heaps: the job that invalidates it when it ends, or 0 */
 };
 
 /* Makes one heap of `size` bytes: fills npu, cpu, alloc. 0 or a negative errno. */
@@ -231,6 +232,7 @@ static inline int mcdm_alloc(struct mcdm_heap *h, unsigned long long size, unsig
         h->bos[slot].chunk = (unsigned int)c;
         h->bos[slot].off = ch->free[j].off;
         h->bos[slot].size = len;
+        h->bos[slot].inval_seq = 0;
         mcdm_take(ch, j, len);
     }
     *handle = MCDM_BO_HANDLE_BASE + (unsigned int)slot;

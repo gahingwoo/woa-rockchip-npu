@@ -210,7 +210,15 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         load instead of 8 (RKNPU_MCDM_JOB_WIDE_READ; an
  *                         older driver is never asked)
  *
- * CHARSIU_MCDM_FAST sets none of the last four.
+ *   CHARSIU_MCDM_CACHED   0 (default); 1: the heaps are mapped cached, so
+ *                         charsiu reads the NPU's results through the CPU
+ *                         caches, and the driver a job's streams. The
+ *                         maintenance rides on the jobs (rknpu_mcdm_sync_list).
+ *                         Only with a driver that has it and when a check of
+ *                         the two mappings passes; ESCAPE_TASKS and ALIST=status
+ *                         are then off
+ *
+ * CHARSIU_MCDM_FAST sets none of the last five.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -226,6 +234,7 @@ struct rkx_mcdm_cfg {
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
     int wide_read;                  /* CHARSIU_MCDM_WIDE_READ, default 0 */
+    int cached;                     /* CHARSIU_MCDM_CACHED, default 0 */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -261,6 +270,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->escape_tasks = 0;
     c->rewait = 1;
     c->wide_read = 0;
+    c->cached = 0;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */
@@ -283,6 +293,61 @@ static inline void rkx_mcdm_cfg_of2(const char *fast, const char *queue, const c
 static inline unsigned int rkx_mcdm_job_flags(const struct rkx_mcdm_cfg *c, unsigned int caps)
 {
     return c->wide_read && (caps & RKNPU_MCDM_CAP_WIDE) ? RKNPU_MCDM_JOB_WIDE_READ : 0;
+}
+
+/*
+ * CHARSIU_MCDM_CACHED: the maintenance of one job's buffers, built from the
+ * device layer's lists (the FINI_BOs it deferred, the job's output handles).
+ * rkx_mcdm_sync_inval answers 1 when the job's end invalidates the range, 0
+ * when it does not fit: the caller then does it with MCDM_SYNC after the job.
+ */
+static inline int rkx_mcdm_sync_clean(rknpu_mcdm_sync_list *l, unsigned int npu, unsigned int size)
+{
+    if (l->invals || l->cleans == RKNPU_MCDM_CLEANS_MAX)
+        return 0;
+    l->r[l->cleans].npu_address = npu;
+    l->r[l->cleans++].size = size;
+    return 1;
+}
+
+static inline int rkx_mcdm_sync_inval(rknpu_mcdm_sync_list *l, unsigned int npu, unsigned int size)
+{
+    unsigned int i, sum = 0;
+
+    for (i = 0; i < l->invals; i++) {
+        if (l->r[l->cleans + i].npu_address == npu && l->r[l->cleans + i].size >= size)
+            return 1;               /* named twice */
+        sum += l->r[l->cleans + i].size;
+    }
+    if (l->invals == RKNPU_MCDM_INVALS_MAX || size > RKNPU_MCDM_SYNC_ISR_MAX - sum)
+        return 0;
+    l->r[l->cleans + l->invals].npu_address = npu;
+    l->r[l->cleans + l->invals++].size = size;
+    return 1;
+}
+
+/* The list behind the job's tasks: the command's new length. */
+static inline unsigned int rkx_mcdm_sync_put(rknpu_mcdm_job *job, unsigned int len, const rknpu_mcdm_sync_list *l)
+{
+    unsigned int n = rknpu_mcdm_sync_bytes(l->cleans + l->invals);
+
+    if (l->cleans + l->invals == 0)
+        return len;
+    memcpy((unsigned char *)job + len, l, n);
+    job->flags |= RKNPU_MCDM_JOB_SYNC;
+    return len + n;
+}
+
+/*
+ * PREP_BO of a cached buffer: 1 if the CPU's caches hold nothing older than
+ * the NPU's last write to it. True when the device's newest job invalidated
+ * it when it ended and is known to have ended well (done_seq); any other
+ * buffer or job, and it is invalidated now.
+ */
+static inline int rkx_mcdm_prepped(unsigned long long inval_seq, unsigned long long newest_seq,
+                                   unsigned long long done_seq)
+{
+    return inval_seq != 0 && inval_seq == newest_seq && inval_seq == done_seq;
 }
 
 /* CHARSIU_MCDM_REWAIT: only "0" turns it off. */
@@ -448,6 +513,8 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render);
 int rkx_kmt_render(const struct rkx_kmt *k);
 /* rknpu_xport.h rkx_queue_depth: CHARSIU_MCDM_QUEUE on the Render path, else 1 */
 unsigned int rkx_kmt_queue_depth(const struct rkx_kmt *k);
+/* rknpu_xport.h rkx_note_outs */
+void rkx_kmt_note_outs(struct rkx_kmt *k, const unsigned int *h, unsigned int n);
 void rkx_kmt_close(struct rkx_kmt *k);
 int rkx_kmt_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, unsigned int inlen,
                   void *out, unsigned int outlen, unsigned int *got);
