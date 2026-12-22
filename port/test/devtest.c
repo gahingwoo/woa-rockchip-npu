@@ -23,8 +23,8 @@
  *     RKNPU_FAKE_UCACHE=1 (the probe allows it, and CHARSIU_RKNPU_UCACHE
  *     defaults to 1), both happen in the caller; RKNPU_FAKE_M6=1 is the M6
  *     driver, one IOCTL each;
- *   - MCDM M3, RKNPU_FAKE_QUEUE=4 with RKNPU_FAKE_M4=1 (write-combined, as
- *     the Render path's heaps): the chunks of one job go without a WAIT
+ *   - MCDM M3, RKNPU_FAKE_QUEUE=4 (alone, or with RKNPU_FAKE_M4=1 for
+ *     write-combined buffers): the chunks of one job go without a WAIT
  *     between them and one WAIT covers them all; without it, one each;
  *   - M7, CHARSIU_RKNPU_ASYNC=1: the same work through the SUBMIT threads,
  *     and a refused stream fails the next PREP and every later SUBMIT
@@ -158,10 +158,8 @@ int main(void)
 	unsigned i;
 	int r;
 	int async = getenv("CHARSIU_RKNPU_ASYNC") && atoi(getenv("CHARSIU_RKNPU_ASYNC"));
-	/* M3: the device queues only where its buffers need no FINI per job;
-	 * the counts below are for a depth of 4 (CHARSIU_MCDM_FAST) */
-	int queue = getenv("RKNPU_FAKE_QUEUE") && atoi(getenv("RKNPU_FAKE_QUEUE")) >= 4 &&
-		    getenv("RKNPU_FAKE_M4");
+	/* M3: the counts below are for a depth of 4 (CHARSIU_MCDM_FAST) */
+	int queue = getenv("RKNPU_FAKE_QUEUE") && atoi(getenv("RKNPU_FAKE_QUEUE")) >= 4;
 	unsigned long long w0, w1, q0, q1;
 
 	d0 = charsiu_open(NULL);
