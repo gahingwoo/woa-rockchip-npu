@@ -66,7 +66,7 @@ def feeds(sess, dims):
             out[i.name] = rng.standard_normal((1, 80, 3000)).astype(np.float32)
         elif i.name == "encoder_hidden_states":
             out[i.name] = rng.standard_normal((1, 1500, 384)).astype(np.float32)
-        elif i.name == "pixel_values":
+        elif i.name in ("pixel_values", "images"):
             out[i.name] = rng.random((1, 3, size, size)).astype(np.float32)
         else:
             raise SystemExit(f"an input this script does not know: {i.name} {i.shape}")
@@ -112,8 +112,10 @@ def profile(path, dims, cache):
         op, n = a["op_name"], macs(a["op_name"], a)
         by[op] += n
         ms[op] += e["dur"] / 1000
-        weights = [next(iter(t.values())) for t in a.get("input_type_shape", [])][1:2]
-        if op == "MatMulInteger" and weights and len(weights[0]) == 2 and n >= MIN_MACS:
+        # constant weights are packed when the session is made and no longer an
+        # input here; a product of two inputs still shows its second matrix
+        shapes = [next(iter(t.values())) for t in a.get("input_type_shape", [])]
+        if op == "MatMulInteger" and not (len(shapes) > 1 and len(shapes[1]) > 2) and n >= MIN_MACS:
             taken = [taken[0] + 1, taken[1] + n, taken[2] + e["dur"] / 1000]
     return by, ms, taken
 

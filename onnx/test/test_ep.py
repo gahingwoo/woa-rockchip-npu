@@ -6,7 +6,7 @@
                                 must load, say so and stay out of the way
 
 Every result is compared bit for bit with numpy's own integer product and with
-ONNX Runtime's CPU provider. Each group runs in a process of its own, because
+ONNX Runtime's CPU provider where it has the types. Each group runs in a process of its own, because
 the driver's answer and the counters are kept for the life of one.
 
 SPDX-License-Identifier: GPL-2.0-only
@@ -24,7 +24,7 @@ from onnx import TensorProto, helper, numpy_helper
 EP = "CharsiuExecutionProvider"
 STATS = ("nodes", "npu", "small", "fallback", "checked", "wrong")
 rng = np.random.default_rng(7)
-failed = []
+failed, no_cpu = [], []
 
 
 def check(name, good, detail=""):
@@ -100,10 +100,15 @@ def codes(dtype, shape):
 def exact(name, m, feeds, want, **opts):
     opts.setdefault("min_macs", 0)
     got = session(m, True, **opts).run(None, feeds)[0]
-    cpu = session(m, False).run(None, feeds)[0]
     check(name, got.dtype == want.dtype and got.shape == want.shape, f"{got.shape} {want.shape}")
     check(name + " (numpy)", np.array_equal(got, want), f"{np.sum(got != want)} cells")
-    check(name + " (CPU provider)", np.array_equal(got, cpu), f"{np.sum(got != cpu)} cells")
+    try:
+        cpu = session(m, False).run(None, feeds)[0]
+        check(name + " (CPU provider)", np.array_equal(got, cpu), f"{np.sum(got != cpu)} cells")
+    except Exception as e:                      # 1.23's CPU provider lacks some type pairs
+        if "NOT_IMPLEMENTED" not in str(e):
+            raise
+        no_cpu.append(name)
     return got
 
 
@@ -156,11 +161,13 @@ def group_left_alone():
     s = stats()
     check("computed on the CPU", s["nodes"] == 1 and s["small"] == 1 and not s["npu"], s)
     for bad in ({"cores": 4}, {"min_macs": "x"}, {"verify": "maybe"}):
+        # 1.23's Python package says the error, then makes a session without the provider
+        before = stats()["nodes"]
         try:
-            session(m, True, **bad)
-            check(f"{bad} is refused", False)
-        except Exception:
-            pass
+            session(m, True, **({"min_macs": 0} | bad))
+            check(f"{bad} is refused", stats()["nodes"] == before)
+        except Exception as e:
+            check(f"{bad} is refused", "charsiu:" in str(e), e)
 
 
 def mlp():
@@ -209,6 +216,21 @@ def group_network():
     check("no fallback", stats()["fallback"] == 0, stats())
 
 
+def group_policy():
+    """a program that asks for "an NPU if there is one", not for this provider"""
+    m = mlp()
+    x = rng.standard_normal((1, 8, 384)).astype(np.float32)
+    want = session(m, False).run(None, {"X": x})[0]
+    for policy in ("PREFER_NPU", "MAX_EFFICIENCY", "DEFAULT"):
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        so.add_session_config_entry(f"ep.{EP.lower()}.min_macs", "0")
+        so.set_provider_selection_policy(getattr(ort.OrtExecutionProviderDevicePolicy, policy))
+        before = stats()["npu"]
+        check(policy, np.array_equal(ort.InferenceSession(m, so).run(None, {"X": x})[0], want))
+        check(policy + " reaches the NPU", stats()["npu"] == before + 2, stats())
+
+
 def group_job_fails():
     m = mlp()
     x = rng.standard_normal((1, 300, 384)).astype(np.float32)
@@ -251,6 +273,7 @@ GROUPS = {
     "exact": SIM,
     "left_alone": SIM,
     "network": SIM,
+    "policy": SIM,
     "job_fails": SIM | {"RKNPU_FAKE_FAIL": "8"},
     "wrong_result": SIM | {"RKNPU_FAKE_WRONG": "7"},
     "wrong_unchecked": SIM | {"RKNPU_FAKE_WRONG": "1"},
@@ -263,7 +286,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 3:                       # a group, in its own process
         DEVICES = register()
         globals()["group_" + sys.argv[3].split(":")[0]]()
-        print(f"  {stats()}")
+        print(f"  {stats()}" + (f", {len(no_cpu)} cases the CPU provider cannot run" if no_cpu else ""))
         sys.stdout.flush()
         sys.exit(1 if failed else 0)
     names = ["no_npu"] if "--no-npu" in sys.argv else list(GROUPS)

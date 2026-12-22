@@ -572,8 +572,9 @@ const char *ORT_API_CALL f_version(const OrtEpFactory *) noexcept
 /*
  * ONNX Runtime lists an NPU only if DXCore does, which is the MCDM driver
  * (rknpumcdm.sys). Under rknpu.sys there is none, and the provider goes with
- * the CPU device instead: a program that asks for this provider by name gets
- * it either way; one that asks for "any NPU" gets it only with MCDM.
+ * the CPU device instead. Naming the provider works either way, and so do
+ * ONNX Runtime's selection policies, which rank a CPU device's other providers
+ * before its own (1.32's provider_policy_context.cc; the test holds it to that).
  */
 OrtStatus *ORT_API_CALL f_devices(OrtEpFactory *self, const OrtHardwareDevice *const *devices, size_t count,
 				  OrtEpDevice **out, size_t max, size_t *used) noexcept
