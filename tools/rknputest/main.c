@@ -40,8 +40,8 @@
 #define EXPECT_DSU0_HZ  594000000u     /* RK3576: GPLL / 2 */
 /* RK3588: the firmware's CRU setting (CPLL / 2 = 750 MHz on the TaishanPi 4M);
  * checked as a range, since the PLL it divides is the firmware's choice */
-#define EXPECT88_DSU0_MIN 200000000u
-#define EXPECT88_DSU0_MAX 1000000000u
+#define EXPECT88_DSU0_MIN 150000000u     /* idle: a quarter of 750 MHz */
+#define EXPECT88_DSU0_MAX 1300000000u    /* the 1 GHz ring follows the rail */
 
 static const unsigned int expect_gsiv[RKNPU_NUM_CORES] = { 279, 280, 0 };
 static const unsigned int expect88_gsiv[RKNPU_NUM_CORES] = { 142, 143, 144 };
@@ -270,8 +270,11 @@ static int cmd_info(void)
                k->cru_gate[0], k->cru_gate[1], k->cru_gate[2], k->cru_gate[3], k->cru_gate[4]);
         printf("clk: dsu0 mux %u (%s), pll %u Hz, %s %u Hz\n", k->dsu0_mux,
                r88 ? (k->dsu0_mux == 0 ? "gpll" : k->dsu0_mux == 1 ? "cpll" : k->dsu0_mux == 2 ? "aupll" :
-                      k->dsu0_mux == 3 ? "npll" : "spll") : (k->dsu0_mux == 0 ? "gpll" : "other"),
+                      k->dsu0_mux == 3 ? "npll" : k->dsu0_mux == RKNPU_DSU0_MUX_PVTPLL ? "pvtpll" : "spll") : (k->dsu0_mux == 0 ? "gpll" : "other"),
                k->pll_hz, r88 ? "clk_npu_dsu0" : "clk_rknn_dsu0", k->dsu0_hz);
+        if (k->max_hz)
+            printf("clk: %u MHz with a job running (0: none yet), at most %u MHz, %u drops for heat\n",
+                   k->busy_hz / 1000000u, k->max_hz / 1000000u, k->hot_count);
     } else {
         printf("clocks: not read (the driver could not map the PMU and CRU pages)\n");
     }
@@ -314,7 +317,7 @@ static int cmd_info(void)
     if ((in.flags & RKNPU_INFO_CLOCKS_VALID) && !r88)
         check(in.clocks.dsu0_hz == EXPECT_DSU0_HZ, "clk_rknn_dsu0 is 594 MHz (GPLL / 2)");
     if ((in.flags & RKNPU_INFO_CLOCKS_VALID) && r88) {
-        snprintf(line, sizeof(line), "clk_npu_dsu0 %u MHz is within 200..1000 MHz (firmware CRU setting)",
+        snprintf(line, sizeof(line), "clk_npu_dsu0 %u MHz is within 150..1300 MHz",
                  in.clocks.dsu0_hz / 1000000u);
         check(in.clocks.dsu0_hz >= EXPECT88_DSU0_MIN && in.clocks.dsu0_hz <= EXPECT88_DSU0_MAX, line);
     }

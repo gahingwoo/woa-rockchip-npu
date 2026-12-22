@@ -13,6 +13,7 @@
  */
 
 #include "rknpu.h"
+#include "rknpu_clk.h"
 
 /* ------------------------------------------------------------ the SoCs */
 
@@ -71,6 +72,15 @@ CruRd(
     )
 {
     return READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Cru + Off));
+}
+
+ULONG
+CruRdAt(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG Off
+    )
+{
+    return CruRd(Ctx, Off);
 }
 
 /*
@@ -154,6 +164,14 @@ NpuReadClocks(
     C->pll_hz = NpuPllHz(Ctx, C->dsu0_mux);
     if (C->pll_hz)
         C->dsu0_hz = C->pll_hz / (((C->cru_clksel >> 2) & 0x1F) + 1);
+    /* RK3588: CLKSEL_CON74 bit 0 takes the NPU off clk_npu_dsu0 and onto its
+     * PVTPLL (clock.c), whose own counter says how fast it is */
+    if (soc->Soc == RKNPU_SOC_RK3588 && (CruRd(Ctx, CRU_CLKSEL(74)) & RKNPU_CLK_CON74_BIT)) {
+        C->dsu0_mux = RKNPU_DSU0_MUX_PVTPLL;
+        C->pll_hz = NpuClkRingHz(Ctx);
+        C->dsu0_hz = C->pll_hz;
+    }
+    NpuClkInfo(Ctx, C);
     return TRUE;
 }
 

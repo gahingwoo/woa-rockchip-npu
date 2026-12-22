@@ -702,6 +702,20 @@ void charsiu_close(struct charsiu_device *dev)
 				(double)dev->late_us / (dev->wait_timed - dev->wait_slept) : 0.0,
 			dev->deferred, dev->cleaned_by_submit, dev->defer_full, dev->prepped_by_wait,
 			dev->uc_ops, dev->uc_us / 1e3, dev->async_n);
+	if (dev->index == 0 && env_long("CHARSIU_RKNPU_STATS", 0)) {
+		rknpu_info info;
+		unsigned got = 0;
+
+		memset(&info, 0, sizeof(info));
+		if (!rkx_ioctl(dev->x, IOCTL_RKNPU_GET_INFO, NULL, 0, &info, sizeof(info), &got) &&
+		    got >= sizeof(info) && info.clocks.dsu0_hz)
+			/* a driver before clock.c never changes it: the clock now is the clock then */
+			fprintf(stderr, "charsiu rknpu clock: NPU at %u MHz while working, at most %u MHz, "
+				"%u drops for heat\n",
+				(info.clocks.busy_hz ? info.clocks.busy_hz : info.clocks.dsu0_hz) / 1000000u,
+				(info.clocks.max_hz ? info.clocks.max_hz : info.clocks.dsu0_hz) / 1000000u,
+				info.clocks.hot_count);
+	}
 	if (env_long("CHARSIU_RKNPU_STATS", 0) && dev->qmax > 1)
 		fprintf(stderr, "charsiu rknpu dev %u queue: up to %u SUBMITs before a WAIT (CHARSIU_MCDM_QUEUE), "
 			"%lu went behind one still running, %lu at most at once\n", dev->index, dev->qmax,

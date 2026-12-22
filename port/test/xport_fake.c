@@ -497,6 +497,11 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 		i->flags = RKNPU_INFO_INTERRUPTS_CONNECTED | RKNPU_INFO_DOMAINS_ON;
 		i->core_count = ncores;
 		i->soc = soc;
+		if (soc == RKNPU_SOC_RK3588) {
+			i->clocks.dsu0_hz = 187500000;          /* idle now, 1 GHz ring while it worked */
+			i->clocks.busy_hz = 1004000000;
+			i->clocks.max_hz = 1000000000;
+		}
 		i->m3_version = RKNPU_M3_VERSION;
 		i->m4_version = RKNPU_M4_VERSION;
 		i->copy_arena_bytes = RKNPU_COPY_ARENA_BYTES;

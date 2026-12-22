@@ -104,7 +104,8 @@
 #define NPU_IOVA_FIRST_CHUNK    16u         /* nothing below 1 MiB: no buffer at IOVA 0 */
 #define NPU_PT_ENTRIES          1024u
 
-/* PMU and CRU, one page each, read only (see rknpu_clock_info). */
+/* PMU and CRU, one page each, read only (see rknpu_clock_info); clock.c
+ * maps the CRU once more to write CLKSEL_CON73 and 74. */
 #define CRU_CLKSEL(n)           (0x300u + (n) * 4u)
 #define CRU_GATE(n)             (0x800u + (n) * 4u)
 #define CRU_MODE_CON00          0x280u
@@ -301,6 +302,25 @@ typedef struct _JOB_RECORD {
     ULONG           FaultStatus;
 } JOB_RECORD;
 
+/* clock.c: 1 GHz while working, where the firmware offers it (RK3588) */
+typedef struct _NPU_CLK {
+    BOOLEAN         On;             /* the driver sets the clock */
+    volatile BOOLEAN Stopping;
+    PUCHAR          Cru;            /* writable */
+    PUCHAR          Grf;            /* the NPU GRF, read only in practice */
+    PUCHAR          Tsadc;          /* NULL: no temperature */
+    ULONG           Div;            /* clk_npu_dsu0's divider as the firmware left it */
+    ULONG           MidHz;          /* and the rate that gives */
+    ULONG           OfferHz;        /* _DSM function 2 */
+    volatile LONG   Idle;           /* the idle level is set and the timer off */
+    volatile LONG   Hot;
+    volatile LONG   HotCount;       /* times it went above 85 C */
+    volatile LONG   BusyHz;         /* last rate measured with the NPU in use */
+    volatile LONG64 LastUse;        /* KeQueryInterruptTime at the last job start */
+    KTIMER          Timer;
+    KDPC            Dpc;
+} NPU_CLK;
+
 typedef struct _DEVICE_CONTEXT {
 #ifndef RKNPU_MCDM
     WDFDEVICE       Device;
@@ -349,6 +369,8 @@ typedef struct _DEVICE_CONTEXT {
 
     /* M7 */
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
+
+    NPU_CLK         Clk;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 #ifndef RKNPU_MCDM
@@ -517,6 +539,18 @@ VOID NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Co
 BOOLEAN NpuMcdmJobStopLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 #endif
+
+/* clock.c */
+#define NPU_DSM_FN_RESET_CORE   1
+#define NPU_DSM_FN_MAX_CLOCK    2
+NTSTATUS NpuDsmCall(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Function, _In_ ULONG Arg, _Out_ ULONG *Ret);  /* m3.c */
+ULONG CruRdAt(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Off);        /* hw.c */
+VOID NpuClkStart(_In_ PDEVICE_CONTEXT Ctx);
+VOID NpuClkStop(_In_ PDEVICE_CONTEXT Ctx);
+VOID NpuClkUnmap(_In_ PDEVICE_CONTEXT Ctx);
+VOID NpuClkBusy(_In_ PDEVICE_CONTEXT Ctx);
+ULONG NpuClkRingHz(_In_ PDEVICE_CONTEXT Ctx);
+VOID NpuClkInfo(_In_ PDEVICE_CONTEXT Ctx, _Inout_ rknpu_clock_info *C);
 
 /* cache.asm (M6): data cache maintenance by VA to the point of coherency, then DSB SY */
 VOID RknpuDcClean(_In_ PVOID Va, _In_ SIZE_T Length);

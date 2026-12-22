@@ -137,7 +137,7 @@ NpuMcdmKeyOpenDevice(
 }
 
 /*
- * The _DSM core reset (m3.c NpuDsmReset) through dxgkrnl, which owns the
+ * The _DSM core reset (m3.c NpuDsmCall) through dxgkrnl, which owns the
  * device's stack: DxgkCbEvalAcpiMethod on the adapter itself. Not tried on
  * the board yet; M2 (TDR to ResetEngine) is where it matters.
  */
@@ -396,6 +396,7 @@ NmUnmapHardware(
 {
     DEVICE_CONTEXT *ctx = &A->Npu;
 
+    NpuClkUnmap(ctx);
     if (ctx->Cru) {
         MmUnmapIoSpace(ctx->Cru, PAGE_SIZE);
         ctx->Cru = NULL;
@@ -499,6 +500,19 @@ NmNpuTempDeciC(
     return (ULONG)nm_temp_deci_c(valid, mc);
 }
 
+/* The clock as the hardware has it now; the start's reading without one. */
+ULONG
+NmNpuHzNow(
+    _In_ NM_ADAPTER *A
+    )
+{
+    rknpu_clock_info c;
+
+    if (!A->Started || !NpuReadClocks(&A->Npu, &c) || c.dsu0_hz == 0)
+        return A->NpuHz;
+    return c.dsu0_hz;
+}
+
 static NTSTATUS APIENTRY
 NmStartDevice(
     IN_CONST_PVOID Context,
@@ -543,6 +557,10 @@ NmStartDevice(
     NmTsadcStart(a);
     a->Npu.InterruptsConnected = TRUE;
     a->Started = TRUE;
+    /* 1 GHz while working, if the firmware offers it (clock.c); needs Started
+     * for _DSM. dxgkrnl sends no job before this returns. */
+    NpuClkStart(&a->Npu);
+    NmLog(a, L"ClockOfferHz", a->Npu.Clk.OfferHz);
     NmPageStart(a);
     /* the "RK3576 NPU" counter sets, as rknpu.sys registers them (perf.c) */
     NpuPerfRegister(&a->Npu);
@@ -562,6 +580,7 @@ NmStopDevice(
     if (a->Started) {
         a->Npu.InterruptsConnected = FALSE;
         NpuM3D0Exit(&a->Npu);       /* a running job stopped, IOMMU paging off */
+        NpuClkStop(&a->Npu);
         a->Started = FALSE;
     }
     NpuPerfUnregister();
@@ -948,7 +967,7 @@ NmQuery3xCaps(
  * bytes for 24 (no MaxTransitionLatency) and 53 for 25, so at least those
  * are taken and at most what fits is written. 24's input is the physical
  * adapter in 31:16 and the node in 15:0; 25's the physical adapter.
- * The NPU clock is the firmware's (dsu0); the temperature is the TSADC's
+ * The NPU clock is what the CRU and the ring's counter say now; the temperature is the TSADC's
  * NPU channel (NmNpuTempDeciC); no fan or power.
  */
 #define NM_PERF_NODE_MIN        44u
@@ -990,9 +1009,11 @@ NmPerfData(
         if ((in >> 16) != 0 || (in & 0xFFFF) >= NM_NODES)
             return STATUS_INVALID_PARAMETER;
         RtlZeroMemory(&d, sizeof(d));
-        d.Frequency = A->NpuHz;
-        d.MaxFrequency = A->NpuHz;      /* this driver never changes it */
-        d.MaxFrequencyOC = A->NpuHz;
+        d.Frequency = NmNpuHzNow(A);
+        d.MaxFrequency = A->Npu.Clk.On ? A->Npu.Clk.OfferHz : A->NpuHz;
+        if (d.MaxFrequency < d.Frequency)
+            d.MaxFrequency = d.Frequency;       /* the ring can run a little over 1 GHz */
+        d.MaxFrequencyOC = d.MaxFrequency;
         return NmPerfOut(Info, &d, sizeof(d), NM_PERF_NODE_MIN);
     }
     case DXGKQAITYPE_ADAPTERPERFDATA: {

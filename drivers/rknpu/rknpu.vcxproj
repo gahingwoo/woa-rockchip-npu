@@ -88,6 +88,7 @@
   <ItemGroup>
     <ClCompile Include="driver.c" />
     <ClCompile Include="hw.c" />
+    <ClCompile Include="clock.c" />
     <ClCompile Include="m3.c" />
     <ClCompile Include="iommu.c" />
     <ClCompile Include="perf.c" />

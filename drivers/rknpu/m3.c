@@ -86,7 +86,6 @@
 static const GUID NpuDsmGuid =
     { 0x8599ea0d, 0x52b6, 0x41f1, { 0x99, 0x3a, 0xce, 0x31, 0x48, 0x72, 0x56, 0x6c } };
 #define NPU_DSM_REVISION        0
-#define NPU_DSM_FN_RESET_CORE   1
 
 #define FOURGIB                 0x100000000ull
 
@@ -522,11 +521,13 @@ NpuJobStop(
     return stopped;
 }
 
-/* _DSM (Npu.asl): Arg0 the UUID, Arg1 revision 0, Arg2 function 1, Arg3 Package () { core }. */
-static NTSTATUS
-NpuDsmReset(
+/* _DSM (Npu.asl): Arg0 the UUID, Arg1 revision 0, Arg2 the function, Arg3
+ * Package () { Arg }; the integer it returns. PASSIVE_LEVEL. */
+NTSTATUS
+NpuDsmCall(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ ULONG N,
+    _In_ ULONG Function,
+    _In_ ULONG Arg,
     _Out_ ULONG *Ret
     )
 {
@@ -549,12 +550,12 @@ NpuDsmReset(
     a = ACPI_METHOD_NEXT_ARGUMENT(a);
     ACPI_METHOD_SET_ARGUMENT_INTEGER(a, NPU_DSM_REVISION);
     a = ACPI_METHOD_NEXT_ARGUMENT(a);
-    ACPI_METHOD_SET_ARGUMENT_INTEGER(a, NPU_DSM_FN_RESET_CORE);
+    ACPI_METHOD_SET_ARGUMENT_INTEGER(a, Function);
     a = ACPI_METHOD_NEXT_ARGUMENT(a);
     a->Type = ACPI_METHOD_ARGUMENT_PACKAGE_EX;
     a->DataLength = (USHORT)ACPI_METHOD_ARGUMENT_LENGTH(sizeof(ULONG));
     inner = (PACPI_METHOD_ARGUMENT)a->Data;
-    ACPI_METHOD_SET_ARGUMENT_INTEGER(inner, N);
+    ACPI_METHOD_SET_ARGUMENT_INTEGER(inner, Arg);
     a = ACPI_METHOD_NEXT_ARGUMENT(a);
     in->Size = (ULONG)((PUCHAR)a - (PUCHAR)in->Argument);
 
@@ -595,7 +596,7 @@ NpuResetCore(
         NpuMmuDisableLocked(Ctx, N);
         NpuLockRelease(Ctx->BoLock);
     }
-    status = NpuDsmReset(Ctx, N, DsmRet);
+    status = NpuDsmCall(Ctx, NPU_DSM_FN_RESET_CORE, N, DsmRet);
     InterlockedIncrement(&core->Resets);
     if (NpuSafeToRead(Ctx)) {
         NpuIntLock(core);
@@ -1676,6 +1677,7 @@ NpuSubmit(
 #endif
     SUBMIT_STAMP(RKNPU_SP_BOOK);
 
+    NpuClkBusy(Ctx);
     NpuIntLock(core);
     j->InFlight = TRUE;
     j->T0 = KeQueryPerformanceCounter(NULL);
@@ -2278,6 +2280,7 @@ NpuMcdmJobStartLocked(
 #if defined(_M_ARM64)
     __dsb(_ARM64_BARRIER_SY);
 #endif
+    NpuClkBusy(Ctx);
     j->InFlight = TRUE;
     j->T0 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobStartLocked(Ctx, N, SubmitQpc);

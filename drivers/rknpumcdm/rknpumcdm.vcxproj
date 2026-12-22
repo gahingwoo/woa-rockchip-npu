@@ -84,6 +84,7 @@
     <ClCompile Include="escape.c" />
     <!-- the NPU core, shared with rknpu.sys -->
     <ClCompile Include="..\rknpu\hw.c" />
+    <ClCompile Include="..\rknpu\clock.c" />
     <ClCompile Include="..\rknpu\m3.c" />
     <ClCompile Include="..\rknpu\iommu.c" />
     <ClCompile Include="..\rknpu\perf.c" />

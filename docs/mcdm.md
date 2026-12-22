@@ -330,6 +330,24 @@ Send back `C:\mcdm\m3b`. If no Render arm is within 5%, the next thing
 to try is `PatchList` 0 (the table above): restart the device and run
 `-Arms mcdm-lean,mcdm-async`.
 
+## NPU clock
+
+RK3588 only, both drivers. If the firmware offers 1 GHz (setup, "NPU
+Clock"), the driver runs the NPU at 1 GHz while it works, at 187.5 MHz
+500 ms after the last job, and at 750 MHz above 85 C until it is below
+80 C. With an older firmware, or "750 MHz" in setup, the clock is left
+alone: 750 MHz.
+
+To hold 750 MHz without going into setup, set `NpuClock` to 0 and restart
+the device or Windows:
+
+```
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP3588\0\Device Parameters" /v NpuClock /t REG_DWORD /d 0 /f
+```
+
+`npu-bench.ps1` prints the clock it measured. The 1 GHz ring follows the
+voltage and the chip, so it reads a little above or below 1000 MHz.
+
 ## Speed of both drivers
 
 `npu-bench.ps1` prints one table for both drivers. Same files and prompt as

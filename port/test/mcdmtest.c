@@ -44,6 +44,7 @@
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 #include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
 #include "nmpage.h"         /* drivers/rknpumcdm: the paging node's work, run on the node */
+#include "../../drivers/rknpu/rknpu_clk.h"
 #include "nmtemp.h"         /* drivers/rknpumcdm: the TSADC code to a temperature */
 
 static int fails;
@@ -1266,8 +1267,34 @@ static void test_m3(void)
     CHECK(offsetof(rknpu_mcdm_status, render_us) == 56 && offsetof(rknpu_mcdm_status, sched_us) == 60);
 }
 
+/* ---- the NPU clock (rknpu_clk.h) ----------------------------------------- */
+
+static void test_clk(void)
+{
+    /* CPLL / 2 with other fields set, as CLKSEL_CON73 reads back */
+    unsigned int con73 = (1u << 7) | (1u << 2) | 0x3u, w, div = rknpu_clk_div(con73);
+
+    CHECK(div == 2 && rknpu_clk_idle_div(div) == 8);
+    CHECK(rknpu_clk_idle_div(8) == 32 && rknpu_clk_idle_div(32) == 32);
+    for (w = 1; w <= 32; w++) {
+        unsigned int v = RKNPU_CLK_CON73_DIV(w), now;
+
+        CHECK((v >> 16) == 0x7C && (v & 0xFFFFu & ~0x7Cu) == 0);       /* [6:2] and its mask only */
+        now = (con73 & ~(v >> 16)) | (v & (v >> 16));
+        CHECK(rknpu_clk_div(now) == w && (now & ~0x7Cu) == (con73 & ~0x7Cu));
+    }
+    CHECK(RKNPU_CLK_CON74_PVTPLL == 0x00010001u && RKNPU_CLK_CON74_DSU0 == 0x00010000u);
+
+    CHECK(!rknpu_clk_hot(0, 1, 84999) && rknpu_clk_hot(0, 1, 85000));
+    CHECK(rknpu_clk_hot(1, 1, 80000) && !rknpu_clk_hot(1, 1, 79999));
+    CHECK(rknpu_clk_hot(0, 0, 0) && rknpu_clk_hot(1, 0, 0));           /* no temperature: 750 MHz */
+    CHECK(rknpu_clk_ring_hz(1004) == 1004000000u && rknpu_clk_ring_hz(0xFFFFC000u) == 0);
+    CHECK(rknpu_clk_ring_hz(0xC000u | 1300u) == 1300000000u);
+}
+
 int main(void)
 {
+    test_clk();
     test_job();
     test_priv();
     test_status();
@@ -1280,6 +1307,6 @@ int main(void)
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;
     }
-    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue, the paging node, the temperature and M3's queue and stages OK\n");
+    printf("mcdmtest: the M1 job, Render to SubmitCommand, status, WAIT outcome, heaps, the M2 queue, the paging node, the temperature, the clock and M3's queue and stages OK\n");
     return 0;
 }

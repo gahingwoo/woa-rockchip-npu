@@ -180,6 +180,7 @@ NpuEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    NpuClkUnmap(ctx);
     if (ctx->Cru) {
         MmUnmapIoSpace(ctx->Cru, PAGE_SIZE);
         ctx->Cru = NULL;
@@ -282,6 +283,7 @@ NpuEvtD0EntryPostInterrupts(
 {
     UNREFERENCED_PARAMETER(PreviousState);
     GetContext(Device)->InterruptsConnected = TRUE;
+    NpuClkStart(GetContext(Device));
     return STATUS_SUCCESS;
 }
 
@@ -295,6 +297,7 @@ NpuEvtD0ExitPreInterrupts(
     UNREFERENCED_PARAMETER(TargetState);
     GetContext(Device)->InterruptsConnected = FALSE;
     NpuM3D0Exit(GetContext(Device));
+    NpuClkStop(GetContext(Device));
     return STATUS_SUCCESS;
 }
 
@@ -592,7 +595,7 @@ DriverEntry(
 
 /*
  * IOCTL_ACPI_EVAL_METHOD down the device's own stack, 2 s timeout: the
- * _DSM core reset (m3.c NpuDsmReset).
+ * _DSM core reset (m3.c NpuDsmCall).
  */
 NTSTATUS
 NpuOsEvalAcpi(

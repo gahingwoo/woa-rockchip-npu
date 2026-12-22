@@ -2141,7 +2141,7 @@ NmMcdmInfo(
         Info->engine_type[n] = A->CoreEngineType[n];
     }
     Info->node_perf_data = A->NodePerfData;
-    Info->npu_hz = A->NpuHz;
+    Info->npu_hz = NmNpuHzNow(A);
     for (n = 0; n < 4; n++) {
         Info->perf_asks[n] = (unsigned int)A->PerfAsks[n];
         Info->perf_status[n] = (unsigned int)A->PerfStatus[n];
@@ -2234,7 +2234,8 @@ NmCalibrateGpuClock(
     return STATUS_SUCCESS;
 }
 
-/* The NPU clock is the firmware's and never changes here. */
+/* Not offered: the NPU clock follows load and heat (clock.c), or is the
+ * firmware's. Device Parameters\NpuClock = 0 holds it at 750 MHz. */
 VOID APIENTRY
 NmSetStablePowerState(
     IN_CONST_HANDLE hAdapter,

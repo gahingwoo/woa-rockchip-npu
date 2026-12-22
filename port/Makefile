@@ -177,7 +177,8 @@ $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_esca
 $(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h $(TOP)/include/rknpu_mcdm.h \
                     $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_ioctl.h \
                     $(TOP)/drivers/rknpumcdm/nmpriv.h $(TOP)/drivers/rknpumcdm/nmqueue.h \
-                    $(TOP)/drivers/rknpumcdm/nmtemp.h $(TOP)/drivers/rknpumcdm/nmpage.h | $(B)/host
+                    $(TOP)/drivers/rknpumcdm/nmtemp.h $(TOP)/drivers/rknpumcdm/nmpage.h \
+                    $(TOP)/drivers/rknpu/rknpu_clk.h | $(B)/host
 	$(CC) $(HCFLAGS) -I$(TOP)/drivers/rknpumcdm -pedantic -fsanitize=address,undefined -o $@ test/mcdmtest.c
 
 # compat/cpu_topo.h under charsiu's own cluster reader (src/sched.h)

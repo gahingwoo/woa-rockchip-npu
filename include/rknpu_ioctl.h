@@ -269,8 +269,11 @@ typedef struct rknpu_core_info {
  *                 (1 = gated)
  *   pll_hz        the PLL dsu0 runs from (RK3576 GPLL only; RK3588 GPLL,
  *                 CPLL, AUPLL or NPLL), 0 if another
- *   dsu0_hz       pll_hz / (div + 1), 0 if pll_hz is
+ *   dsu0_hz       pll_hz / (div + 1), 0 if pll_hz is. RK3588 on its PVTPLL
+ *                 (CLKSEL_CON74 bit 0): both are the ring's measured rate.
+ *                 This is the clock at that moment: an idle NPU is slower
  */
+#define RKNPU_DSU0_MUX_PVTPLL   8u
 typedef struct rknpu_clock_info {
     unsigned int pmu_status;
     unsigned int pmu_repair;
@@ -279,8 +282,12 @@ typedef struct rknpu_clock_info {
     unsigned int cru_gate[5];
     unsigned int pll_hz;
     unsigned int dsu0_hz;
-    unsigned int dsu0_mux;              /* cru_clksel's mux field */
-    unsigned int reserved[4];
+    unsigned int dsu0_mux;              /* cru_clksel's mux field, or RKNPU_DSU0_MUX_PVTPLL */
+    /* 0 from a driver before clock.c */
+    unsigned int busy_hz;               /* the rate last measured with a job running, 0 before the first */
+    unsigned int max_hz;                /* the most the firmware offers */
+    unsigned int hot_count;             /* times the NPU went above 85 C and back to 750 MHz */
+    unsigned int reserved[1];
 } rknpu_clock_info;
 
 typedef struct rknpu_info {

@@ -236,6 +236,7 @@ struct _NM_ADAPTER {
 
 /* adapter.c */
 ULONG NmNpuTempDeciC(_In_ NM_ADAPTER *A);
+ULONG NmNpuHzNow(_In_ NM_ADAPTER *A);
 VOID NmLog(_In_opt_ NM_ADAPTER *A, _In_ PCWSTR Name, _In_ ULONG Value);
 NTSTATUS NmSync(_In_ NM_ADAPTER *A, _In_ PKSYNCHRONIZE_ROUTINE Routine, _In_ PVOID Context);
 

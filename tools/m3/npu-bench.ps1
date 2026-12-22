@@ -21,9 +21,11 @@
 #   no-pin     SDOT, not pinned
 #   wide       MCDM only: CHARSIU_MCDM_WIDE_READ=1
 #
-# The table: median tok/s for prompt and decode with the lowest and highest
-# rep, decode ms a token, the CPU's share of a decode call in us, and (MCDM)
-# the driver's part of a D3DKMTRender in us. "vs" lines call a difference
+# The table: the NPU clock in MHz while it worked, as the driver measured it
+# (a * marks a run in which it dropped for heat; - is a build that does not
+# say), median tok/s for prompt and decode with the lowest and highest rep,
+# decode ms a token, the CPU's share of a decode call in us, and (MCDM) the
+# driver's part of a D3DKMTRender in us. "vs" lines call a difference
 # only when the two ranges do not overlap. Results go to Out\results.csv,
 # so a KMDF run and an MCDM run with the same -Out compare too.
 #
@@ -142,12 +144,14 @@ function Bench([string]$drv) {
     if (-not $list.Count) { return }
     Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens"
     $exact = @{}
+    $script:Hot = 0.0       # the driver counts drops since its start
     foreach ($arm in $list) {
         $r = Run 'charsiu_ppl.exe' @($Model, $Corpus, '-n', '64') (Env-Of $drv $arm) (Join-Path $Log "ppl-$drv-$arm.txt")
         $h = [regex]::Matches($r.Text, 'logits fnv64 ([0-9a-f]{16})')
         $hv = if ($h.Count) { $h[$h.Count - 1].Groups[1].Value } else { 'none' }
         $c = [regex]::Matches($r.Text, 'charsiu: rk3588 NPU: (\d+) calls.* (\d+) refused to the CPU')
         $npu = $c.Count -and [int]$c[$c.Count - 1].Groups[1].Value -gt 0 -and [int]$c[$c.Count - 1].Groups[2].Value -eq 0
+        $script:Hot = Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat'
         $exact[$arm] = ($r.Code -eq 0 -and $hv -eq $Want -and $npu)
         if (-not $exact[$arm]) { Say "  $arm FAIL: exit $($r.Code), fnv64 $hv, on the NPU: $([bool]$npu)" }
     }
@@ -157,6 +161,8 @@ function Bench([string]$drv) {
         if ($i % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($arm in $order) {
             $r = Run 'charsiu_run.exe' @($Model, '-f', $Prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') (Env-Of $drv $arm) (Join-Path $Log "run-$drv-$arm-$i.txt")
+            $hot0 = $script:Hot
+            $script:Hot = Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat'
             $body = ("$($r.Stdout)" -split "`n" | Where-Object { $_ -notmatch 'tok/s|^\[' }) -join "`n"
             $md5 = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-', '').Substring(0, 8)
             # the driver's part of a Render, averaged over the three devices
@@ -169,12 +175,20 @@ function Bench([string]$drv) {
                 gen = F (Last $r.Text 'gen \d+ tok in \d+ ms, ([0-9.]+) tok/s') '0.##'
                 cpu_us = F (Last $r.Text 'CPU share of decode calls.* ([0-9.]+) us a call') '0.#'
                 render_us = F $(if ($rm.Count) { $rs / $rm.Count } else { 0.0 }) '0.#'
+                mhz = F (Last $r.Text 'charsiu rknpu clock: NPU at (\d+) MHz') '0'
+                hot = F ((Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat') - $hot0) '0'
                 sdot = [int]($r.Text -match 'CPU share of decode calls [^\n]*[^o] SDOT\)')
                 pinned = [int]($r.Text -match 'on the fast ones')
             }
             if ((Num $row.gen) -le 0) { Say "  $arm rep ${i}: no speed line, exit $($r.Code) (run-$drv-$arm-$i.txt)" }
             $rows += $row
         }
+    }
+    # a results.csv from a build without the clock columns: add them, empty
+    if ((Test-Path $Csv) -and (Get-Content $Csv -TotalCount 1) -notmatch '"mhz"') {
+        $old = @(Import-Csv $Csv | Select-Object stamp, driver, arm, rep, rc, exact, md5, prompt, gen, cpu_us, render_us, mhz, hot, sdot, pinned)
+        $old | ForEach-Object { $_.mhz = '0'; $_.hot = '0' }
+        $old | Export-Csv -NoTypeInformation -Encoding ASCII -Path $Csv
     }
     $rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Path $Csv
     $t = @($rows | ForEach-Object { $_.md5 } | Sort-Object -Unique)
@@ -224,7 +238,7 @@ foreach ($d in 'kmdf', 'mcdm') {
         $g = @($g | Where-Object { $_.stamp -eq $last -and $_.rc -eq '0' -and (Num $_.gen) -gt 0 })
         if (-not $g.Count) { continue }
         $col = @{}
-        foreach ($c in 'prompt', 'gen', 'cpu_us', 'render_us') {
+        foreach ($c in 'prompt', 'gen', 'cpu_us', 'render_us', 'mhz', 'hot') {
             $v = @($g | ForEach-Object { Num $_.$c } | Sort-Object)
             $col[$c] = @($v[[int][Math]::Floor(($v.Count - 1) / 2)], $v[0], $v[-1])
         }
@@ -232,12 +246,13 @@ foreach ($d in 'kmdf', 'mcdm') {
     }
 }
 Say ''
-Say ('{0,-5} {1,-8} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text')
+Say ('{0,-5} {1,-8} {8,5} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text', 'MHz')
 foreach ($k in $sum.Keys) {
     $s = $sum[$k]; $p = $s.c['prompt']; $g = $s.c['gen']
-    Say ('{0,-5} {1,-8} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f $s.d, $s.arm,
+    $mhz = if ($s.c['mhz'][0] -gt 0) { "$(F $s.c['mhz'][0] '0')$(if ($s.c['hot'][2] -gt 0) { '*' })" } else { '-' }
+    Say ('{0,-5} {1,-8} {8,5} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f $s.d, $s.arm,
         "$(F $p[0] '0.0') ($(F $p[1] '0.0')..$(F $p[2] '0.0'))", "$(F $g[0] '0.00') ($(F $g[1] '0.00')..$(F $g[2] '0.00'))",
-        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)")
+        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)", $mhz)
 }
 function Versus([string]$a, [string]$b) {
     if (-not $sum.Contains($a) -or -not $sum.Contains($b)) { return }
