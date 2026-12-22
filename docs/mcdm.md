@@ -2,10 +2,10 @@
 
 Status: board-tested on the TaishanPi 4M (2026-12-16): burn exact on 3
 cores, Task Manager NPU graphs, per-engine TDR recovery, and charsiu's
-day-one exact over MCDM on 3 cores and on 1. Prompt is about as fast as
-KMDF, decode was about half as fast on 2026-12-17 (8.5 against 16.7 tok/s,
-Qwen3-0.6B-Q4_0). The decode fix (`CHARSIU_MCDM_REWAIT`, below) is built by
-CI and **not board-tested**.
+day-one exact over MCDM on 3 cores and on 1. With the `CHARSIU_MCDM_REWAIT`
+fix (2026-12-17, Qwen3-0.6B-Q4_0, medians of 3) prompt was 247.6 against
+176.2 tok/s with KMDF, and decode 17.8 against 19.5. Speed work since then
+is **not board-tested**: "Speed of both drivers" below measures it.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only
 (MCDM) adapter. That is what Task Manager and DXCore list. It replaces
@@ -270,6 +270,7 @@ overrides it.
 | `CHARSIU_MCDM_ALIST` | `all` | | `status`: a Render lists only the status ring's heap |
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
+| `CHARSIU_MCDM_WIDE_READ` | 0 | | 1: the driver reads a job's streams from the write-combined heap 32 bytes a load instead of 8. Not board-tested |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
@@ -328,6 +329,29 @@ PASS:
 Send back `C:\mcdm\m3b`. If no Render arm is within 5%, the next thing
 to try is `PatchList` 0 (the table above): restart the device and run
 `-Arms mcdm-lean,mcdm-async`.
+
+## Speed of both drivers
+
+`npu-bench.ps1` prints one table for both drivers. Same files and prompt as
+the M3 test, administrator PowerShell, Task Manager and charsiu closed:
+
+```
+cd C:\mcdm
+.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Both -Out C:\mcdm\bench
+```
+
+It ends on the MCDM driver. If it stops because Windows wants a restart,
+restart, switch with `npu-driver.ps1`, then run it without `-Both` once on
+each driver with the same `-Out`. Every row must say `True` (the logits are
+exact). Send back `C:\mcdm\bench`.
+
+The arm `before` turns off what this build adds on Windows, for both
+drivers:
+
+| Variable | Default | 0 means |
+|---|---|---|
+| `CHARSIU_NPU3588_CPU_SDOT`, `CHARSIU_CPU_SDOT` | 1 | the CPU's share of a decode call without the SDOT instructions |
+| `CHARSIU_WIN_SYSFS` | 1 | charsiu does not see which cores are fast and pins nothing |
 
 ## One process at a time, and GpuMmu
 

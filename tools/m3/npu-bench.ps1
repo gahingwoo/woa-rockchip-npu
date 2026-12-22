@@ -1,0 +1,265 @@
+# npu-bench.ps1 - one short, comparable speed table for the RK3588 NPU
+# drivers: rknpu.sys (KMDF) and rknpumcdm.sys (MCDM)
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Both
+#
+# Without -Both it measures the driver that is bound now. With -Both it
+# switches to KMDF, measures, switches to MCDM (the default driver, so the
+# board is left as it was) and measures again; npu-driver.ps1 does the
+# switching and must be beside this file. Run as administrator, with Task
+# Manager and every charsiu closed.
+#
+# Each arm: the logits hash must be 9363d6e93c06e3ac on the NPU with no call
+# refused, then -Reps runs of the same prompt and -Tokens tokens. The arms
+# of one driver are interleaved and their order is reversed every other
+# round. Then one run with charsiu's own profile (not timed).
+#
+#   now        charsiu as it ships in this build
+#   before     SDOT off and no CPU pinning: what every build up to
+#              woa-rockchip-npu f5ba712 did on Windows (the control)
+#   no-sdot    pinned, SDOT off
+#   no-pin     SDOT, not pinned
+#   wide       MCDM only: CHARSIU_MCDM_WIDE_READ=1
+#
+# The table: median tok/s for prompt and decode with the lowest and highest
+# rep, decode ms a token, the CPU's share of a decode call in us, and (MCDM)
+# the driver's part of a D3DKMTRender in us. "vs" lines call a difference
+# only when the two ranges do not overlap. Results go to Out\results.csv,
+# so a KMDF run and an MCDM run with the same -Out compare too.
+#
+# Windows PowerShell 5.1 and PowerShell 7.
+#
+# Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+# SPDX-License-Identifier: GPL-2.0-only
+
+param(
+    [Parameter(Mandatory = $true)][string]$Model,
+    [string]$Corpus = '',
+    [int]$Reps = 5,
+    [int]$Tokens = 64,
+    [string]$Bin = '',
+    [string]$Out = '.\npu-bench',
+    [string[]]$Arms = @(),
+    [switch]$Both,
+    [string]$KmdfInf = 'C:\rknpu\rknpu\rknpu.inf',
+    [string]$McdmInf = 'C:\mcdm\rknpumcdm\rknpumcdm.inf',
+    # a test of this script without a board: do not ask Windows which driver is bound
+    [ValidateSet('', 'kmdf', 'mcdm')][string]$AssumeDriver = ''
+)
+
+$ErrorActionPreference = 'Continue'
+$Inv = [Globalization.CultureInfo]::InvariantCulture
+$Here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Bin) { $Bin = $Here }
+if (-not $Corpus) { $Corpus = Join-Path $Here 'long.txt' }
+$Bin = (Resolve-Path $Bin).Path
+$Want = '9363d6e93c06e3ac'
+$Dev = 'ACPI\RKCP3588\0'
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
+$Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$Log = Join-Path $Out "log-$Stamp"
+New-Item -ItemType Directory -Force -Path $Log | Out-Null
+$Csv = Join-Path $Out 'results.csv'
+
+function Say([string]$t) { $t | Tee-Object -FilePath (Join-Path $Log 'summary.txt') -Append | Out-Host }
+function Num([string]$s) { return [double]::Parse($s, $Inv) }
+function F([double]$v, [string]$fmt) { return $v.ToString($fmt, $Inv) }
+
+foreach ($f in $Model, $Corpus, (Join-Path $Bin 'charsiu_run.exe'), (Join-Path $Bin 'charsiu_ppl.exe')) {
+    if (-not (Test-Path $f)) { Say "STOP: $f is missing"; exit 1 }
+}
+$Model = (Resolve-Path $Model).Path
+$Corpus = (Resolve-Path $Corpus).Path
+$text = [IO.File]::ReadAllText($Corpus)
+$Prompt = Join-Path $Log 'prompt.txt'
+[IO.File]::WriteAllText($Prompt, $text.Substring(0, [Math]::Min(1200, $text.Length)))
+
+function Bound-Driver {
+    if ($AssumeDriver) { return $AssumeDriver }
+    $pd = Get-PnpDevice -InstanceId $Dev -ErrorAction SilentlyContinue
+    if (-not $pd -or "$($pd.Status)" -ne 'OK') { return '' }
+    $sp = Get-PnpDeviceProperty -InstanceId $Dev -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue
+    switch ("$($sp.Data)") { 'rknpu' { return 'kmdf' } 'rknpumcdm' { return 'mcdm' } default { return '' } }
+}
+
+$ArmEnv = @{
+    'now'     = @{}
+    'before'  = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0'; CHARSIU_WIN_SYSFS = '0' }
+    'no-sdot' = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0' }
+    'no-pin'  = @{ CHARSIU_WIN_SYSFS = '0' }
+    'wide'    = @{ CHARSIU_MCDM_WIDE_READ = '1' }
+}
+$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'wide')
+$Arms = @($Arms | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+foreach ($a in $Arms) { if ($ArmOrder -notcontains $a) { Say "STOP: no arm '$a' (one of $($ArmOrder -join ', '))"; exit 1 } }
+
+function Quote-Arg([string]$s) {
+    if ($s -ne '' -and $s -notmatch '[\s"]') { return $s }
+    return '"' + ($s -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Run([string]$exe, [string[]]$a, [hashtable]$envs, [string]$file) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $Bin $exe
+    $psi.Arguments = (@($a) | ForEach-Object { Quote-Arg $_ }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = $Log
+    foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'CHARSIU_*') { $psi.EnvironmentVariables.Remove($k) } }
+    foreach ($k in $envs.Keys) { $psi.EnvironmentVariables[$k] = $envs[$k] }
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    $p.WaitForExit()
+    $all = $so.Result + $se.Result
+    [IO.File]::WriteAllText($file, $all)
+    return [pscustomobject]@{ Code = $p.ExitCode; Text = $all; Stdout = $so.Result }
+}
+
+function Env-Of([string]$drv, [string]$arm) {
+    $e = @{
+        CHARSIU_KV16 = '0'; CHARSIU_ATTN_PV_FMA = '0'; CHARSIU_NPU3588_LATTN = '0'
+        CHARSIU_NPU_QUANT = '1'; CHARSIU_NPU_W4V = '0'; CHARSIU_NPU3588_W4 = '0'
+        CHARSIU_NPU = '1'; CHARSIU_NPU3588_CORES = '3'; CHARSIU_RKNPU_STATS = '1'
+        CHARSIU_NPU_TRANSPORT = $drv
+    }
+    foreach ($k in $ArmEnv[$arm].Keys) { $e[$k] = $ArmEnv[$arm][$k] }
+    return $e
+}
+
+# The last match's first group as a number, or 0.
+function Last([string]$t, [string]$re) {
+    $m = [regex]::Matches($t, $re)
+    if (-not $m.Count) { return 0.0 }
+    return Num $m[$m.Count - 1].Groups[1].Value
+}
+
+$script:Prof = @()
+function Bench([string]$drv) {
+    $list = @($ArmOrder | Where-Object { ($_ -ne 'wide' -or $drv -eq 'mcdm') -and (-not $Arms.Count -or $Arms -contains $_) })
+    if (-not $list.Count) { return }
+    Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens"
+    $exact = @{}
+    foreach ($arm in $list) {
+        $r = Run 'charsiu_ppl.exe' @($Model, $Corpus, '-n', '64') (Env-Of $drv $arm) (Join-Path $Log "ppl-$drv-$arm.txt")
+        $h = [regex]::Matches($r.Text, 'logits fnv64 ([0-9a-f]{16})')
+        $hv = if ($h.Count) { $h[$h.Count - 1].Groups[1].Value } else { 'none' }
+        $c = [regex]::Matches($r.Text, 'charsiu: rk3588 NPU: (\d+) calls.* (\d+) refused to the CPU')
+        $npu = $c.Count -and [int]$c[$c.Count - 1].Groups[1].Value -gt 0 -and [int]$c[$c.Count - 1].Groups[2].Value -eq 0
+        $exact[$arm] = ($r.Code -eq 0 -and $hv -eq $Want -and $npu)
+        if (-not $exact[$arm]) { Say "  $arm FAIL: exit $($r.Code), fnv64 $hv, on the NPU: $([bool]$npu)" }
+    }
+    $rows = @()
+    for ($i = 1; $i -le $Reps; $i++) {
+        $order = @($list)
+        if ($i % 2 -eq 0) { [array]::Reverse($order) }
+        foreach ($arm in $order) {
+            $r = Run 'charsiu_run.exe' @($Model, '-f', $Prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') (Env-Of $drv $arm) (Join-Path $Log "run-$drv-$arm-$i.txt")
+            $body = ("$($r.Stdout)" -split "`n" | Where-Object { $_ -notmatch 'tok/s|^\[' }) -join "`n"
+            $md5 = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($body))).Replace('-', '').Substring(0, 8)
+            # the driver's part of a Render, averaged over the three devices
+            $rm = [regex]::Matches($r.Text, 'rknpumcdm stages: [1-9]\d* jobs, .*?Render call [0-9.]+ \(driver ([0-9.]+)\)')
+            $rs = 0.0
+            foreach ($m in $rm) { $rs += Num $m.Groups[1].Value }
+            $row = [pscustomobject]@{
+                stamp = $Stamp; driver = $drv; arm = $arm; rep = $i; rc = $r.Code; exact = $exact[$arm]; md5 = $md5
+                prompt = F (Last $r.Text 'prompt \d+ tok in \d+ ms, ([0-9.]+) tok/s') '0.##'
+                gen = F (Last $r.Text 'gen \d+ tok in \d+ ms, ([0-9.]+) tok/s') '0.##'
+                cpu_us = F (Last $r.Text 'CPU share of decode calls.* ([0-9.]+) us a call') '0.#'
+                render_us = F $(if ($rm.Count) { $rs / $rm.Count } else { 0.0 }) '0.#'
+                sdot = [int]($r.Text -match 'CPU share of decode calls [^\n]*[^o] SDOT\)')
+                pinned = [int]($r.Text -match 'on the fast ones')
+            }
+            if ((Num $row.gen) -le 0) { Say "  $arm rep ${i}: no speed line, exit $($r.Code) (run-$drv-$arm-$i.txt)" }
+            $rows += $row
+        }
+    }
+    $rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Path $Csv
+    $t = @($rows | ForEach-Object { $_.md5 } | Sort-Object -Unique)
+    if ($t.Count -ne 1) { Say "  TEXT DIFFERS between runs: $($t -join ' ')" }
+    foreach ($arm in $list) {
+        $bad = @($rows | Where-Object { $_.arm -eq $arm -and (($arm -in 'now', 'wide') -and (-not $_.sdot -or -not $_.pinned)) })
+        if ($bad.Count) { Say "  ${arm}: SDOT or pinning is NOT on in $($bad.Count) run(s): see 'charsiu: CPUs' and 'CPU share' in run-$drv-$arm-1.txt" }
+        $e = Env-Of $drv $arm
+        $e['CHARSIU_NPU3588_PROF'] = '1'
+        $r = Run 'charsiu_run.exe' @($Model, '-f', $Prompt, '-n', "$Tokens", '--ignore-eos', '-c', '1024', '-t', '4') $e (Join-Path $Log "prof-$drv-$arm.txt")
+        $m = [regex]::Matches($r.Text, 'submit ([0-9.]+), wait ([0-9.]+), sums\+fini ([0-9.]+) \((\d+) calls\)')
+        if ($m.Count) {
+            $v = $m[$m.Count - 1].Groups
+            $script:Prof += "  $drv ${arm}: submit $($v[1].Value), wait $($v[2].Value), sums+fini $($v[3].Value)"
+        }
+    }
+}
+
+$sw = Join-Path $Here 'npu-driver.ps1'
+if ($Both) {
+    if (-not $AssumeDriver -and -not (Test-Path $sw)) { Say "STOP: -Both needs $sw"; exit 1 }
+    foreach ($d in 'kmdf', 'mcdm') {
+        if ($AssumeDriver) { $AssumeDriver = $d }
+        else {
+            & $sw -Use $d -KmdfInf $KmdfInf -McdmInf $McdmInf | Out-File (Join-Path $Log "switch-$d.txt")
+            if ((Bound-Driver) -ne $d) {
+                Say "STOP: the NPU is not on $d (switch-$d.txt). Restart Windows, run npu-driver.ps1 -Use $d, then this script without -Both"
+                exit 2
+            }
+        }
+        Bench $d
+    }
+} else {
+    $d = Bound-Driver
+    if (-not $d) { Say "STOP: no NPU driver is running on $Dev (npu-driver.ps1 -Use show)"; exit 1 }
+    Bench $d
+}
+
+# ---- the table: the newest run of each driver and arm
+$sum = [ordered]@{}
+$every = @(if (Test-Path $Csv) { Import-Csv $Csv })
+foreach ($d in 'kmdf', 'mcdm') {
+    foreach ($arm in $ArmOrder) {
+        $g = @($every | Where-Object { $_.driver -eq $d -and $_.arm -eq $arm })
+        if (-not $g.Count) { continue }
+        $last = @($g | Sort-Object stamp)[-1].stamp
+        $g = @($g | Where-Object { $_.stamp -eq $last -and $_.rc -eq '0' -and (Num $_.gen) -gt 0 })
+        if (-not $g.Count) { continue }
+        $col = @{}
+        foreach ($c in 'prompt', 'gen', 'cpu_us', 'render_us') {
+            $v = @($g | ForEach-Object { Num $_.$c } | Sort-Object)
+            $col[$c] = @($v[[int][Math]::Floor(($v.Count - 1) / 2)], $v[0], $v[-1])
+        }
+        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+') }
+    }
+}
+Say ''
+Say ('{0,-5} {1,-8} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text')
+foreach ($k in $sum.Keys) {
+    $s = $sum[$k]; $p = $s.c['prompt']; $g = $s.c['gen']
+    Say ('{0,-5} {1,-8} {2,-24} {3,-22} {4,8} {5,8} {6,9}  {7}' -f $s.d, $s.arm,
+        "$(F $p[0] '0.0') ($(F $p[1] '0.0')..$(F $p[2] '0.0'))", "$(F $g[0] '0.00') ($(F $g[1] '0.00')..$(F $g[2] '0.00'))",
+        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)")
+}
+function Versus([string]$a, [string]$b) {
+    if (-not $sum.Contains($a) -or -not $sum.Contains($b)) { return }
+    $o = @()
+    foreach ($c in 'prompt', 'gen') {
+        $x = $sum[$a].c[$c]; $y = $sum[$b].c[$c]
+        if ($y[0] -le 0) { continue }
+        $pc = 100.0 * ($x[0] - $y[0]) / $y[0]
+        $clear = $x[1] -gt $y[2] -or $x[2] -lt $y[1]
+        $o += "$(if ($c -eq 'gen') { 'decode' } else { $c }) $(F $pc '+0.0;-0.0;0.0')%$(if (-not $clear) { ' (ranges overlap)' })"
+    }
+    Say "  $a vs ${b}: $($o -join ', ')"
+}
+foreach ($d in 'kmdf', 'mcdm') { foreach ($arm in 'now', 'no-sdot', 'no-pin') { Versus "$d $arm" "$d before" } }
+Versus 'mcdm wide' 'mcdm now'
+Versus 'mcdm before' 'kmdf before'
+Versus 'mcdm now' 'kmdf now'
+if ($script:Prof.Count) {
+    Say "  charsiu's profile, us a decode call, one run each (see prof-*.txt):"
+    $script:Prof | ForEach-Object { Say $_ }
+}
+Say "logs: $Log"
+$fail = @($sum.Keys | Where-Object { $sum[$_].exact -ne 'True' })
+if ($fail.Count) { Say "NOT EXACT: $($fail -join ', ')"; exit 1 }
+exit 0
