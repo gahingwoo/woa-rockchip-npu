@@ -1,0 +1,11 @@
+# Settings of check.py for this repository.
+# In paths "*" also matches "/".
+
+# What LICENSE holds and the README has to name.
+licence = "GPL-2.0"
+no_dashes = true
+
+# The public author: any other address on a line with one of these names is
+# reported.
+owner_names = ["ga ?hing ?woo", "\\bwoo\\b"]
+emails = ["gahing@gahingwoo.com"]

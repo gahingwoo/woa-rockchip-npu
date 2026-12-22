@@ -1,0 +1,2 @@
+# Source files from before the check that have no licence line.
+# Made by check.py --write-baseline; only let it get shorter.
