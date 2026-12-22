@@ -4,6 +4,10 @@
   test_ep.py LIBRARY            the fake library (a simulated RK3588)
   test_ep.py LIBRARY --no-npu   the real one on a machine without the NPU: it
                                 must load, say so and stay out of the way
+  test_ep.py LIBRARY --board    the real one on a board: the groups that need
+                                no simulated fault
+  test_ep.py LIBRARY --bench    the time of one MatMulInteger, CPU and NPU, for
+                                a better min_macs
 
 Every result is compared bit for bit with numpy's own integer product and with
 ONNX Runtime's CPU provider where it has the types. Each group runs in a process of its own, because
@@ -16,6 +20,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 import numpy as np
 import onnxruntime as ort
@@ -44,11 +49,11 @@ def register():
     return [d for d in ort.get_ep_devices() if d.ep_name == EP]
 
 
-def session(model, npu, **opts):
+def session(model, npu, level="BASIC", **opts):
     so = ort.SessionOptions()
     so.log_severity_level = 3
     # basic: what a provider sees, and no CPU-only fusion on either side
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    so.graph_optimization_level = getattr(ort.GraphOptimizationLevel, "ORT_ENABLE_" + level)
     if not npu:
         return ort.InferenceSession(model, so, providers=["CPUExecutionProvider"])
     so.add_provider_for_devices(DEVICES[:1], {k: str(v) for k, v in opts.items()})
@@ -198,6 +203,10 @@ def group_network():
     s = stats()
     check("both layers on the NPU, each checked once", (s["nodes"], s["npu"], s["checked"], s["wrong"]) == (2, 2, 2, 0), s)
 
+    # ONNX Runtime's default: its own fusions come after the provider's choice
+    y = session(m, True, "ALL", min_macs=0).run(None, {"X": x})[0]
+    check("every optimisation on", np.allclose(y, want, rtol=1e-5, atol=1e-5) and stats()["nodes"] == 4, stats())
+
     # one session from four threads, a second session beside it
     other = session(m, True, min_macs=0)
     answers = []
@@ -268,6 +277,24 @@ def group_no_npu():
     check("the program still runs", session(m, False).run(None, {"X": x})[0].shape == (1, 4, 384))
 
 
+def group_bench():
+    print("  rows x K x N: CPU provider ms, NPU ms (medians of 20, verify off)")
+    for k, n in ((384, 384), (576, 1536), (1024, 1024), (2048, 2048), (1024, 8192)):
+        for rows in (1, 8, 32, 128, 512):
+            m, feeds, _ = matmul_integer(codes(np.uint8, (rows, k)), codes(np.int8, (k, n)), None, None)
+            ms = []
+            for npu in (False, True):
+                s_ = session(m, npu, **({"min_macs": 0, "verify": "off"} if npu else {}))
+                t = []
+                for _ in range(21):
+                    t0 = time.perf_counter()
+                    s_.run(None, feeds)
+                    t.append((time.perf_counter() - t0) * 1e3)
+                ms.append(sorted(t[1:])[10])
+            print(f"  {rows} x {k} x {n} = {rows * k * n / 1e6:.1f} M: {ms[0]:.3f}, {ms[1]:.3f}", flush=True)
+    check("on the NPU", not stats()["fallback"], stats())
+
+
 SIM = {"RKNPU_FAKE_SOC": "3588", "RKNPU_FAKE_REPORT": "1"}
 GROUPS = {
     "exact": SIM,
@@ -289,12 +316,19 @@ if __name__ == "__main__":
         print(f"  {stats()}" + (f", {len(no_cpu)} cases the CPU provider cannot run" if no_cpu else ""))
         sys.stdout.flush()
         sys.exit(1 if failed else 0)
-    names = ["no_npu"] if "--no-npu" in sys.argv else list(GROUPS)
+    if "--no-npu" in sys.argv:
+        names = ["no_npu"]
+    elif "--board" in sys.argv:
+        names = ["exact", "left_alone", "network", "policy"]
+    elif "--bench" in sys.argv:
+        names = ["bench"]
+    else:
+        names = list(GROUPS)
     print(f"onnxruntime {ort.__version__}, {LIB}")
     bad = []
     for g in names:
         print(f"{g}:", flush=True)
-        r = subprocess.run([sys.executable, __file__, LIB, "--group", g], env=os.environ | GROUPS[g], timeout=1200)
+        r = subprocess.run([sys.executable, __file__, LIB, "--group", g], env=os.environ | GROUPS.get(g, {}), timeout=1200)
         print(f"  {'PASS' if r.returncode == 0 else 'FAIL'} ({r.returncode})", flush=True)
         if r.returncode:
             bad.append(g)

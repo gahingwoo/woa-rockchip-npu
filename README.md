@@ -47,6 +47,7 @@ Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
 
 - [Use](docs/use.md): turn the NPU on, install the driver, run a model
 - [RK3588](docs/rk3588.md): the TaishanPi 4M, install and the first checks
+- [ONNX Runtime](docs/onnx.md): the RK3588 NPU for programs that use ONNX Runtime (work in progress, not run on a board)
 - [MCDM](docs/mcdm.md): the RK3588 NPU as a Windows compute adapter (26100 and later)
 - [charsiu on Windows](docs/charsiu.md): the commands, the installer, who
   may use the NPU
