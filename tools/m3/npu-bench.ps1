@@ -15,12 +15,11 @@
 # round. Then one run with charsiu's own profile (not timed).
 #
 #   now        charsiu as it ships in this build
-#   before     SDOT off and no CPU pinning: what every build up to
-#              woa-rockchip-npu f5ba712 did on Windows (the control)
+#   before     SDOT off, no CPU pinning, write-combined heaps: what every
+#              build up to woa-rockchip-npu f5ba712 did (the control)
 #   no-sdot    pinned, SDOT off
 #   no-pin     SDOT, not pinned
-#   wide       MCDM only: CHARSIU_MCDM_WIDE_READ=1
-#   cached     MCDM only: CHARSIU_MCDM_CACHED=1
+#   uncached   MCDM only: CHARSIU_MCDM_CACHED=0, write-combined heaps
 #
 # The table: "NPU MHz" is the NPU clock while it worked, as the driver
 # measured it (a * marks a run in which it dropped for heat; - is a build
@@ -30,8 +29,13 @@
 # core, measured before and after every run. A run where it moved by more than
 # 10 % or is below 75 % of full clock is marked and left out of the medians
 # ("!2": two left out; "!all": no run was clean, so all are used). "vs" lines call a difference
-# only when the two ranges do not overlap. Results go to Out\results.csv,
-# so a KMDF run and an MCDM run with the same -Out compare too.
+# only when the two ranges do not overlap, and never compare clean runs with
+# marked ones. Results go to Out\results.csv, so a KMDF run and an MCDM run
+# with the same -Out compare too.
+#
+# When the big cores are stuck below 75 % of full clock (at the start, or
+# after three such runs in a row) the script says so, prints what it has and
+# exits 3: restart Windows and run it again. -KeepGoing measures anyway.
 #
 # Windows PowerShell 5.1 and PowerShell 7.
 #
@@ -47,6 +51,7 @@ param(
     [string]$Out = '.\npu-bench',
     [string[]]$Arms = @(),
     [switch]$Both,
+    [switch]$KeepGoing,
     [string]$KmdfInf = 'C:\rknpu\rknpu\rknpu.inf',
     [string]$McdmInf = 'C:\mcdm\rknpumcdm\rknpumcdm.inf',
     # a test of this script without a board: do not ask Windows which driver is bound
@@ -91,14 +96,13 @@ function Bound-Driver {
 
 $ArmEnv = @{
     'now'     = @{}
-    'before'  = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0'; CHARSIU_WIN_SYSFS = '0' }
+    'before'  = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0'; CHARSIU_WIN_SYSFS = '0'; CHARSIU_MCDM_CACHED = '0' }
     'no-sdot' = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0' }
     'no-pin'  = @{ CHARSIU_WIN_SYSFS = '0' }
-    'wide'    = @{ CHARSIU_MCDM_WIDE_READ = '1' }
-    'cached'  = @{ CHARSIU_MCDM_CACHED = '1' }
+    'uncached' = @{ CHARSIU_MCDM_CACHED = '0' }
 }
-$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'wide', 'cached')
-$McdmOnly = @('wide', 'cached')
+$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'uncached')
+$McdmOnly = @('uncached')
 $Arms = @($Arms | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($a in $Arms) { if ($ArmOrder -notcontains $a) { Say "STOP: no arm '$a' (one of $($ArmOrder -join ', '))"; exit 1 } }
 
@@ -194,6 +198,18 @@ function Cpu-Bad([double]$a, [double]$b) {
     if ($a -le 0 -or $b -le 0) { return $false }
     return ([Math]::Abs($a - $b) -gt 0.1 * [Math]::Max($a, $b)) -or ($FullMhz -gt 0 -and [Math]::Min($a, $b) -lt 0.75 * $FullMhz)
 }
+function Cpu-Low([double]$m) { return $m -gt 0 -and $FullMhz -gt 0 -and $m -lt 0.75 * $FullMhz }
+# Are the big cores stuck at a low clock? Asked twice, 5 s apart.
+$script:Stuck = $false
+function Cpu-Stuck {
+    if ($KeepGoing -or -not (Cpu-Low (Cpu-Mhz))) { return $false }
+    Start-Sleep -Seconds 5
+    $m = Cpu-Mhz
+    if (-not (Cpu-Low $m)) { return $false }
+    $script:Stuck = $true
+    Say "STOP: the big cores are stuck at $m of $FullMhz MHz, so more runs would only be marked. Restart Windows and run this again (-KeepGoing measures anyway)"
+    return $true
+}
 # A column that older result files do not have.
 function Col($row, [string]$name) {
     $p = $row.PSObject.Properties[$name]
@@ -248,6 +264,8 @@ function Bench([string]$drv) {
     $list = @($ArmOrder | Where-Object { ($McdmOnly -notcontains $_ -or $drv -eq 'mcdm') -and (-not $Arms.Count -or $Arms -contains $_) })
     if (-not $list.Count) { return }
     Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens; big cores at $(Cpu-Mhz) of $FullMhz MHz"
+    if (Cpu-Stuck) { return }
+    $low = 0        # runs in a row at a low clock
     $exact = @{}
     $script:Hot = 0.0       # the driver counts drops since its start
     foreach ($arm in $list) {
@@ -261,7 +279,7 @@ function Bench([string]$drv) {
         if (-not $exact[$arm]) { Say "  $arm FAIL: exit $($r.Code), fnv64 $hv, on the NPU: $([bool]$npu)" }
     }
     $rows = @()
-    for ($i = 1; $i -le $Reps; $i++) {
+    :reps for ($i = 1; $i -le $Reps; $i++) {
         $order = @($list)
         if ($i % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($arm in $order) {
@@ -291,9 +309,14 @@ function Bench([string]$drv) {
                 cpu_bad = [int](Cpu-Bad $mhz0 $mhz1)
             }
             if ($row.cpu_bad) { Say "  $arm rep ${i}: the big cores ran at $mhz0 MHz before and $mhz1 MHz after (full $FullMhz): this run is marked" }
-            if ($arm -eq 'cached' -and $r.Text -notmatch 'heaps cached') { Say "  cached rep ${i}: cached heaps are NOT on (run-$drv-$arm-$i.txt says why)" }
+            if ($drv -eq 'mcdm' -and @('before', 'uncached') -notcontains $arm -and $r.Text -notmatch 'heaps cached') { Say "  $arm rep ${i}: cached heaps are NOT on (run-$drv-$arm-$i.txt says why)" }
             if ((Num $row.gen) -le 0) { Say "  $arm rep ${i}: no speed line, exit $($r.Code) (run-$drv-$arm-$i.txt)" }
             $rows += $row
+            if ((Cpu-Low $mhz0) -and (Cpu-Low $mhz1)) { $low++ } else { $low = 0 }
+            if ($low -ge 3) {
+                if (Cpu-Stuck) { break reps }
+                $low = 0
+            }
         }
     }
     # results of an older version of this script: give them the new columns
@@ -307,8 +330,9 @@ function Bench([string]$drv) {
     $rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Path $Csv
     $t = @($rows | ForEach-Object { $_.md5 } | Sort-Object -Unique)
     if ($t.Count -ne 1) { Say "  TEXT DIFFERS between runs: $($t -join ' ')" }
+    if ($script:Stuck) { return }
     foreach ($arm in $list) {
-        $bad = @($rows | Where-Object { $_.arm -eq $arm -and (($arm -in 'now', 'wide', 'cached') -and (-not $_.sdot -or -not $_.pinned)) })
+        $bad = @($rows | Where-Object { $_.arm -eq $arm -and (($arm -in 'now', 'uncached') -and (-not $_.sdot -or -not $_.pinned)) })
         if ($bad.Count) { Say "  ${arm}: SDOT or pinning is NOT on in $($bad.Count) run(s): see 'charsiu: CPUs' and 'CPU share' in run-$drv-$arm-1.txt" }
         $e = Env-Of $drv $arm
         $e['CHARSIU_NPU3588_PROF'] = '1'
@@ -365,7 +389,7 @@ foreach ($d in 'kmdf', 'mcdm') {
             $v = @($g | ForEach-Object { Col $_ $c } | Sort-Object)
             $col[$c] = @($v[[int][Math]::Floor(($v.Count - 1) / 2)], $v[0], $v[-1])
         }
-        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; cpumhz = $cpumhz; exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+') }
+        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; cpumhz = $cpumhz; marked = (-not $clean.Count); exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+') }
     }
 }
 Say ''
@@ -379,6 +403,10 @@ foreach ($k in $sum.Keys) {
 }
 function Versus([string]$a, [string]$b) {
     if (-not $sum.Contains($a) -or -not $sum.Contains($b)) { return }
+    if ($sum[$a].marked -ne $sum[$b].marked) {
+        Say "  $a vs ${b}: not compared, the CPU clocks differ ($($sum[$a].cpumhz) and $($sum[$b].cpumhz) MHz)"
+        return
+    }
     $o = @()
     foreach ($c in 'prompt', 'gen') {
         $x = $sum[$a].c[$c]; $y = $sum[$b].c[$c]
@@ -387,11 +415,10 @@ function Versus([string]$a, [string]$b) {
         $clear = $x[1] -gt $y[2] -or $x[2] -lt $y[1]
         $o += "$(if ($c -eq 'gen') { 'decode' } else { $c }) $(F $pc '+0.0;-0.0;0.0')%$(if (-not $clear) { ' (ranges overlap)' })"
     }
-    Say "  $a vs ${b}: $($o -join ', ')"
+    Say "  $a vs ${b}: $($o -join ', ')$(if ($sum[$a].marked) { ' (both only from marked runs)' })"
 }
 foreach ($d in 'kmdf', 'mcdm') { foreach ($arm in 'now', 'no-sdot', 'no-pin') { Versus "$d $arm" "$d before" } }
-Versus 'mcdm wide' 'mcdm now'
-Versus 'mcdm cached' 'mcdm now'
+Versus 'mcdm now' 'mcdm uncached'
 Versus 'mcdm before' 'kmdf before'
 Versus 'mcdm now' 'kmdf now'
 if ($script:Prof.Count) {
@@ -401,4 +428,5 @@ if ($script:Prof.Count) {
 Say "logs: $Log"
 $fail = @($sum.Keys | Where-Object { $sum[$_].exact -ne 'True' })
 if ($fail.Count) { Say "NOT EXACT: $($fail -join ', ')"; exit 1 }
+if ($script:Stuck) { Say 'STOPPED EARLY: the CPU clock was stuck; restart Windows and run this again'; exit 3 }
 exit 0
