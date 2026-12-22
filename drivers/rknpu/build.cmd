@@ -1,4 +1,5 @@
 @echo off
+rem SPDX-License-Identifier: GPL-2.0-only
 rem Build rknpu.sys for Windows on ARM64. Run from an EWDK build environment
 rem (LaunchBuildEnv.cmd) or a WDK Developer Command Prompt; builds natively on
 rem ARM64 Windows. See ..\..\docs\dev\testing.md.   Usage: build.cmd [Debug|Release]

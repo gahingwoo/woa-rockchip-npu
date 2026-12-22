@@ -8,3 +8,6 @@ tools/m3gen/build/
 
 # port/ (make win, host, linux-ref)
 port/build/
+
+# Python
+__pycache__/
