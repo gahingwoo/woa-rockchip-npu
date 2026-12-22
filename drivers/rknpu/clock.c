@@ -29,7 +29,9 @@
 #define NPU_CLK_OFFER_HZ        1000000000u
 
 #define NPU_GRF_PA              0xFD5A2000ull
-#define NPU_GRF_PVTPLL_STATUS   0x24u
+/* Where the vendor kernel counts the ring (npu_opp_table, rockchip,pvtm-offset).
+ * Not 0x24, which TF-A reads: that is NPU_GRF_NPUTOP_CON, and read 0 on the board. */
+#define NPU_GRF_PVTPLL_COUNT    0x50u
 #define NPU_GRF_GATE_CON        29u         /* PCLK_NPU_GRF: CLKGATE_CON29 bit 13 */
 #define NPU_GRF_GATE_BIT        0x2000u
 
@@ -81,7 +83,7 @@ NpuClkRingHz(
     if (!grf || !Ctx->Cru ||
         (READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Cru + CRU_GATE(NPU_GRF_GATE_CON))) & NPU_GRF_GATE_BIT))
         return 0;
-    return rknpu_clk_ring_hz(READ_REGISTER_ULONG((volatile ULONG *)(grf + NPU_GRF_PVTPLL_STATUS)));
+    return rknpu_clk_ring_hz(READ_REGISTER_ULONG((volatile ULONG *)(grf + NPU_GRF_PVTPLL_COUNT)));
 }
 
 /* Millidegrees of the TSADC's NPU channel. FALSE: no reading. */
@@ -231,8 +233,10 @@ NpuClkStart(
     Ctx->Clk.Cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = (LONGLONG)NPU_GRF_PA;
     Ctx->Clk.Grf = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (!Ctx->Clk.Cru || !Ctx->Clk.Grf || NpuClkRingHz(Ctx) == 0) {
-        RKNPU_LOG("clock: the 1 GHz ring does not read, left at %u Hz", c.dsu0_hz);
+    /* The firmware checked the ring before it made the offer, and it may count
+     * only with the NPU on it: a 0 here is for the log, not a refusal. */
+    if (!Ctx->Clk.Cru || !Ctx->Clk.Grf) {
+        RKNPU_LOG("clock: no mapping for the 1 GHz ring, left at %u Hz", c.dsu0_hz);
         NpuClkUnmap(Ctx);
         return;
     }

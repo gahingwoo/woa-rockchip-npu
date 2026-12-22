@@ -58,7 +58,7 @@ static __inline unsigned int rknpu_clk_idle_div(unsigned int div)
     return div * 4u > 32u ? 32u : div * 4u;
 }
 
-/* NPU GRF PVTPLL_STATUS: the ring counted over 24 cycles of 24 MHz, so MHz. */
+/* NPU GRF + 0x50: the ring counted over 24 cycles of 24 MHz, so MHz. */
 static __inline unsigned int rknpu_clk_ring_hz(unsigned int status)
 {
     return (status & 0x3FFFu) * 1000000u;
