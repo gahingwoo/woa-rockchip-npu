@@ -123,7 +123,7 @@ ClkDpc(
     LONG64 last;
     ULONG hz;
     long mc;
-    int hot;
+    int hot, valid;
 
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
@@ -131,7 +131,8 @@ ClkDpc(
     if (!ctx || ctx->Clk.Stopping || !ctx->Clk.On)
         return;
 
-    hot = rknpu_clk_hot(ctx->Clk.Hot != 0, ClkTemp(ctx, &mc), mc);
+    valid = ClkTemp(ctx, &mc);          /* before mc is an argument */
+    hot = rknpu_clk_hot(ctx->Clk.Hot != 0, valid, mc);
     if (InterlockedExchange(&ctx->Clk.Hot, hot) != hot && hot)
         InterlockedIncrement(&ctx->Clk.HotCount);
 
