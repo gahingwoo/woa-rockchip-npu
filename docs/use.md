@@ -13,7 +13,7 @@ but has only run in CI; the steps below are the ones run on the board.
 ## What you need
 
 - edk2-rk3576 firmware newer than 0.4.1 (its
-  [`ci` build](https://edk2.gahingwoo.com/flash.html#the-rolling-ci-build)
+  [`ci` build](https://edk2-rk3576.gahingwoo.com/flash.html#the-rolling-ci-build)
   until the next release).
 - From one CI run of this repository: the `rknpu-m7-arm64` artifact (driver,
   `rknputest.exe`, `signer.cer`, `rknpu-reinstall.ps1`,

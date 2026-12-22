@@ -6,7 +6,7 @@ Windows 本身用 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/blob/
 
 ## 需要准备
 
-- 0.4.1 之后的 edk2-rk3576 固件（下一个正式版发布前用它的 [`ci` 构建](https://edk2.gahingwoo.com/zh-CN/flash.html#滚动的-ci-构建)）。
+- 0.4.1 之后的 edk2-rk3576 固件（下一个正式版发布前用它的 [`ci` 构建](https://edk2-rk3576.gahingwoo.com/flash.zh-CN.html#滚动的-ci-构建)）。
 - 本仓库同一次 CI 运行的两个产物：`rknpu-m7-arm64`（驱动、`rknputest.exe`、`signer.cer`、`rknpu-reinstall.ps1`、`rknpu-perfcounters.ps1`）和 `charsiu-m7-arm64`（`charsiu_run.exe` 和基准测试脚本）。
 - 一个模型。跑过的是 unsloth 的 `Llama-3.2-1B-Instruct-Q8_0.gguf`（sha256 `3f87a880...`，约 1.3 GB）。C 盘空间不多，可以放在 U 盘或另一个分区上。
 - SoC 上装风扇（见"已知问题"）。
