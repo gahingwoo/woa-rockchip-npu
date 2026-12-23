@@ -110,7 +110,8 @@ typedef struct _NM_ALLOCATION {
     SIZE_T Size;
     ULONG Flags;            /* RKNPU_MCDM_ALLOC_* */
     ULONG Iova;             /* heaps: reserved at creation, 0 otherwise */
-    NM_DEVICE *Device;      /* the device that opened it first */
+    NM_DEVICE *Device;      /* the device that opened it first, until it closes it */
+    ULONG Opens;            /* how often that device has it open (BoLock) */
     PMDL Mdl;               /* while mapped: VidMm's pages (a partial MDL), mapped at Bo.Kva */
     ULONG MappedPages;
     NPU_BO Bo;

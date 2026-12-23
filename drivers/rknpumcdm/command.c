@@ -603,10 +603,15 @@ NmOpenAllocation(
     for (i = 0; i < Arg->NumAllocations; i++) {
         NM_ALLOCATION *al = NmAllocFromHandle(a, Arg->pOpenAllocation[i].hAllocation);
 
-        if (al != NULL && al->Device == NULL) {
+        if (al != NULL) {
             NpuLockAcquire(a->Npu.BoLock);
-            al->Device = dev;
-            al->Bo.Owner = (NPU_OWNER)dev;
+            if (al->Device == NULL) {
+                al->Device = dev;
+                al->Bo.Owner = (NPU_OWNER)dev;
+                al->Opens = 0;
+            }
+            if (al->Device == dev)
+                al->Opens++;
             NpuLockRelease(a->Npu.BoLock);
         }
         Arg->pOpenAllocation[i].hDeviceSpecificAllocation = al;
@@ -620,8 +625,24 @@ NmCloseAllocation(
     const DXGKARG_CLOSEALLOCATION *Arg
     )
 {
-    UNREFERENCED_PARAMETER(hDevice);
-    UNREFERENCED_PARAMETER(Arg);
+    NM_DEVICE *dev = (NM_DEVICE *)hDevice;
+    NM_ADAPTER *a = dev->Adapter;
+    UINT i;
+
+    /* A shared heap outlives its first device. The next device may get that
+     * one's address, and must not own the heap by it. */
+    for (i = 0; i < Arg->NumAllocations; i++) {
+        NM_ALLOCATION *al = (NM_ALLOCATION *)Arg->pOpenHandleList[i];
+
+        if (al == NULL)
+            continue;
+        NpuLockAcquire(a->Npu.BoLock);
+        if (al->Device == dev && --al->Opens == 0) {
+            al->Device = NULL;
+            al->Bo.Owner = NULL;
+        }
+        NpuLockRelease(a->Npu.BoLock);
+    }
     return STATUS_SUCCESS;
 }
 
