@@ -2509,8 +2509,9 @@ NpuMcdmResetCore(
 /*
  * The adapter leaves D0 and comes back without a stop and a start (sleep,
  * hibernation, fast startup). The firmware then sets the NPU up again with
- * its IOMMUs off, and MmuReady would still say on. rknpu.sys does the same
- * at D0 exit and entry. PASSIVE_LEVEL.
+ * its IOMMUs off, and MmuReady would still say on; the ring's length and the
+ * memories' read margin for 1 GHz are the firmware's too. rknpu.sys does the
+ * same at D0 exit and entry. PASSIVE_LEVEL.
  */
 VOID
 NpuMcdmPowerDown(
@@ -2520,6 +2521,7 @@ NpuMcdmPowerDown(
     NpuLockAcquire(Ctx->JobLock);
     Ctx->InterruptsConnected = FALSE;       /* SUBMIT and render refuse */
     NpuM3D0Exit(Ctx);                       /* a running job stopped, paging off */
+    NpuClkStop(Ctx);                        /* the clock as the firmware left it */
     NpuLockRelease(Ctx->JobLock);
 }
 
@@ -2541,6 +2543,7 @@ NpuMcdmPowerUp(
         for (n = 0; Ctx->Mmu.On && n < NpuCores(Ctx); n++)
             (VOID)NpuMmuEnsureLocked(Ctx, n);
         NpuLockRelease(Ctx->BoLock);
+        NpuClkStart(Ctx);                   /* 1 GHz again, prepared from the start */
         Ctx->InterruptsConnected = TRUE;
     }
     NpuLockRelease(Ctx->JobLock);

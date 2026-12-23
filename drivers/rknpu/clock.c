@@ -321,11 +321,23 @@ NpuClkStart(
     if (!NpuReadClocks(Ctx, &c) || c.dsu0_mux >= NPU_PLL_MUXES || c.dsu0_hz == 0)
         return;                         /* not the state Npu.c leaves */
 
-    NpuClkUnmap(Ctx);                   /* from an earlier D0 */
-    pa.QuadPart = (LONGLONG)Ctx->Soc->CruPa;
-    Ctx->Clk.Cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    pa.QuadPart = (LONGLONG)NPU_GRF_PA;
-    Ctx->Clk.Grf = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    /* From an earlier D0 the CRU and GRF pages stay as they are: a clock query
+     * (rknpumcdm: dxgkrnl's, at any time) may be reading the ring through
+     * them. Only the timer read the TSADC, and it is stopped. */
+    if (Ctx->Clk.Tsadc) {
+        PUCHAR p = Ctx->Clk.Tsadc;
+
+        Ctx->Clk.Tsadc = NULL;
+        MmUnmapIoSpace(p, PAGE_SIZE);
+    }
+    if (!Ctx->Clk.Cru) {
+        pa.QuadPart = (LONGLONG)Ctx->Soc->CruPa;
+        Ctx->Clk.Cru = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (!Ctx->Clk.Grf) {
+        pa.QuadPart = (LONGLONG)NPU_GRF_PA;
+        Ctx->Clk.Grf = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
     /* The firmware checked the ring before it made the offer, and it may count
      * only with the NPU on it: a 0 here is for the log, not a refusal. */
     if (!Ctx->Clk.Cru || !Ctx->Clk.Grf) {
