@@ -448,6 +448,22 @@ NpuOwnerIsAdmin(
     return Owner != NULL && GetFileContext(Owner)->Admin;
 }
 
+BOOLEAN
+NpuOwnerIsClosed(
+    _In_opt_ NPU_OWNER Owner
+    )
+{
+    return Owner == NULL || GetFileContext(Owner)->Closed;
+}
+
+VOID
+NpuOwnerClose(
+    _In_ NPU_OWNER Owner
+    )
+{
+    GetFileContext(Owner)->Closed = TRUE;
+}
+
 /*
  * Which SoC: the hardware ID the firmware's SSDT gave the device. The
  * interrupt objects are made in device add, before the resources are seen,

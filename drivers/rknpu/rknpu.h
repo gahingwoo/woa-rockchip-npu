@@ -396,6 +396,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(INTERRUPT_CONTEXT, GetInterruptContext)
 
 typedef struct _FILE_CONTEXT {
     BOOLEAN         Admin;          /* who opened the handle (driver.c NpuEvtFileCreate) */
+    BOOLEAN         Closed;         /* NpuM3FileCleanup ran (JobLock and BoLock) */
 } FILE_CONTEXT, *PFILE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext)
@@ -502,6 +503,9 @@ NTSTATUS NpuOsEvalAcpi(_In_ PDEVICE_CONTEXT Ctx, _In_reads_bytes_(InLen) PVOID I
 /* m3.c */
 /* driver.c or rknpumcdm/escape.c: opened by an administrator, SYSTEM or the kernel */
 BOOLEAN NpuOwnerIsAdmin(_In_opt_ NPU_OWNER Owner);
+/* its cleanup has run: nothing more is entered for it (JobLock or BoLock held) */
+BOOLEAN NpuOwnerIsClosed(_In_opt_ NPU_OWNER Owner);
+VOID NpuOwnerClose(_In_ NPU_OWNER Owner);
 NTSTATUS NpuMapNotifyStart(VOID);       /* DriverEntry; the driver does not load without it */
 VOID NpuMapNotifyStop(VOID);            /* unload */
 NTSTATUS NpuM3DeviceInit(_In_ PDEVICE_CONTEXT Ctx);

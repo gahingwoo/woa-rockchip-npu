@@ -60,6 +60,23 @@ NpuOwnerIsAdmin(
     return Owner != NULL && ((NM_DEVICE *)Owner)->Admin;
 }
 
+/* dxgkrnl destroys a device once no escape of it is left. */
+BOOLEAN
+NpuOwnerIsClosed(
+    _In_opt_ NPU_OWNER Owner
+    )
+{
+    return Owner == NULL;
+}
+
+VOID
+NpuOwnerClose(
+    _In_ NPU_OWNER Owner
+    )
+{
+    UNREFERENCED_PARAMETER(Owner);
+}
+
 /* One IOCTL with its buffers set up: M2, then the caller-context codes,
  * then the rest of M3; anything else is STATUS_INVALID_DEVICE_REQUEST. */
 static NTSTATUS

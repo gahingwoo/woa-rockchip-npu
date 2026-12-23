@@ -1317,6 +1317,15 @@ NpuBoCreate(
     bo->Owner = NpuReqOwner(Request);
 
     NpuLockAcquire(Ctx->BoLock);
+    /* another thread's request can outlive the last handle: a buffer entered
+     * after the cleanup would never go, and a later handle at the same
+     * address would own it */
+    if (NpuOwnerIsClosed(bo->Owner)) {
+        Ctx->BoBytes -= size;
+        NpuLockRelease(Ctx->BoLock);
+        BoDestroy(bo);
+        return STATUS_FILE_CLOSED;
+    }
     if (Ctx->Mmu.On) {
         status = NpuMmuMapLocked(Ctx, bo->Mdl, size, TRUE, bo, &bo->Dma);
         if (!NT_SUCCESS(status)) {
@@ -1689,6 +1698,10 @@ NpuSubmit(
 
     NpuLockAcquire(Ctx->JobLock);
     SUBMIT_STAMP(RKNPU_SP_ENTRY);
+    if (NpuOwnerIsClosed(fo)) {
+        status = STATUS_FILE_CLOSED;
+        goto out_job;
+    }
     if (!Ctx->InterruptsConnected || !(m7path ? NpuSafeToRead(Ctx) : NpuSafeToReadFast(Ctx))) {
         status = STATUS_DEVICE_NOT_READY;
         goto out_job;
@@ -2226,6 +2239,7 @@ NpuM3FileCleanup(
             RtlZeroMemory(&Ctx->History[n], sizeof(Ctx->History[n]));
 
     NpuLockAcquire(Ctx->BoLock);
+    NpuOwnerClose(FileObject);
     for (e = Ctx->Bos.Flink; e != &Ctx->Bos; e = next) {
         PNPU_BO bo = CONTAINING_RECORD(e, NPU_BO, Link);
         next = e->Flink;
