@@ -576,32 +576,41 @@ NmGetStandardAllocationDriverData(
 /*
  * A D3DKMT allocation handle of the calling process, as our record:
  * DxgkCbAcquireHandleData (maliwddm memory.c MwAllocFromHandle:
- * GetHandleData returns NULL to a WDDM 2.x driver). The allocation lives
- * until DestroyAllocation, so the reference is released at once.
+ * GetHandleData returns NULL to a WDDM 2.x driver). The record stays until
+ * NmAllocPut: without the reference another thread of the caller may destroy
+ * the allocation while it is read.
  */
 static NM_ALLOCATION *
 NmAllocFromHandle(
     _In_ NM_ADAPTER *A,
-    _In_ D3DKMT_HANDLE H
+    _In_ D3DKMT_HANDLE H,
+    _Out_ DXGKARG_RELEASE_HANDLE *Release
     )
 {
     DXGKARGCB_GETHANDLEDATA get = {0};
-    DXGKARG_RELEASE_HANDLE release = NULL;
-    PVOID p;
 
+    *Release = NULL;
     if (A->Dxgk.DxgkCbAcquireHandleData == NULL || A->Dxgk.DxgkCbReleaseHandleData == NULL)
         return NULL;
     get.hObject = H;
     get.Type = DXGK_HANDLE_ALLOCATION;
-    p = A->Dxgk.DxgkCbAcquireHandleData(&get, &release);
-    if (p != NULL) {
-        DXGKARGCB_RELEASEHANDLEDATA rel = {0};
+    return (NM_ALLOCATION *)A->Dxgk.DxgkCbAcquireHandleData(&get, Release);
+}
 
-        rel.ReleaseHandle = release;
-        rel.Type = DXGK_HANDLE_ALLOCATION;
-        A->Dxgk.DxgkCbReleaseHandleData(rel);
-    }
-    return (NM_ALLOCATION *)p;
+static VOID
+NmAllocPut(
+    _In_ NM_ADAPTER *A,
+    _In_opt_ const NM_ALLOCATION *Al,
+    _In_ DXGKARG_RELEASE_HANDLE Release
+    )
+{
+    DXGKARGCB_RELEASEHANDLEDATA rel = {0};
+
+    if (Al == NULL)
+        return;
+    rel.ReleaseHandle = Release;
+    rel.Type = DXGK_HANDLE_ALLOCATION;
+    A->Dxgk.DxgkCbReleaseHandleData(rel);
 }
 
 /* The first device to open a heap owns it for the address check: only its
@@ -617,7 +626,8 @@ NmOpenAllocation(
     UINT i;
 
     for (i = 0; i < Arg->NumAllocations; i++) {
-        NM_ALLOCATION *al = NmAllocFromHandle(a, Arg->pOpenAllocation[i].hAllocation);
+        DXGKARG_RELEASE_HANDLE release;
+        NM_ALLOCATION *al = NmAllocFromHandle(a, Arg->pOpenAllocation[i].hAllocation, &release);
 
         if (al != NULL) {
             NpuLockAcquire(a->Npu.BoLock);
@@ -631,6 +641,7 @@ NmOpenAllocation(
             if (al->Device == dev)
                 al->Opens++;
             NpuLockRelease(a->Npu.BoLock);
+            NmAllocPut(a, al, release);
         }
         Arg->pOpenAllocation[i].hDeviceSpecificAllocation = al;
     }
@@ -673,18 +684,22 @@ NmAllocInfo(
     _Out_ rknpu_mcdm_alloc_out *Out
     )
 {
+    DXGKARG_RELEASE_HANDLE release;
     NM_ALLOCATION *al;
+    NTSTATUS status = STATUS_INVALID_HANDLE;
 
     RtlZeroMemory(Out, sizeof(*Out));
     if (In->reserved != 0)
         return STATUS_INVALID_PARAMETER;
-    al = NmAllocFromHandle(A, (D3DKMT_HANDLE)In->allocation);
-    if (al == NULL || al->Device != Dev)
-        return STATUS_INVALID_HANDLE;
-    Out->npu_address = al->Iova;
-    Out->flags = al->Flags;
-    Out->size = al->Size;
-    return STATUS_SUCCESS;
+    al = NmAllocFromHandle(A, (D3DKMT_HANDLE)In->allocation, &release);
+    if (al != NULL && al->Device == Dev) {
+        Out->npu_address = al->Iova;
+        Out->flags = al->Flags;
+        Out->size = al->Size;
+        status = STATUS_SUCCESS;
+    }
+    NmAllocPut(A, al, release);
+    return status;
 }
 
 /* The buffer of the device's that holds all of [Addr, Addr + Size), mapped,
