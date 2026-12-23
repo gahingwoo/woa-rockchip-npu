@@ -243,6 +243,9 @@ struct gemm_dev *gemm_open(unsigned cores)
 	if (!d)
 		return NULL;
 	d->cores = cores < 1 ? 1 : cores > CORES ? CORES : cores;
+	/* the first open takes the lock and keeps it, also if a device then fails:
+	 * another thread's next try must not take this process for another one */
+	locked = 1;
 	for (i = 0; i < d->cores; i++) {
 		d->core[i].dev = charsiu_open_rk3588(NULL);
 		if (!d->core[i].dev) {
@@ -250,7 +253,6 @@ struct gemm_dev *gemm_open(unsigned cores)
 			return NULL;
 		}
 	}
-	locked = 1;
 	return d;
 }
 
