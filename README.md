@@ -51,6 +51,8 @@ Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
 - [MCDM](docs/mcdm.md): the RK3588 NPU as a Windows compute adapter (26100 and later)
 - [charsiu on Windows](docs/charsiu.md): the commands, the installer, who
   may use the NPU
+- Want to fix something? [CONTRIBUTING](CONTRIBUTING.md): test it on Linux
+  without an NPU, build it in your fork
 - Developers: [architecture and settings](docs/dev/architecture.md),
   [testing](docs/dev/testing.md), [performance](docs/dev/performance.md),
   [performance counters](docs/dev/perfcounters.md),
