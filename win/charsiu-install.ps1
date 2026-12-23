@@ -151,10 +151,14 @@ function Install-Charsiu {
     # administrator cannot write it. Run a few lines as SYSTEM through a
     # one-shot scheduled task, wait for them, and hand back their log.
     function Invoke-AsSystem([string]$Name, [string]$Body) {
-        $f = Join-Path $env:SystemRoot "Temp\$Name.ps1"
-        $log = Join-Path $env:SystemRoot "Temp\$Name.log"
-        Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
-        [IO.File]::WriteAllText($f, "`$ErrorActionPreference = 'Stop'`r`ntry {`r`n$Body`r`n'done' | Out-File -Encoding ascii -Append '$log'`r`n} catch { `$_ | Out-File -Encoding ascii -Append '$log' }`r`n")
+        # ordinary users may create files in this folder: a name nobody can
+        # guess, and CreateNew, so SYSTEM runs no file another user owns
+        $id = [guid]::NewGuid().ToString('N')
+        $f = Join-Path $env:SystemRoot "Temp\$Name-$id.ps1"
+        $log = Join-Path $env:SystemRoot "Temp\$Name-$id.log"
+        $text = "`$ErrorActionPreference = 'Stop'`r`ntry {`r`n$Body`r`n'done' | Out-File -Encoding ascii -Append '$log'`r`n} catch { `$_ | Out-File -Encoding ascii -Append '$log' }`r`n"
+        $s = [IO.File]::Open($f, 'CreateNew', 'Write', 'None')
+        try { $bytes = (New-Object Text.UTF8Encoding $false).GetBytes($text); $s.Write($bytes, 0, $bytes.Length) } finally { $s.Dispose() }
         $tn = "charsiu-$Name"
         & schtasks /create /tn $tn /sc once /st 23:59 /ru SYSTEM /f /tr "powershell -NoProfile -ExecutionPolicy Bypass -File $f" | Out-Null
         & schtasks /run /tn $tn | Out-Null
@@ -163,8 +167,10 @@ function Install-Charsiu {
             Start-Sleep -Seconds 1
         }
         & schtasks /delete /tn $tn /f | Out-Null
-        if (Test-Path -LiteralPath $log) { return (Get-Content -LiteralPath $log -Raw) }
-        return ''
+        $out = ''
+        if (Test-Path -LiteralPath $log) { $out = Get-Content -LiteralPath $log -Raw }
+        Remove-Item -LiteralPath $f, $log -Force -ErrorAction SilentlyContinue
+        return $out
     }
 
     $LocalApp = $env:LOCALAPPDATA
@@ -303,10 +309,10 @@ function Install-Charsiu {
             Ok 'rknpu.inf staged'
             # the Enum key is SYSTEM's: run the reinstall mark as SYSTEM
             $body = (Get-Content -LiteralPath $re.FullName -Raw) -replace '(?m)^\$ErrorActionPreference.*$', ''
-            [void](Invoke-AsSystem 'rknpu-reinstall' $body)
+            $log = Invoke-AsSystem 'rknpu-reinstall' $body
             $cf = (Get-ItemProperty -Path $NpuKey -Name ConfigFlags).ConfigFlags
             if ($cf -band 0x20) { Ok ('ConfigFlags 0x{0:x8}: PnP binds the new package at the next restart' -f $cf) }
-            else { Bad ('ConfigFlags is 0x{0:x8}; the SYSTEM task did not set 0x20 (see %SystemRoot%\Temp\rknpu-reinstall.log)' -f $cf) }
+            else { Bad ('ConfigFlags is 0x{0:x8}; the SYSTEM task did not set 0x20 ({1})' -f $cf, $log) }
             $reboot = $true
         }
     }
