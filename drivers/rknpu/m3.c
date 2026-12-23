@@ -2504,7 +2504,9 @@ NpuMcdmJobStopLocked(
     return TRUE;
 }
 
-/* The _DSM core reset of a stopped core, under JobLock. PASSIVE_LEVEL. */
+/* The _DSM core reset of a stopped core, under JobLock. Two may be asked for
+ * at once (a render's, dxgkrnl's): after the first the queue may run a job
+ * again, and the second must leave it alone. PASSIVE_LEVEL. */
 NTSTATUS
 NpuMcdmResetCore(
     _In_ PDEVICE_CONTEXT Ctx,
@@ -2515,7 +2517,11 @@ NpuMcdmResetCore(
     NTSTATUS status;
 
     NpuLockAcquire(Ctx->JobLock);
-    status = NpuResetCore(Ctx, N, 0, &ret, &ver);
+    NpuCoreHold(Ctx, N);
+    status = STATUS_SUCCESS;
+    if (!JobActive(&Ctx->Core[N].Job))
+        status = NpuResetCore(Ctx, N, 0, &ret, &ver);
+    NpuCoreRelease(Ctx, N);
     NpuLockRelease(Ctx->JobLock);
     return status;
 }
