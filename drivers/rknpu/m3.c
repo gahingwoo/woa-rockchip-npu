@@ -790,6 +790,25 @@ NpuJobFinish(
         NpuCrumb(Ctx, RKNPU_CRUMB_STATUS, j->Seq, N, j->RawStatus, j->TaskStatus);
 }
 
+/*
+ * A job that has run for longer than any WAIT may last, and whose owner has
+ * not waited for it: a program that hangs, or means to. Nothing else would
+ * ever stop it, and SUBMIT would answer busy to every program until that one
+ * ends. Its WAIT, should it still come, says it timed out. JobLock held.
+ */
+static VOID
+NpuJobExpire(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    const CORE_JOB *j = &Ctx->Core[N].Job;
+
+    if (j->InFlight && !(j->Seq >> 63) &&       /* not dxgkrnl's: those have the TDR */
+        KeQueryPerformanceCounter(NULL).QuadPart - j->T0.QuadPart >= Ctx->QpcFreq.QuadPart / 1000 * RKNPU_WAIT_MAX_MS)
+        NpuJobFinish(Ctx, N, 0, FALSE, FALSE, NULL);
+}
+
 /* ----------------------------------------------------------- buffers */
 
 static PNPU_BO
@@ -1747,6 +1766,7 @@ NpuSubmit(
         goto out_job;
     }
     SUBMIT_STAMP(RKNPU_SP_SAFE);
+    NpuJobExpire(Ctx, n);
     if (JobActive(j) || NpuRd(Ctx, base + PC_OPERATION_ENABLE) != 0) {
         status = STATUS_DEVICE_BUSY;
         goto out_job;
@@ -1847,12 +1867,10 @@ NpuSubmit(
      */
     other = Ctx->Soc->Rules->shared_cbuf ? &Ctx->Core[n ^ 1] : NULL;     /* RK3588: a CBUF a core */
     if (other && JobActive(&other->Job) && rknpu_rc_cbuf_collide(key, other->Job.CbufKey)) {
-        LARGE_INTEGER to;
-
         NpuLockRelease(Ctx->BoLock);
         InterlockedIncrement(&core->CbufWaits);
-        to.QuadPart = -10000LL * RKNPU_WAIT_MAX_MS;
-        (VOID)KeWaitForSingleObject(&other->Done, Executive, KernelMode, FALSE, &to);
+        if (!NpuJobWait(other, RKNPU_WAIT_MAX_MS))
+            NpuJobExpire(Ctx, n ^ 1);
         NpuLockAcquire(Ctx->BoLock);
         if (JobActive(&other->Job)) {
             RKNPU_LOG("SUBMIT: core %u waited %u ms for core %u's job on the same CBUF window 0x%08x",
