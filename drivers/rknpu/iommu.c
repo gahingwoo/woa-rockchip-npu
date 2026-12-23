@@ -117,6 +117,9 @@ TablePageAlloc(
     if (!p)
         return NULL;
     NpuDevZero(p, PAGE_SIZE);   /* write-combined, so not RtlZeroMemory (rknpu.h) */
+    /* before a directory entry names the page: the NPU may be walking the
+     * directory, and what the page held before could pass for entries */
+    TableBarrier();
     *Pa = MmGetPhysicalAddress(p);
     return p;
 }
