@@ -267,7 +267,9 @@ typedef struct _CORE_STATE {
 
     /* M3 */
     CORE_JOB        Job;
-    KEVENT          Done;           /* set by the DPC when Job finishes */
+    KEVENT          Done;           /* set by the DPC when Job finishes; may be late (m3.c NpuJobWait) */
+    BOOLEAN         Unclean;        /* a job was stopped or failed here and no reset came since: written
+                                     * under the interrupt lock, cleared by NpuResetCore */
     ULONG           Version;        /* PC VERSION at D0 entry, to check a reset against */
     volatile LONG   JobsSubmitted;
     volatile LONG   JobsCompleted;

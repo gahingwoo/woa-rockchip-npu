@@ -425,6 +425,7 @@ NpuM3Isr(
     j->TaskStatus = ts;
     if (raw & (PC_INT_DMA_READ_ERROR | PC_INT_DMA_WRITE_ERROR)) {
         j->Result = RKNPU_JOB_DMA_ERROR;
+        Ctx->Core[N].Unclean = TRUE;
     } else if (j->NextTask < j->TaskCount) {
         NpuHwSubmit(Ctx, N);                            /* rocket_job_next_locked() */
         return TRUE;
@@ -490,6 +491,7 @@ NpuM3JobFaultLocked(
     j->FaultAddr = Iova;
     j->FaultStatus = Status;
     j->Result = RKNPU_JOB_MMU_FAULT;
+    Ctx->Core[N].Unclean = TRUE;
     j->T1 = KeQueryPerformanceCounter(NULL);
     j->InFlight = FALSE;
     j->CompletePending = TRUE;
@@ -553,6 +555,7 @@ NpuJobStop(
         j->InFlight = FALSE;
         j->CompletePending = FALSE;
         j->Result = RKNPU_JOB_TIMEOUT;
+        core->Unclean = TRUE;
         j->T1 = KeQueryPerformanceCounter(NULL);
         NpuPerfJobEndLocked(Ctx, N);
         stopped = TRUE;
@@ -707,6 +710,10 @@ NpuResetCore(
     NpuCrumb(Ctx, RKNPU_CRUMB_RESET, Seq, N, (ULONG)status, *VersionAfter);
     if (NT_SUCCESS(status) && *DsmRet != 0)
         status = STATUS_INVALID_PARAMETER;
+    /* a reset that did not work is tried once, except where the next job may
+     * not run without it (SUBMIT) */
+    if (NT_SUCCESS(status) || !Ctx->Mmu.PerProcess)
+        core->Unclean = FALSE;
     return status;
 }
 
@@ -1744,20 +1751,20 @@ NpuSubmit(
         status = STATUS_DEVICE_BUSY;
         goto out_job;
     }
-    /* A directory for each process: what a failed job still has on the bus
-     * must not meet the next one's. Its WAIT resets the core, but this may
-     * come first (nmqueue.h ResetFirst, for dxgkrnl's jobs). */
-    if (Ctx->Mmu.PerProcess && Ctx->Mmu.On && !j->FaultReset &&
-        (j->Result == RKNPU_JOB_MMU_FAULT || j->Result == RKNPU_JOB_DMA_ERROR)) {
+    /* The last job failed or was cut off, and its WAIT, which resets the
+     * core, has not come: its program was killed, or does not care, or the
+     * device was off meanwhile. No other job starts on what it left. With a
+     * directory for each process it must not even meet the next one's, so
+     * there the reset has to work. */
+    if (core->Unclean) {
         ULONG ret = 0, ver = 0;
 
-        j->FaultReset = TRUE;
         status = NpuResetCore(Ctx, n, j->Seq, &ret, &ver);
-        if (!NT_SUCCESS(status)) {
-            j->FaultReset = FALSE;
+        if (core->Unclean) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto out_job;
         }
+        j->FaultReset = TRUE;
     }
     /* bypass mode: paging must be off, or every address would be translated
      * through tables nobody set up (M6 turns it on in the BoLock section) */
@@ -2333,6 +2340,7 @@ NpuM3D0Exit(
             NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
             core->Job.InFlight = FALSE;
             core->Job.Result = RKNPU_JOB_TIMEOUT;
+            core->Unclean = TRUE;
             core->Job.T1 = KeQueryPerformanceCounter(NULL);
             NpuPerfJobEndLocked(Ctx, n);
             wake = TRUE;
@@ -2561,6 +2569,7 @@ NpuMcdmJobStopLocked(
     j->InFlight = FALSE;
     j->CompletePending = FALSE;
     j->Result = RKNPU_JOB_TIMEOUT;
+    Ctx->Core[N].Unclean = TRUE;
     j->T1 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobEndLocked(Ctx, N);
     return TRUE;

@@ -1208,9 +1208,10 @@ NmMarkDmaBuffer(
 static NTSTATUS NmNodeReset(_In_ NM_ADAPTER *A, _In_ ULONG N);
 static VOID NmNodeResetDone(_In_ NM_ADAPTER *A, _In_ ULONG N);
 
-/* A core reset owed since a job faulted (FaultReport 0), done while the
- * core is idle, before the next job's streams are checked. The queue starts
- * nothing meanwhile (Resetting). PASSIVE_LEVEL. */
+/* A core reset owed since a job faulted (FaultReport 0), or since an escaped
+ * job failed or was cut off and nobody waited for it (m3.c Unclean), done
+ * while the core is idle, before the next job's streams are checked. The
+ * queue starts nothing meanwhile (Resetting). PASSIVE_LEVEL. */
 static VOID
 NmNodeResetIfOwed(
     _In_ NM_ADAPTER *A,
@@ -1221,10 +1222,10 @@ NmNodeResetIfOwed(
     CORE_STATE *core = &A->Npu.Core[N];
     BOOLEAN idle;
 
-    if (!q->S.NeedReset)
+    if (!q->S.NeedReset && !core->Unclean)
         return;
     NpuIntLock(core);
-    idle = q->S.NeedReset && !q->S.Running && q->S.Count == 0 && !q->S.Resetting && q->EscapeSubmitting == 0 &&
+    idle = (q->S.NeedReset || core->Unclean) && !q->S.Running && q->S.Count == 0 && !q->S.Resetting && q->EscapeSubmitting == 0 &&
            !core->Job.InFlight && !core->Job.CompletePending;
     if (idle)
         q->S.Resetting = 1;
