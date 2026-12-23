@@ -1,0 +1,129 @@
+name: ONNX
+
+# rknpu_ep (onnx/, docs/dev/onnx.md): built for ARM64 Windows, and tested in a real
+# ONNX Runtime on a simulated RK3588, on ARM64 Linux and ARM64 Windows. Arm
+# runners on purpose: without VNNI, x64's own uint8 x int8 kernels saturate, so
+# the CPU provider there is no reference for an exact result.
+on:
+  push:
+    paths: &paths ['onnx/**', 'port/**', 'include/**', 'external/charsiu', '.github/workflows/onnx.yml']
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+env:
+  LLVM_MINGW_TAG: '20261020'
+  LLVM_MINGW_SHA256: '55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335'
+  ORT_NEW: '1.32.0'
+  ORT_OLD: '1.23.2'       # the first runtime with plugin providers
+
+jobs:
+  linux:
+    name: On the simulated NPU (ARM64 Linux)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build, and the product alone
+        run: |
+          set -eux
+          make -C onnx headers
+          make -C onnx host check
+          # one memory for the CPU and the NPU: a round that writes where another is read shows
+          CHARSIU_MCDM_CACHED=0 make -C onnx check
+          make -C onnx time | tee -a "$GITHUB_STEP_SUMMARY"
+          # nothing of charsiu's leaves the library
+          nm -D --defined-only onnx/build/host/librknpu_ep_fake.so | awk '$2 == "T" { print $3 }' | sort > exports.txt
+          printf 'CharsiuEpGetStats\nCreateEpFactories\nReleaseEpFactory\n' | diff - exports.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: In ONNX Runtime
+        run: |
+          set -eux
+          bad=0
+          for v in "$ORT_NEW" "$ORT_OLD"; do
+            python -m venv "$RUNNER_TEMP/ort-$v"
+            "$RUNNER_TEMP/ort-$v/bin/pip" install -q numpy onnx "onnxruntime==$v"
+            "$RUNNER_TEMP/ort-$v/bin/python" onnx/test/test_ep.py onnx/build/host/librknpu_ep_fake.so || bad=1
+          done
+          exit $bad
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/models
+          key: onnx-models-${{ hashFiles('onnx/test/models.py') }}
+          restore-keys: onnx-models-
+      - name: Five real models
+        if: ${{ !cancelled() }}
+        run: |
+          set -eux
+          "$RUNNER_TEMP/ort-$ORT_NEW/bin/python" onnx/test/models.py onnx/build/host/librknpu_ep_fake.so "$RUNNER_TEMP/models" | tee models.md
+          cat models.md >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: rknpu_ep.dll (llvm-mingw)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: llvm-mingw
+        run: |
+          set -eux
+          f=llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64.tar.xz
+          curl -fsSL -o "$RUNNER_TEMP/$f" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/$f"
+          echo "${LLVM_MINGW_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/$f"
+          echo "LLVM_MINGW=$RUNNER_TEMP/${f%.tar.xz}" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          set -eux
+          make -C onnx headers
+          # the loops without NEON
+          make -C onnx host check
+          make -C onnx win LLVM_MINGW="$LLVM_MINGW"
+          for f in rknpu_ep rknpu_ep_fake; do
+            "$LLVM_MINGW/bin/llvm-objdump" -f "onnx/build/win/$f.dll" | grep -q 'file format coff-arm64'
+            "$LLVM_MINGW/bin/llvm-objdump" -p "onnx/build/win/$f.dll" | grep 'DLL Name'
+            "$LLVM_MINGW/bin/llvm-readobj" --coff-exports "onnx/build/win/$f.dll" | sed -n 's/^ *Name: //p' | sort > exports.txt
+            printf 'CharsiuEpGetStats\nCreateEpFactories\nReleaseEpFactory\n' | diff - exports.txt
+          done
+          mkdir -p out/test
+          cp onnx/build/win/rknpu_ep.dll out/
+          cp LICENSE out/LICENSE.txt
+          [ ! -f docs/dev/onnx.md ] || cp docs/dev/onnx.md out/
+          cp onnx/build/win/rknpu_ep_fake.dll onnx/test/test_ep.py out/test/
+          (cd out && sha256sum rknpu_ep.dll > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rknpu-ep-arm64
+          path: out
+          if-no-files-found: error
+
+  windows:
+    name: On the simulated NPU (ARM64 Windows)
+    needs: build
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rknpu-ep-arm64
+          path: ep
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: In ONNX Runtime
+        shell: pwsh
+        run: |
+          pip install -q numpy onnx "onnxruntime==$env:ORT_NEW"
+          if ($LASTEXITCODE) { exit 1 }
+          python ep/test/test_ep.py ep/test/rknpu_ep_fake.dll
+          if ($LASTEXITCODE) { exit 1 }
+          # the real library on a machine without the NPU
+          python ep/test/test_ep.py ep/rknpu_ep.dll --no-npu
+          if ($LASTEXITCODE) { exit 1 }

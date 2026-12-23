@@ -11,3 +11,6 @@ port/build/
 
 # Python
 __pycache__/
+
+# onnx/ (make headers, win, host)
+onnx/build/

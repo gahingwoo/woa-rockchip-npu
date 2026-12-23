@@ -9,6 +9,7 @@ For people who change the driver or charsiu's port. User pages:
 | [Architecture](architecture.md) | the RK3576 driver, IOCTLs, every setting |
 | [RK3588](rk3588.md) | the TaishanPi 4M: install a build, first checks, differences |
 | [MCDM](mcdm.md) | the RK3588 NPU as a Windows compute adapter: design, tests, clock, back out |
+| [ONNX Runtime](onnx.md) | the RK3588 NPU for programs that use ONNX Runtime: work in progress |
 | [Manual install](manual-install.md) | a CI build on an RK3576 board, step by step |
 | [charsiu](charsiu.md) | the installer script, files, who may open the NPU, board test |
 | [Testing](testing.md) | what CI checks, how a board run is done |
@@ -21,7 +22,8 @@ still name them there.
 
 Layout: `drivers/rknpu` (the driver), `include/` (IOCTL interface, register
 streams, allow list), `port/` (charsiu's device layer and compat shims),
-`win/` (the `charsiu` front door and installer), `external/charsiu`
+`onnx/` (the ONNX Runtime plugin), `win/` (the `charsiu` front door and
+installer), `external/charsiu`
 (submodule), `tools/` (rknputest, m3gen, the board scripts).
 
 ## Status

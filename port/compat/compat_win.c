@@ -92,6 +92,12 @@ static LONG CALLBACK timer_emulate(EXCEPTION_POINTERS *ep)
 	return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+/*
+ * CHARSIU_COMPAT_DLL (onnx/): the code is a guest in another program, so none
+ * of what follows may run at load: no exception handler that outlives the DLL,
+ * no console code page, no binary stdio, no crash filter.
+ */
+#ifndef CHARSIU_COMPAT_DLL
 __attribute__((constructor)) static void compat_timer(void)
 {
 	unsigned long long t;
@@ -133,6 +139,7 @@ __attribute__((constructor)) static void compat_binary_stdio(void)
 	 * the console's own code page (936 on a Chinese Windows) */
 	SetConsoleCP(CP_UTF8);
 }
+#endif /* CHARSIU_COMPAT_DLL */
 
 /* -------------------------------------------------------------- mmap */
 
@@ -286,10 +293,12 @@ static LONG WINAPI note_crash(EXCEPTION_POINTERS *ep)
 	return EXCEPTION_CONTINUE_SEARCH;       /* Windows Error Reporting still gets it */
 }
 
+#ifndef CHARSIU_COMPAT_DLL
 void charsiu_port_crash_handler_install(void)
 {
 	SetUnhandledExceptionFilter(note_crash);
 }
+#endif
 
 /* ----------------------------------------------------------- sysconf */
 
