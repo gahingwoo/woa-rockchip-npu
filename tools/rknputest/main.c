@@ -15,6 +15,13 @@
  *                               cores at once, and optionally a deliberate
  *                               page fault (see cmd_m6 and 3686706:docs/history/2026-11-24-m6.md)
  *
+ *   rknputest hang [--core N] [--stay S]
+ *                               a program that misbehaves: one job that never
+ *                               ends, which it does not wait for; it stays S
+ *                               seconds (default 0) and goes. Another program
+ *                               must get the core back: at once when this one
+ *                               has gone, after 10 s while it stays
+ *
  * Exit status: 0 ok, 1 usage or device error, 2 a check in `info` failed,
  * 3 an m3 result was wrong, 4 an m3 job did not complete, 5 an m6 check
  * failed.
@@ -1210,6 +1217,45 @@ static int cmd_m6(int argc, char **argv)
     return rc;
 }
 
+/* -------------------------------------------------------------- hang */
+
+/* Two zero entries: the stream rules pass them, and no unit of the NPU ever
+ * raises the interrupt that ends the task (npumcdmtest hang does the same). */
+static int cmd_hang(int argc, char **argv)
+{
+    unsigned int core = 0, stay = 0;
+    rknpu_submit_in s;
+    rknpu_submit_out o;
+    struct m3_bo b;
+    int a;
+
+    for (a = 0; a + 1 < argc; a += 2)
+        if (parse_u32(argv[a + 1], !strcmp(argv[a], "--core") ? &core : &stay) ||
+            (strcmp(argv[a], "--core") && strcmp(argv[a], "--stay")))
+            break;
+    if (a != argc || core >= RKNPU_NUM_CORES || stay > 600) {
+        fprintf(stderr, "hang: --core 0..2, --stay 0..600\n");
+        return 1;
+    }
+    if (dev_open() || bo_create(4096, &b))
+        return 1;
+    memset(&s, 0, sizeof(s));
+    s.core = core;
+    s.flags = RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_NO_CRUMBS;
+    s.task_count = 1;
+    s.tasks[0].regcmd = b.addr;         /* a new buffer reads as zeros */
+    s.tasks[0].regcmd_count = 2;
+    memset(&o, 0, sizeof(o));
+    if (m3_call(IOCTL_RKNPU_SUBMIT, &s, sizeof(s), &o, sizeof(o)))
+        return 1;
+    printf("hang: job %llu on core %u, not waited for; staying %u s\n", o.seqno, core, stay);
+    fflush(stdout);
+#ifdef _WIN32
+    Sleep(stay * 1000);
+#endif
+    return 0;
+}
+
 /* ---------------------------------------------------------- selftest */
 
 /*
@@ -1350,6 +1396,7 @@ static void usage(void)
             "       rknputest selftest\n"
             "       rknputest m3 [--core 0|1|both] [--iters N] [--shape M K N] [--map] [--no-reset]\n"
             "       rknputest m6 [--mb N] [--iters N] [--fault] [--no-parallel] [--collide]\n"
+            "       rknputest hang [--core N] [--stay S]\n"
             "       rknputest submit-stats [--reset]\n");
 }
 
@@ -1367,6 +1414,8 @@ int main(int argc, char **argv)
         rc = cmd_m3(argc - 2, argv + 2);
     else if (argc >= 2 && !strcmp(argv[1], "m6"))
         rc = cmd_m6(argc - 2, argv + 2);
+    else if (argc >= 2 && !strcmp(argv[1], "hang"))
+        rc = cmd_hang(argc - 2, argv + 2);
     else if (argc >= 2 && !strcmp(argv[1], "submit-stats"))
         rc = cmd_submit_stats(argc - 2, argv + 2);
     else {
