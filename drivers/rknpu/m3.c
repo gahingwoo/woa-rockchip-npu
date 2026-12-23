@@ -262,6 +262,10 @@ NpuM3DeviceInit(
             Ctx->Mmu.On = FALSE;
             Ctx->CachedBos = FALSE;
         }
+        /* one IOMMU directory for each process (npudom.h); not tested on a board */
+        RtlInitUnicodeString(&name, L"NpuPerProcess");
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)) && v == 1)
+            Ctx->Mmu.PerProcess = TRUE;
         RtlInitUnicodeString(&name, L"M6CachedBos");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->CachedBos = v ? TRUE : FALSE;
@@ -580,8 +584,48 @@ NpuDsmCall(
 }
 
 /*
+ * rknpumcdm: dxgkrnl's queue starts jobs from the ISR, without JobLock. A
+ * WAIT that collects or stops an escaped job, a RESET and a closing handle
+ * hold the core first, so that the job they look at stays the core's job
+ * and none starts while the core is reset, with its IOMMU off. The release
+ * starts what waited. JobLock held. rknpu.sys: JobLock alone does this.
+ */
+#ifdef RKNPU_MCDM
+static VOID
+NpuCoreHold(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+
+    NpuIntLock(core);
+    core->Hold++;
+    NpuIntUnlock(core);
+}
+
+static VOID
+NpuCoreRelease(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+
+    NpuIntLock(core);
+    core->Hold--;
+    NpuIntUnlock(core);
+    NpuMcdmCoreKick(Ctx, N);
+}
+#else
+#define NpuCoreHold(ctx, n)     ((VOID)0)
+#define NpuCoreRelease(ctx, n)  ((VOID)0)
+#endif
+
+/*
  * The core soft reset, then the PC interrupt state the D0 entry leaves.
- * The core's job must already be stopped. PASSIVE_LEVEL.
+ * The core's job must already be stopped and none may start (rknpumcdm: the
+ * core held, or its queue resetting). PASSIVE_LEVEL.
  */
 static NTSTATUS
 NpuResetCore(
@@ -601,6 +645,9 @@ NpuResetCore(
      * paging on again, whatever the reset did to the IOMMU */
     if (Ctx->Mmu.On && NpuSafeToRead(Ctx)) {
         NpuLockAcquire(Ctx->BoLock);
+#ifdef RKNPU_MCDM
+        core->MmuBlocked = TRUE;
+#endif
         NpuMmuDisableLocked(Ctx, N);
         NpuLockRelease(Ctx->BoLock);
     }
@@ -613,6 +660,18 @@ NpuResetCore(
         NpuIntUnlock(core);
         *VersionAfter = NpuRd(Ctx, base + PC_VERSION);
     }
+#ifdef RKNPU_MCDM
+    /* A job rendered before the reset starts with no SUBMIT and no render in
+     * between, so paging comes back here. If it does not, MmuReady stays 0
+     * and NpuMcdmJobStartLocked starts nothing. */
+    if (Ctx->Mmu.On) {
+        NpuLockAcquire(Ctx->BoLock);
+        core->MmuBlocked = FALSE;
+        if (NpuSafeToRead(Ctx))
+            (VOID)NpuMmuEnsureLocked(Ctx, N);
+        NpuLockRelease(Ctx->BoLock);
+    }
+#endif
     RKNPU_LOG("core %u reset: _DSM 0x%08x returned %u, version after 0x%08x (D0 entry 0x%08x)",
               N, status, *DsmRet, *VersionAfter, core->Version);
     NpuCrumb(Ctx, RKNPU_CRUMB_RESET, Seq, N, (ULONG)status, *VersionAfter);
@@ -838,14 +897,18 @@ NpuCheckStreamLocked(
                                  fetched, T->regcmd, Core);
 }
 
-/* M4: the core's copy arena, allocated on first use. JobLock held, PASSIVE_LEVEL. */
+/* M4: the core's copy arena in the caller's directory, allocated on first use.
+ * With NpuPerProcess 1 each process has its own, so no job reads the streams
+ * of another process either. JobLock held, PASSIVE_LEVEL. */
 static NTSTATUS
 NpuArenaEnsure(
     _In_ PDEVICE_CONTEXT Ctx,
+    _Inout_ PNPU_DOM Dom,
     _In_ ULONG N
     )
 {
     CORE_STATE *core = &Ctx->Core[N];
+    NPU_ARENA *ar = &Dom->Arena[N];
     PHYSICAL_ADDRESS low, high, skip;
     NTSTATUS status;
 
@@ -853,87 +916,84 @@ NpuArenaEnsure(
      * checks in the arena, as M7 did */
     if (!core->ArenaShadow)
         core->ArenaShadow = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, RKNPU_COPY_ARENA_BYTES, RKNPU_POOL_TAG);
-    if (core->Arena)
+    if (ar->Kva)
         return STATUS_SUCCESS;
     low.QuadPart = 0;
     skip.QuadPart = 0;
     if (Ctx->Mmu.On) {
         /* M6: any pages, write-combined, mapped READ ONLY for the NPU */
         high.QuadPart = 0xFFFFFFFFFFll;
-        core->ArenaMdl = MmAllocatePagesForMdlEx(low, high, skip, RKNPU_COPY_ARENA_BYTES, MmWriteCombined,
+        ar->Mdl = MmAllocatePagesForMdlEx(low, high, skip, RKNPU_COPY_ARENA_BYTES, MmWriteCombined,
                                                  MM_ALLOCATE_FULLY_REQUIRED);
-        if (!core->ArenaMdl)
+        if (!ar->Mdl)
             return STATUS_INSUFFICIENT_RESOURCES;
-        core->Arena = (PUCHAR)MmMapLockedPagesSpecifyCache(core->ArenaMdl, KernelMode, MmWriteCombined, NULL,
+        ar->Kva = (PUCHAR)MmMapLockedPagesSpecifyCache(ar->Mdl, KernelMode, MmWriteCombined, NULL,
                                                            FALSE, NormalPagePriority | MdlMappingNoExecute);
-        status = core->Arena ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+        status = ar->Kva ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
         if (NT_SUCCESS(status)) {
             NpuLockAcquire(Ctx->BoLock);
-            status = NpuMmuMapLocked(Ctx, core->ArenaMdl, RKNPU_COPY_ARENA_BYTES, FALSE, NULL, &core->ArenaDma);
+            status = NpuMmuMapLocked(Ctx, Dom, ar->Mdl, RKNPU_COPY_ARENA_BYTES, FALSE, NULL, &ar->Dma);
             NpuLockRelease(Ctx->BoLock);
         }
         if (!NT_SUCCESS(status)) {
-            if (core->Arena)
-                MmUnmapLockedPages(core->Arena, core->ArenaMdl);
-            core->Arena = NULL;
-            MmFreePagesFromMdl(core->ArenaMdl);
-            ExFreePoolWithTag(core->ArenaMdl, 0);
-            core->ArenaMdl = NULL;
+            if (ar->Kva)
+                MmUnmapLockedPages(ar->Kva, ar->Mdl);
+            ar->Kva = NULL;
+            MmFreePagesFromMdl(ar->Mdl);
+            ExFreePoolWithTag(ar->Mdl, 0);
+            ar->Mdl = NULL;
             RKNPU_LOG("SUBMIT: core %u's copy arena: 0x%08x", N, status);
             return status;
         }
-        core->ArenaPa.QuadPart = 0;
+        ar->Pa.QuadPart = 0;
     } else {
         high.QuadPart = 0xFFFFFFFF;
-        core->Arena = (PUCHAR)MmAllocateContiguousNodeMemory(RKNPU_COPY_ARENA_BYTES, low, high, skip,
+        ar->Kva = (PUCHAR)MmAllocateContiguousNodeMemory(RKNPU_COPY_ARENA_BYTES, low, high, skip,
                                                              PAGE_READWRITE | PAGE_WRITECOMBINE, MM_ANY_NODE_OK);
-        if (!core->Arena) {
+        if (!ar->Kva) {
             RKNPU_LOG("SUBMIT: no contiguous %u bytes below 4 GiB for core %u's copy arena",
                       RKNPU_COPY_ARENA_BYTES, N);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        core->ArenaPa = MmGetPhysicalAddress(core->Arena);
-        if ((ULONGLONG)core->ArenaPa.QuadPart + RKNPU_COPY_ARENA_BYTES > FOURGIB) {
-            MmFreeContiguousMemory(core->Arena);
-            core->Arena = NULL;
+        ar->Pa = MmGetPhysicalAddress(ar->Kva);
+        if ((ULONGLONG)ar->Pa.QuadPart + RKNPU_COPY_ARENA_BYTES > FOURGIB) {
+            MmFreeContiguousMemory(ar->Kva);
+            ar->Kva = NULL;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        core->ArenaDma = (ULONG)core->ArenaPa.QuadPart;
+        ar->Dma = (ULONG)ar->Pa.QuadPart;
     }
-    NpuDevZero(core->Arena, RKNPU_COPY_ARENA_BYTES);   /* write-combined (rknpu.h) */
-    RKNPU_LOG("core %u copy arena: %u bytes at NPU address 0x%08x", N, RKNPU_COPY_ARENA_BYTES, core->ArenaDma);
-    NpuCrumb(Ctx, RKNPU_CRUMB_ARENA, 0, N, RKNPU_COPY_ARENA_BYTES, core->ArenaDma);
+    NpuDevZero(ar->Kva, RKNPU_COPY_ARENA_BYTES);   /* write-combined (rknpu.h) */
+    RKNPU_LOG("core %u copy arena: %u bytes at NPU address 0x%08x", N, RKNPU_COPY_ARENA_BYTES, ar->Dma);
+    NpuCrumb(Ctx, RKNPU_CRUMB_ARENA, 0, N, RKNPU_COPY_ARENA_BYTES, ar->Dma);
     return STATUS_SUCCESS;
 }
 
 /* Undo NpuArenaEnsure. No job may be running from it. */
-static VOID
+VOID
 NpuArenaFree(
     _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PNPU_DOM Dom,
     _In_ ULONG N
     )
 {
-    CORE_STATE *core = &Ctx->Core[N];
+    NPU_ARENA *ar = &Dom->Arena[N];
 
-    if (core->ArenaShadow) {
-        ExFreePoolWithTag(core->ArenaShadow, RKNPU_POOL_TAG);
-        core->ArenaShadow = NULL;
-    }
-    if (!core->Arena)
+    if (!ar->Kva)
         return;
-    if (core->ArenaMdl) {
+    if (ar->Mdl) {
         NpuLockAcquire(Ctx->BoLock);
-        NpuMmuUnmapLocked(Ctx, core->ArenaDma, RKNPU_COPY_ARENA_BYTES);
+        NpuMmuUnmapLocked(Ctx, Dom, ar->Dma, RKNPU_COPY_ARENA_BYTES);
         NpuLockRelease(Ctx->BoLock);
-        MmUnmapLockedPages(core->Arena, core->ArenaMdl);
-        MmFreePagesFromMdl(core->ArenaMdl);
-        ExFreePoolWithTag(core->ArenaMdl, 0);
-        core->ArenaMdl = NULL;
+        MmUnmapLockedPages(ar->Kva, ar->Mdl);
+        MmFreePagesFromMdl(ar->Mdl);
+        ExFreePoolWithTag(ar->Mdl, 0);
+        ar->Mdl = NULL;
     } else {
-        MmFreeContiguousMemory(core->Arena);
+        MmFreeContiguousMemory(ar->Kva);
     }
-    core->Arena = NULL;
-    core->ArenaDma = 0;
+    ar->Kva = NULL;
+    ar->Dma = 0;
 }
 
 /*
@@ -956,6 +1016,7 @@ NpuCopyStreamsLocked(
     )
 {
     CORE_STATE *core = &Ctx->Core[N];
+    const NPU_ARENA *ar = &NpuOwnerDom(Owner)->Arena[N];
     /*
      * M8: check a cached copy only the driver can see, then write it to the
      * arena in one go. The arena is write-combined (Normal non-cacheable),
@@ -963,7 +1024,7 @@ NpuCopyStreamsLocked(
      * read them all again. Either way what runs is what was checked: nothing
      * outside the driver can write the shadow or the arena.
      */
-    PUCHAR work = (!InArena && core->ArenaShadow) ? core->ArenaShadow : core->Arena;
+    PUCHAR work = (!InArena && core->ArenaShadow) ? core->ArenaShadow : ar->Kva;
     BO_LOOKUP l;
     ULONG i, at = 0;
     LARGE_INTEGER t0, t1, t2;
@@ -984,8 +1045,8 @@ NpuCopyStreamsLocked(
             return STATUS_INVALID_BUFFER_SIZE;
         t0 = KeQueryPerformanceCounter(NULL);
         /* at stays a multiple of 16 (fetched is even), as the PC wants */
-        if (work == core->Arena || !bo->Cached)
-            NpuDevCopy(work + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes, work != core->Arena);
+        if (work == ar->Kva || !bo->Cached)
+            NpuDevCopy(work + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes, work != ar->Kva);
         else
             RtlCopyMemory(work + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes);
         t1 = KeQueryPerformanceCounter(NULL);
@@ -999,12 +1060,12 @@ NpuCopyStreamsLocked(
         t2 = KeQueryPerformanceCounter(NULL);
         *CopyTicks += (ULONGLONG)(t1.QuadPart - t0.QuadPart);
         *CheckTicks += (ULONGLONG)(t2.QuadPart - t1.QuadPart);
-        t->regcmd = core->ArenaDma + at;
+        t->regcmd = ar->Dma + at;
         at += bytes;
     }
-    if (work != core->Arena) {
+    if (work != ar->Kva) {
         t0 = KeQueryPerformanceCounter(NULL);
-        NpuDevCopy(core->Arena, work, at, FALSE);
+        NpuDevCopy(ar->Kva, work, at, FALSE);
         t1 = KeQueryPerformanceCounter(NULL);
         *CopyTicks += (ULONGLONG)(t1.QuadPart - t0.QuadPart);
     }
@@ -1012,30 +1073,104 @@ NpuCopyStreamsLocked(
 }
 
 /*
- * The mapping is undone in the process that made it, and only there.
- * PASSIVE_LEVEL. FALSE if the caller is another process: that happens only
- * when a duplicated handle outlived the process that mapped the buffer, and
- * then neither choice is safe. Attaching to a process whose address space
- * may already be gone and unmapping in it can bugcheck; freeing pages that
- * are still mapped in it leaves a user mapping of memory Windows will hand
- * to someone else. So the buffer is leaked instead (BoDestroy): its pages
- * stay allocated to this driver, and whatever is left of the mapping goes
- * with the process.
+ * User mappings end with the process that made them, or before. A duplicated
+ * handle can keep a buffer alive past that process, so the driver cannot wait
+ * for the buffer to go: every mapped buffer is on NpuMaps, and the process
+ * notification unmaps what a process leaves behind, while its address space
+ * is still there. The lock covers the list and the buffers' UserVa and
+ * Process. It is taken after BoLock, never before it, and is the driver's,
+ * not the device's: the notification knows no device.
  */
-static BOOLEAN
+static FAST_MUTEX NpuMapLock;
+static LIST_ENTRY NpuMaps;
+
+/* NpuMapLock held; the caller drops the process reference afterwards. */
+static PEPROCESS
+BoUnmapLocked(
+    _Inout_ PNPU_BO Bo
+    )
+{
+    PEPROCESS p = Bo->Process;
+    PVOID va = Bo->UserVa;
+    KAPC_STATE apc;
+
+    if (!va || !p)
+        return NULL;
+    RemoveEntryList(&Bo->MapLink);
+    Bo->UserVa = NULL;
+    Bo->Process = NULL;
+    if (p == PsGetCurrentProcess()) {
+        MmUnmapLockedPages(va, Bo->Mdl);
+    } else {
+        /* its notification has not run yet, and cannot while this holds the
+         * lock: the address space stands */
+        KeStackAttachProcess(p, &apc);
+        MmUnmapLockedPages(va, Bo->Mdl);
+        KeUnstackDetachProcess(&apc);
+    }
+    return p;
+}
+
+/* The buffer has no user mapping any more. PASSIVE_LEVEL, any process. */
+static VOID
 BoUnmap(
     _Inout_ PNPU_BO Bo
     )
 {
-    if (!Bo->UserVa)
-        return TRUE;
-    if (Bo->Process != PsGetCurrentProcess())
-        return FALSE;
-    MmUnmapLockedPages(Bo->UserVa, Bo->Mdl);
-    Bo->UserVa = NULL;
-    ObDereferenceObject(Bo->Process);
-    Bo->Process = NULL;
-    return TRUE;
+    PEPROCESS p;
+
+    ExAcquireFastMutex(&NpuMapLock);
+    p = BoUnmapLocked(Bo);
+    ExReleaseFastMutex(&NpuMapLock);
+    if (p)
+        ObDereferenceObject(p);
+}
+
+static VOID
+NpuProcessNotify(
+    _In_ HANDLE ParentId,
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN Create
+    )
+{
+    PLIST_ENTRY e, next;
+    PEPROCESS p;
+
+    UNREFERENCED_PARAMETER(ParentId);
+    UNREFERENCED_PARAMETER(ProcessId);
+    if (Create)
+        return;
+    /* the process's last thread is here, in its context */
+    ExAcquireFastMutex(&NpuMapLock);
+    for (e = NpuMaps.Flink; e != &NpuMaps; e = next) {
+        PNPU_BO bo = CONTAINING_RECORD(e, NPU_BO, MapLink);
+
+        next = e->Flink;
+        if (bo->Process != PsGetCurrentProcess())
+            continue;
+        p = BoUnmapLocked(bo);
+        if (p)
+            ObDereferenceObject(p);
+    }
+    ExReleaseFastMutex(&NpuMapLock);
+}
+
+NTSTATUS
+NpuMapNotifyStart(
+    VOID
+    )
+{
+    ExInitializeFastMutex(&NpuMapLock);
+    InitializeListHead(&NpuMaps);
+    return PsSetCreateProcessNotifyRoutine(NpuProcessNotify, FALSE);
+}
+
+VOID
+NpuMapNotifyStop(
+    VOID
+    )
+{
+    (VOID)PsSetCreateProcessNotifyRoutine(NpuProcessNotify, TRUE);
 }
 
 /*
@@ -1055,7 +1190,7 @@ BoReleaseLocked(
     Ctx->BoCount--;
     Ctx->BoBytes -= Bo->Size;
     if (Bo->IovaMapped) {
-        NpuMmuUnmapLocked(Ctx, Bo->Dma, Bo->Size);
+        NpuMmuUnmapLocked(Ctx, Bo->Dom, Bo->Dma, Bo->Size);
         Bo->IovaMapped = FALSE;
     }
 }
@@ -1066,11 +1201,7 @@ BoDestroy(
     _In_ PNPU_BO Bo
     )
 {
-    if (!BoUnmap(Bo)) {
-        RKNPU_LOG("buffer %u (NPU 0x%08x + 0x%Ix) is still mapped in another process; leaking it",
-                  Bo->Handle, Bo->Dma, Bo->Size);
-        return;
-    }
+    BoUnmap(Bo);
     if (Bo->PagesMdl) {
         /* M6: MmAllocatePagesForMdlEx pages, mapped once into the kernel */
         if (Bo->Kva)
@@ -1192,8 +1323,18 @@ NpuBoCreate(
     bo->Owner = NpuReqOwner(Request);
 
     NpuLockAcquire(Ctx->BoLock);
+    /* another thread's request can outlive the last handle: a buffer entered
+     * after the cleanup would never go, and a later handle at the same
+     * address would own it */
+    if (NpuOwnerIsClosed(bo->Owner)) {
+        Ctx->BoBytes -= size;
+        NpuLockRelease(Ctx->BoLock);
+        BoDestroy(bo);
+        return STATUS_FILE_CLOSED;
+    }
     if (Ctx->Mmu.On) {
-        status = NpuMmuMapLocked(Ctx, bo->Mdl, size, TRUE, bo, &bo->Dma);
+        bo->Dom = NpuOwnerDom(bo->Owner);
+        status = NpuMmuMapLocked(Ctx, bo->Dom, bo->Mdl, size, TRUE, bo, &bo->Dma);
         if (!NT_SUCCESS(status)) {
             Ctx->BoBytes -= size;
             NpuLockRelease(Ctx->BoLock);
@@ -1268,9 +1409,12 @@ NpuBoMap(
             }
         }
         if (va) {
+            ObReferenceObject(PsGetCurrentProcess());
+            ExAcquireFastMutex(&NpuMapLock);
             bo->UserVa = va;
             bo->Process = PsGetCurrentProcess();
-            ObReferenceObject(bo->Process);
+            InsertTailList(&NpuMaps, &bo->MapLink);
+            ExReleaseFastMutex(&NpuMapLock);
             status = STATUS_SUCCESS;
         } else {
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1308,8 +1452,10 @@ NpuBoUnmap(
         status = STATUS_INVALID_HANDLE;
     else if (!bo->UserVa)
         status = STATUS_INVALID_DEVICE_STATE;
-    else if (!BoUnmap(bo))
+    else if (bo->Process != PsGetCurrentProcess())
         status = STATUS_ACCESS_DENIED;      /* mapped by another process */
+    else
+        BoUnmap(bo);
     NpuLockRelease(Ctx->BoLock);
     if (NT_SUCCESS(status))
         NpuCrumb(Ctx, RKNPU_CRUMB_BO_UNMAP, 0, 0, in->handle, 0);
@@ -1542,6 +1688,8 @@ NpuSubmit(
     if (in.core >= NpuCores(Ctx) || in.task_count == 0 || in.task_count > RKNPU_MAX_TASKS ||
         (in.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
         return STATUS_INVALID_PARAMETER;
+    if (!rknpu_submit_copy_ok(in.flags, NpuOwnerIsAdmin(fo)))
+        return STATUS_ACCESS_DENIED;
     m7path = (in.flags & RKNPU_SUBMIT_M7_PATH) ? TRUE : FALSE;
     RtlZeroMemory(ph, sizeof(ph));
     copy = (in.flags & RKNPU_SUBMIT_COPY) ? TRUE : FALSE;
@@ -1557,6 +1705,10 @@ NpuSubmit(
 
     NpuLockAcquire(Ctx->JobLock);
     SUBMIT_STAMP(RKNPU_SP_ENTRY);
+    if (NpuOwnerIsClosed(fo)) {
+        status = STATUS_FILE_CLOSED;
+        goto out_job;
+    }
     if (!Ctx->InterruptsConnected || !(m7path ? NpuSafeToRead(Ctx) : NpuSafeToReadFast(Ctx))) {
         status = STATUS_DEVICE_NOT_READY;
         goto out_job;
@@ -1565,6 +1717,21 @@ NpuSubmit(
     if (JobActive(j) || NpuRd(Ctx, base + PC_OPERATION_ENABLE) != 0) {
         status = STATUS_DEVICE_BUSY;
         goto out_job;
+    }
+    /* A directory for each process: what a failed job still has on the bus
+     * must not meet the next one's. Its WAIT resets the core, but this may
+     * come first (nmqueue.h ResetFirst, for dxgkrnl's jobs). */
+    if (Ctx->Mmu.PerProcess && Ctx->Mmu.On && !j->FaultReset &&
+        (j->Result == RKNPU_JOB_MMU_FAULT || j->Result == RKNPU_JOB_DMA_ERROR)) {
+        ULONG ret = 0, ver = 0;
+
+        j->FaultReset = TRUE;
+        status = NpuResetCore(Ctx, n, j->Seq, &ret, &ver);
+        if (!NT_SUCCESS(status)) {
+            j->FaultReset = FALSE;
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto out_job;
+        }
     }
     /* bypass mode: paging must be off, or every address would be translated
      * through tables nobody set up (M6 turns it on in the BoLock section) */
@@ -1578,7 +1745,7 @@ NpuSubmit(
     SUBMIT_STAMP(RKNPU_SP_IDLE);
 
     if (copy) {
-        status = NpuArenaEnsure(Ctx, n);
+        status = NpuArenaEnsure(Ctx, NpuOwnerDom(fo), n);
         if (!NT_SUCCESS(status))
             goto out_job;
     }
@@ -1588,6 +1755,9 @@ NpuSubmit(
     /* M6: paging on with the driver's table; after a reset this turns it on again */
     if (Ctx->Mmu.On) {
         status = NpuMmuEnsureLocked(Ctx, n);
+        /* the caller's directory; the core has no job (npudom.h) */
+        if (NT_SUCCESS(status) && !NpuMmuUse(Ctx, n, NpuOwnerDom(fo)))
+            status = STATUS_IO_TIMEOUT;
         if (!NT_SUCCESS(status)) {
             RKNPU_LOG("SUBMIT: core %u IOMMU could not be turned on: 0x%08x", n, status);
             NpuCrumb(Ctx, RKNPU_CRUMB_IOMMU, 0, n, (ULONG)status,
@@ -1850,9 +2020,12 @@ NpuWait(
     }
 
     NpuLockAcquire(Ctx->JobLock);
-    for (n = 0; n < NpuCores(Ctx); n++)
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        NpuCoreHold(Ctx, n);        /* the core found stays held to the end */
         if (in.seqno != 0 && Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
             break;
+        NpuCoreRelease(Ctx, n);
+    }
     if (n == NpuCores(Ctx)) {
         ULONG h;
 
@@ -1896,6 +2069,8 @@ NpuWait(
                 out->m7_flags |= RKNPU_WAIT_OUT_SLEPT;
         }
     }
+    if (n < NpuCores(Ctx))
+        NpuCoreRelease(Ctx, n);
     NpuLockRelease(Ctx->JobLock);
 
     /*
@@ -1944,6 +2119,7 @@ NpuReset(
         return STATUS_INVALID_PARAMETER;
 
     NpuLockAcquire(Ctx->JobLock);
+    NpuCoreHold(Ctx, n);
     if (!NpuSafeToRead(Ctx)) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (JobActive(&Ctx->Core[n].Job)) {
@@ -1959,6 +2135,7 @@ NpuReset(
         *Info = sizeof(*out);
         status = STATUS_SUCCESS;
     }
+    NpuCoreRelease(Ctx, n);
     NpuLockRelease(Ctx->JobLock);
     return status;
 }
@@ -2072,18 +2249,22 @@ NpuM3FileCleanup(
 
     InitializeListHead(&mine);
     NpuLockAcquire(Ctx->JobLock);
-    for (n = 0; n < NpuCores(Ctx); n++)
-        if (Ctx->Core[n].Job.Owner == FileObject && JobActive(&Ctx->Core[n].Job))
-            NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
-    for (n = 0; n < NpuCores(Ctx); n++)
-        if (Ctx->Core[n].Job.Owner == FileObject)
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        NpuCoreHold(Ctx, n);
+        if (Ctx->Core[n].Job.Owner == FileObject) {
+            if (JobActive(&Ctx->Core[n].Job))
+                NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
             Ctx->Core[n].Job.Owner = NULL;
+        }
+        NpuCoreRelease(Ctx, n);
+    }
     /* a later handle may get the same file object address */
     for (n = 0; n < RKNPU_JOB_HISTORY; n++)
         if (Ctx->History[n].Owner == FileObject)
             RtlZeroMemory(&Ctx->History[n], sizeof(Ctx->History[n]));
 
     NpuLockAcquire(Ctx->BoLock);
+    NpuOwnerClose(FileObject);
     for (e = Ctx->Bos.Flink; e != &Ctx->Bos; e = next) {
         PNPU_BO bo = CONTAINING_RECORD(e, NPU_BO, Link);
         next = e->Flink;
@@ -2166,8 +2347,13 @@ NpuM3FreeAll(
     while (!IsListEmpty(&mine))
         BoDestroy(CONTAINING_RECORD(RemoveHeadList(&mine), NPU_BO, Link));
     /* M4: every handle has closed, so no job is running from an arena */
-    for (n = 0; n < NpuCores(Ctx); n++)
-        NpuArenaFree(Ctx, n);
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        NpuArenaFree(Ctx, &Ctx->Mmu.Dom0, n);
+        if (Ctx->Core[n].ArenaShadow) {
+            ExFreePoolWithTag(Ctx->Core[n].ArenaShadow, RKNPU_POOL_TAG);
+            Ctx->Core[n].ArenaShadow = NULL;
+        }
+    }
 }
 
 #ifdef RKNPU_MCDM
@@ -2260,8 +2446,14 @@ NpuMcdmCopyStreamsLocked(
  * which only an escaped job of the same core racing a dxgkrnl one could
  * meet (charsiu takes one transport for the whole process). The sequence
  * number has bit 63 set, so no escaped WAIT matches it.
+ *
+ * FALSE: not started, because the core's IOMMU is off or did not take the
+ * owner's directory. The addresses in the streams would then be physical, or
+ * another process's, and the job's sizes and strides are nobody's to check,
+ * so it must never happen, whatever path led here. The job record says
+ * RKNPU_JOB_MMU_FAULT and is not active.
  */
-VOID
+BOOLEAN
 NpuMcdmJobStartLocked(
     _In_ PDEVICE_CONTEXT Ctx,
     _In_ ULONG N,
@@ -2286,6 +2478,15 @@ NpuMcdmJobStartLocked(
     j->CbufKey = CbufKey;
     RtlCopyMemory(j->Tasks, Tasks, Count * sizeof(rknpu_task));
     InterlockedIncrement(&core->JobsSubmitted);
+    /* the owner's directory; FALSE with paging off, or if it did not take */
+    if (!NpuMmuUse(Ctx, N, NpuOwnerDom(Owner))) {
+        InterlockedIncrement(&core->MmuFaults);
+        j->Result = RKNPU_JOB_MMU_FAULT;
+        j->FaultReset = TRUE;       /* no WAIT has it to reset for */
+        j->T0 = KeQueryPerformanceCounter(NULL);
+        j->T1 = j->T0;
+        return FALSE;
+    }
     /* the copies (write-combined) are in memory before OPERATION_ENABLE */
     KeMemoryBarrier();
 #if defined(_M_ARM64)
@@ -2297,6 +2498,7 @@ NpuMcdmJobStartLocked(
     j->T0 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobStartLocked(Ctx, N, SubmitQpc);
     NpuHwSubmit(Ctx, N);
+    return TRUE;
 }
 
 /*
@@ -2334,7 +2536,9 @@ NpuMcdmJobStopLocked(
     return TRUE;
 }
 
-/* The _DSM core reset of a stopped core, under JobLock. PASSIVE_LEVEL. */
+/* The _DSM core reset of a stopped core, under JobLock. Two may be asked for
+ * at once (a render's, dxgkrnl's): after the first the queue may run a job
+ * again, and the second must leave it alone. PASSIVE_LEVEL. */
 NTSTATUS
 NpuMcdmResetCore(
     _In_ PDEVICE_CONTEXT Ctx,
@@ -2345,7 +2549,55 @@ NpuMcdmResetCore(
     NTSTATUS status;
 
     NpuLockAcquire(Ctx->JobLock);
-    status = NpuResetCore(Ctx, N, 0, &ret, &ver);
+    NpuCoreHold(Ctx, N);
+    status = STATUS_SUCCESS;
+    if (!JobActive(&Ctx->Core[N].Job))
+        status = NpuResetCore(Ctx, N, 0, &ret, &ver);
+    NpuCoreRelease(Ctx, N);
+    NpuLockRelease(Ctx->JobLock);
+    return status;
+}
+
+/*
+ * The adapter leaves D0 and comes back without a stop and a start (sleep,
+ * hibernation, fast startup). The firmware then sets the NPU up again with
+ * its IOMMUs off, and MmuReady would still say on; the ring's length and the
+ * memories' read margin for 1 GHz are the firmware's too. rknpu.sys does the
+ * same at D0 exit and entry. PASSIVE_LEVEL.
+ */
+VOID
+NpuMcdmPowerDown(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    NpuLockAcquire(Ctx->JobLock);
+    Ctx->InterruptsConnected = FALSE;       /* SUBMIT and render refuse */
+    NpuM3D0Exit(Ctx);                       /* a running job stopped, paging off */
+    NpuClkStop(Ctx);                        /* the clock as the firmware left it */
+    NpuLockRelease(Ctx->JobLock);
+}
+
+NTSTATUS
+NpuMcdmPowerUp(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    rknpu_clock_info c;
+    BOOLEAN clocks;
+    NTSTATUS status;
+    ULONG n;
+
+    NpuLockAcquire(Ctx->JobLock);
+    status = NpuHwD0Entry(Ctx, &c, &clocks);
+    if (NT_SUCCESS(status)) {
+        NpuLockAcquire(Ctx->BoLock);
+        /* a buffer dxgkrnl resubmits comes with no new render */
+        for (n = 0; Ctx->Mmu.On && n < NpuCores(Ctx); n++)
+            (VOID)NpuMmuEnsureLocked(Ctx, n);
+        NpuLockRelease(Ctx->BoLock);
+        NpuClkStart(Ctx);                   /* 1 GHz again, prepared from the start */
+        Ctx->InterruptsConnected = TRUE;
+    }
     NpuLockRelease(Ctx->JobLock);
     return status;
 }

@@ -88,7 +88,8 @@ typedef struct nmq_node {
     unsigned char NeedReset;        /* a job faulted: reset the core before the next */
     unsigned char FaultHeld;        /* Q[Head] faulted and dxgkrnl was told DMA_FAULTED */
     unsigned char Resetting;        /* a reset is under way: start nothing */
-    unsigned char Pad[3];
+    unsigned char ResetFirst;       /* a failed job's core is reset before any other job (NpuPerProcess) */
+    unsigned char Pad[2];
     unsigned int PreemptFence;
     unsigned int LastCompleted;
     unsigned int LastSubmitted;
@@ -101,12 +102,14 @@ typedef struct nmq_node {
 
 /*
  * The driver's side: may the core take a job now (no escaped job holds it,
- * none is about to), start one, free a stream slot.
+ * none is about to), start one, free a stream slot. Start returns 0 when the
+ * core may not run the job (its IOMMU is off) and has then written the job's
+ * status: the job completes as a failed one and the core is owed a reset.
  */
 typedef struct nmq_ops {
     void *Drv;
     int (*CoreBusy)(void *drv, unsigned int node);
-    void (*Start)(void *drv, unsigned int node, nmq_job *job);
+    int (*Start)(void *drv, unsigned int node, nmq_job *job);
     void (*SlotFree)(void *drv, void *ctx, unsigned int slot, unsigned int gen);
 } nmq_ops;
 
@@ -164,7 +167,17 @@ static __inline void nmq_advance(nmq_node *q, const nmq_ops *ops, nmq_note *note
         }
         if (ops->CoreBusy(ops->Drv, q->Node))
             break;
-        ops->Start(ops->Drv, q->Node, h);
+        if (!ops->Start(ops->Drv, q->Node, h)) {
+            ops->SlotFree(ops->Drv, h->Ctx, h->Slot, h->SlotGen);
+            q->NeedReset = 1;
+            q->Resetting = q->ResetFirst;
+            q->Faulted++;
+            q->Completed++;
+            q->LastCompleted = h->Fence;
+            nmq_note_add(notes, count, NMQ_NOTE_COMPLETED, q->Node, h->Fence, 0, 0);
+            nmq_pop(q);
+            continue;
+        }
         q->Running = 1;
         q->Started++;
         break;
@@ -208,6 +221,10 @@ static __inline void nmq_complete(nmq_node *q, int ok, int fault_report, int sta
             return;
         }
         q->NeedReset = 1;
+        /* What the failed job still has on the bus must not meet the next
+         * process's directory: the driver resets the core first, then calls
+         * nmq_reset_done. */
+        q->Resetting = q->ResetFirst;
     }
     ops->SlotFree(ops->Drv, h->Ctx, h->Slot, h->SlotGen);
     q->LastCompleted = h->Fence;

@@ -53,7 +53,13 @@ NmCreateDevice(
     dev->System = Arg->Flags.SystemDevice ? TRUE : FALSE;
     /* Called in the creating process (D3DKMTCreateDevice): its token
      * decides, as \\.\RKNPU's open does for rknpu.sys. */
-    dev->Admitted = NmCallerAdmitted(a);
+    dev->Admitted = NmCallerAdmitted(a, &dev->Admin);
+    /* a device that may not use the NPU runs nothing: no directory for it */
+    dev->Dom = dev->Admitted && !dev->System ? NpuDomGet(&a->Npu, PsGetCurrentProcess()) : &a->Npu.Mmu.Dom0;
+    if (dev->Dom == NULL) {
+        ExFreePoolWithTag(dev, NM_TAG);
+        return STATUS_NO_MEMORY;
+    }
     InterlockedIncrement(&a->Devices);
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
@@ -71,6 +77,7 @@ NmDestroyDevice(
     NM_ADAPTER *a = dev->Adapter;
 
     NpuM3FileCleanup(&a->Npu, (NPU_OWNER)dev);
+    NpuDomPut(&a->Npu, dev->Dom);
     InterlockedDecrement(&a->Devices);
     ExFreePoolWithTag(dev, NM_TAG);
     return STATUS_SUCCESS;
@@ -85,7 +92,7 @@ NmCtxRingFree(
 {
     if (Ctx->Ring) {
         NpuLockAcquire(A->Npu.BoLock);
-        NpuMmuUnmapLocked(&A->Npu, Ctx->RingDma, (SIZE_T)NM_SLOTS * NM_SLOT_BYTES);
+        NpuMmuUnmapLocked(&A->Npu, Ctx->Device->Dom, Ctx->RingDma, (SIZE_T)NM_SLOTS * NM_SLOT_BYTES);
         NpuLockRelease(A->Npu.BoLock);
         MmUnmapLockedPages(Ctx->Ring, Ctx->RingMdl);
         MmFreePagesFromMdl(Ctx->RingMdl);
@@ -137,7 +144,7 @@ NmCtxRingEnsure(
     }
     NpuDevZero(va, bytes);      /* write-combined (rknpu.h) */
     NpuLockAcquire(A->Npu.BoLock);
-    status = NpuMmuMapLocked(&A->Npu, mdl, bytes, FALSE, NULL, &dma);
+    status = NpuMmuMapLocked(&A->Npu, Ctx->Device->Dom, mdl, bytes, FALSE, NULL, &dma);
     NpuLockRelease(A->Npu.BoLock);
     if (!NT_SUCCESS(status)) {
         MmUnmapLockedPages(va, mdl);
@@ -262,7 +269,7 @@ NmHeapUnmap(
     if (Al->Bo.Cached && Al->Bo.Kva != NULL)
         RknpuDcCleanInvalidate(Al->Bo.Kva, Al->Bo.Size);
     NpuLockAcquire(A->Npu.BoLock);
-    NpuMmuClearLocked(&A->Npu, Al->Iova, Al->Size, Al->MappedPages);
+    NpuMmuClearLocked(&A->Npu, Al->Bo.Dom, Al->Iova, Al->Size, Al->MappedPages);
     mdl = Al->Mdl;
     va = Al->Bo.Kva;
     Al->Mdl = NULL;
@@ -409,8 +416,9 @@ NmAllocFree(
         if (Al->Mdl)
             NmHeapUnmap(A, Al);
         NpuLockAcquire(A->Npu.BoLock);
-        NpuMmuReleaseLocked(&A->Npu, Al->Iova, Al->Size, 0);
+        NpuMmuReleaseLocked(&A->Npu, Al->Bo.Dom, Al->Iova, Al->Size, 0);
         NpuLockRelease(A->Npu.BoLock);
+        NpuDomPut(&A->Npu, Al->Bo.Dom);
         InterlockedDecrement(&A->Heaps);
         InterlockedAdd(&A->HeapKib, -(LONG)(Al->Size >> 10));
     }
@@ -462,10 +470,18 @@ NmCreateAllocation(
         InitializeListHead(&al->Bo.Link);
         InitializeListHead(&al->Bo.HashLink);
         if (heap) {
+            /* D3DKMTCreateAllocation: still in the process that asked */
+            al->Bo.Dom = NpuDomGet(&a->Npu, PsGetCurrentProcess());
+            if (al->Bo.Dom == NULL) {
+                ExFreePoolWithTag(al, NM_TAG);
+                status = STATUS_NO_MEMORY;
+                break;
+            }
             NpuLockAcquire(a->Npu.BoLock);
             status = NpuMmuReserveLocked(&a->Npu, al->Size, &al->Iova);
             NpuLockRelease(a->Npu.BoLock);
             if (!NT_SUCCESS(status)) {
+                NpuDomPut(&a->Npu, al->Bo.Dom);
                 ExFreePoolWithTag(al, NM_TAG);
                 break;
             }
@@ -603,10 +619,17 @@ NmOpenAllocation(
     for (i = 0; i < Arg->NumAllocations; i++) {
         NM_ALLOCATION *al = NmAllocFromHandle(a, Arg->pOpenAllocation[i].hAllocation);
 
-        if (al != NULL && al->Device == NULL) {
+        if (al != NULL) {
             NpuLockAcquire(a->Npu.BoLock);
-            al->Device = dev;
-            al->Bo.Owner = (NPU_OWNER)dev;
+            /* a heap is in its process's directory only: a device of
+             * another process could name it and would fault */
+            if (al->Device == NULL && (al->Iova == 0 || al->Bo.Dom == dev->Dom)) {
+                al->Device = dev;
+                al->Bo.Owner = (NPU_OWNER)dev;
+                al->Opens = 0;
+            }
+            if (al->Device == dev)
+                al->Opens++;
             NpuLockRelease(a->Npu.BoLock);
         }
         Arg->pOpenAllocation[i].hDeviceSpecificAllocation = al;
@@ -620,8 +643,24 @@ NmCloseAllocation(
     const DXGKARG_CLOSEALLOCATION *Arg
     )
 {
-    UNREFERENCED_PARAMETER(hDevice);
-    UNREFERENCED_PARAMETER(Arg);
+    NM_DEVICE *dev = (NM_DEVICE *)hDevice;
+    NM_ADAPTER *a = dev->Adapter;
+    UINT i;
+
+    /* A shared heap outlives its first device. The next device may get that
+     * one's address, and must not own the heap by it. */
+    for (i = 0; i < Arg->NumAllocations; i++) {
+        NM_ALLOCATION *al = (NM_ALLOCATION *)Arg->pOpenHandleList[i];
+
+        if (al == NULL)
+            continue;
+        NpuLockAcquire(a->Npu.BoLock);
+        if (al->Device == dev && --al->Opens == 0) {
+            al->Device = NULL;
+            al->Bo.Owner = NULL;
+        }
+        NpuLockRelease(a->Npu.BoLock);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1462,7 +1501,8 @@ NmWriteStatus(
 
 /* ---- the queue's way back into the driver (nmqueue.h nmq_ops) ---- */
 
-/* An escaped SUBMIT holds the core, or is about to start it. */
+/* An escaped SUBMIT holds the core, or is about to start it; or an escape
+ * waits on or resets it (m3.c NpuCoreHold). */
 static int
 NmQCoreBusy(
     void *Drv,
@@ -1472,10 +1512,10 @@ NmQCoreBusy(
     NM_ADAPTER *a = (NM_ADAPTER *)Drv;
     CORE_STATE *core = &a->Npu.Core[N];
 
-    return a->Node[N].EscapeSubmitting != 0 || core->Job.InFlight || core->Job.CompletePending;
+    return a->Node[N].EscapeSubmitting != 0 || core->Hold != 0 || core->Job.InFlight || core->Job.CompletePending;
 }
 
-static void
+static int
 NmQStart(
     void *Drv,
     unsigned int N,
@@ -1487,8 +1527,12 @@ NmQStart(
     H->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     a->Node[N].ProgressQpc = H->StartQpc;
     a->Node[N].ProgressTasks = 0;
-    NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
-                          H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc);
+    if (NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
+                              H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc))
+        return 1;
+    /* the core's IOMMU is off: the job fails here (nmqueue.h) */
+    NmWriteStatus(a, N, H, &a->Npu.Core[N].Job);
+    return 0;
 }
 
 static void
@@ -1559,6 +1603,14 @@ NmNodeIsrLocked(
     if (q->S.Running && j->TasksDone != q->ProgressTasks) {
         q->ProgressTasks = j->TasksDone;
         q->ProgressQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    }
+    /* an escaped job failed (nmqueue.h ResetFirst says why this matters):
+     * the reset thread does what its WAIT would, which may never come */
+    if (q->S.ResetFirst && !q->S.Running && !j->InFlight && j->CompletePending && !j->FaultReset &&
+        (j->Result == RKNPU_JOB_MMU_FAULT || j->Result == RKNPU_JOB_DMA_ERROR)) {
+        j->FaultReset = TRUE;
+        q->S.NeedReset = 1;
+        q->S.Resetting = 1;
     }
     if (q->S.Running && !q->S.FaultHeld && !j->InFlight && j->CompletePending) {
         NmWriteStatus(A, N, nmq_head(&q->S), j);
@@ -1659,6 +1711,16 @@ NmNodeKick(
     k.A = A;
     k.Node = N;
     (VOID)NmSync(A, NmSyncKick, &k);
+}
+
+/* m3.c NpuCoreRelease */
+VOID
+NpuMcdmCoreKick(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    NmNodeKick((NM_ADAPTER *)Ctx->Adapter, N);
 }
 
 typedef struct _NM_DONE {
@@ -2004,6 +2066,10 @@ NmNodeReset(
         mmu = NpuMmuEnsureLocked(&A->Npu, N);
         NpuLockRelease(A->Npu.BoLock);
     }
+    /* what a failed job left on the bus may still be there: no other process's
+     * directory until a reset works (npudom.h); its jobs fail meanwhile */
+    if (!NT_SUCCESS(status) && A->Npu.Mmu.PerProcess)
+        InterlockedExchange(&A->Npu.Core[N].MmuReady, 0);
     t1 = KeQueryPerformanceCounter(NULL);
     InterlockedIncrement(&q->Resets);
     if (!NT_SUCCESS(status))
@@ -2070,6 +2136,115 @@ NmNodeRecover(
     NmNodeResetDone(A, N);
     *Fence = x.Fence;
     return status;
+}
+
+/*
+ * NpuPerProcess 1: a failed job leaves its node Resetting (nmqueue.h
+ * ResetFirst), and this thread resets the core and lets the node go on. The
+ * interrupt that ended the job cannot: the _DSM and a full IOMMU enable need
+ * PASSIVE_LEVEL. Without NpuPerProcess the next render does it, as before.
+ */
+static BOOLEAN
+NmResetOwed(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    const nmq_node *q = &A->Node[N].S;
+    const CORE_JOB *j = &A->Npu.Core[N].Job;
+
+    /* an escaped job's completion is the DPC's to take first */
+    return q->ResetFirst && q->Resetting && q->NeedReset && !j->InFlight && !j->CompletePending;
+}
+
+/* From the DPC, and wherever a start may have failed. IRQL <= DISPATCH_LEVEL. */
+VOID
+NmResetWakeIfOwed(
+    _In_ NM_ADAPTER *A
+    )
+{
+    ULONG n;
+
+    if (A->ResetThread == NULL)
+        return;
+    for (n = 0; n < NM_CORE_NODES; n++)
+        if (NmResetOwed(A, n)) {
+            KeSetEvent(&A->ResetWake, IO_NO_INCREMENT, FALSE);
+            return;
+        }
+}
+
+static KSTART_ROUTINE NmResetWorker;
+
+static VOID
+NmResetWorker(
+    _In_ PVOID Context
+    )
+{
+    NM_ADAPTER *a = (NM_ADAPTER *)Context;
+    ULONG n;
+
+    for (;;) {
+        (VOID)KeWaitForSingleObject(&a->ResetWake, Executive, KernelMode, FALSE, NULL);
+        if (a->ResetStop)
+            break;
+        for (n = 0; n < NM_CORE_NODES; n++)
+            while (NmResetOwed(a, n) && !a->ResetStop) {
+                (VOID)NmNodeReset(a, n);
+                /* clears NeedReset and starts the next job; that may fail
+                 * too and owe the next reset, hence the loop */
+                NmNodeResetDone(a, n);
+            }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* From NmStartDevice, before dxgkrnl sends a job. */
+NTSTATUS
+NmResetStart(
+    _In_ NM_ADAPTER *A
+    )
+{
+    HANDLE h;
+    PVOID thread = NULL;
+    NTSTATUS status;
+    ULONG n;
+
+    if (!A->Npu.Mmu.PerProcess || !A->Npu.Mmu.On || A->ResetThread != NULL)
+        return STATUS_SUCCESS;
+    KeInitializeEvent(&A->ResetWake, SynchronizationEvent, FALSE);
+    A->ResetStop = 0;
+    status = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, NmResetWorker, A);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &thread, NULL);
+    if (!NT_SUCCESS(status)) {
+        InterlockedExchange(&A->ResetStop, 1);
+        KeSetEvent(&A->ResetWake, IO_NO_INCREMENT, FALSE);
+        (VOID)ZwWaitForSingleObject(h, FALSE, NULL);
+        ZwClose(h);
+        return status;
+    }
+    ZwClose(h);
+    A->ResetThread = (PKTHREAD)thread;
+    for (n = 0; n < NM_CORE_NODES; n++)
+        A->Node[n].S.ResetFirst = 1;
+    return STATUS_SUCCESS;
+}
+
+/* From NmStopDevice, while the hardware is still there. */
+VOID
+NmResetStop(
+    _In_ NM_ADAPTER *A
+    )
+{
+    if (A->ResetThread == NULL)
+        return;
+    InterlockedExchange(&A->ResetStop, 1);
+    KeSetEvent(&A->ResetWake, IO_NO_INCREMENT, FALSE);
+    (VOID)KeWaitForSingleObject(A->ResetThread, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(A->ResetThread);
+    A->ResetThread = NULL;
 }
 
 /* Adapter-wide: every core stopped and reset; every node's last completed

@@ -211,6 +211,7 @@
 #define RKNPU_INFO_INTERRUPTS_CONNECTED 0x00000001u  /* D0, interrupts enabled */
 #define RKNPU_INFO_CLOCKS_VALID         0x00000002u  /* the clocks block below was read */
 #define RKNPU_INFO_DOMAINS_ON           0x00000004u  /* the same test as the SSDT's _STA */
+#define RKNPU_INFO_PER_PROCESS          0x00000008u  /* one IOMMU directory for each process (NpuPerProcess = 1) */
 
 /* One core, read at the time of the call (all reads, no writes). */
 typedef struct rknpu_core_info {
@@ -320,7 +321,9 @@ typedef struct rknpu_info {
     unsigned int m7_version;            /* RKNPU_M7_VERSION */
     /* M8 (0 from an M7 driver) */
     unsigned int m8_version;            /* RKNPU_M8_VERSION */
-    unsigned int reserved[2];
+    /* 0 from a driver without NpuPerProcess */
+    unsigned int directories;           /* processes with an IOMMU directory of their own now */
+    unsigned int mmu_switches;          /* times a core went to another directory */
 } rknpu_info;
 
 /* ---- READ_REGS ---------------------------------------------------------- */
@@ -440,6 +443,18 @@ typedef struct rknpu_submit_in {
     unsigned int reserved;
     rknpu_task tasks[RKNPU_MAX_TASKS];
 } rknpu_submit_in;
+
+/*
+ * Who may leave RKNPU_SUBMIT_COPY out: administrators and SYSTEM (rknputest's
+ * M3 tests). A stream that runs in place lies in a buffer the NPU can write,
+ * so a job of the same caller can change it after the check, and what then
+ * runs was checked by nobody. An ordinary user's SUBMIT without the flag is
+ * refused with STATUS_ACCESS_DENIED.
+ */
+static __inline int rknpu_submit_copy_ok(unsigned int flags, int admin)
+{
+    return admin || (flags & RKNPU_SUBMIT_COPY) != 0;
+}
 
 /* SUBMIT, out. */
 typedef struct rknpu_submit_out {

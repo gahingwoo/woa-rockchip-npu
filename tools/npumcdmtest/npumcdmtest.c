@@ -38,6 +38,12 @@
  *                        dxgkrnl's events; then burn B seconds (default 10,
  *                        0 for none). One run is one TDR.
  *
+ *   npumcdmtest reset [S]
+ *                        core resets over the escape, on every core in turn,
+ *                        for S seconds (default 60): run it beside a burn in
+ *                        another window. A busy core refuses, that is counted.
+ *                        No job may fail or give a wrong result meanwhile.
+ *
  * Exit: 0 the NPU adapter answered the escape round trip (burn: every
  * round exact, every core used ran jobs, none faulted, no reset; hang:
  * one engine reset on that core only, then the burn passed); 1 no rknpumcdm
@@ -1237,6 +1243,52 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
     return bad || r ? 2 : 0;
 }
 
+/* Escaped core resets beside another program's jobs (see the top). */
+static int resets(KMT_HANDLE adapter, unsigned int secs)
+{
+    KMT_CREATEDEVICE cd;
+    KMT_DESTROYDEVICE dd;
+    ULONGLONG t0 = GetTickCount64();
+    unsigned int core = 0, got, done = 0, busy = 0, failed = 0, off = 0;
+    LONG st = 0;
+
+    memset(&cd, 0, sizeof(cd));
+    cd.u.hAdapter = adapter;
+    st = kmt.CreateDevice(&cd);
+    if (st < 0) {
+        printf("FAIL: D3DKMTCreateDevice 0x%08lx\n", (unsigned long)st);
+        return 2;
+    }
+    while (GetTickCount64() - t0 < (ULONGLONG)secs * 1000) {
+        rknpu_reset_in in;
+        rknpu_reset_out out;
+        int r;
+
+        memset(&in, 0, sizeof(in));
+        memset(&out, 0, sizeof(out));
+        in.core = core;
+        core = (core + 1) % RKNPU_NUM_CORES;
+        r = escape_ioctl(adapter, cd.hDevice, IOCTL_RKNPU_RESET, &in, sizeof(in), &out, sizeof(out), &got, &st);
+        if (r == -EBUSY) {
+            busy++;
+        } else if (r || out.dsm_status || out.dsm_return) {
+            if (failed++ < 5)
+                printf("reset: core %u: errno %d, _DSM 0x%08x returned %u\n", in.core, -r, out.dsm_status,
+                       out.dsm_return);
+        } else {
+            done++;
+            if (!(out.mmu_status[0] & 1))
+                off++;
+        }
+        Sleep(1);
+    }
+    dd.hDevice = cd.hDevice;
+    (void)kmt.DestroyDevice(&dd);
+    printf("RESULT: reset: %u done, %u refused because the core was busy, %u failed, %u left the IOMMU off\n", done,
+           busy, failed, off);
+    return failed || off || !done ? 2 : 0;
+}
+
 /* The adapter that answers the ping, opened (by the first method that finds it). */
 static KMT_HANDLE open_npu(void)
 {
@@ -1311,6 +1363,19 @@ int main(int argc, char **argv)
             return 1;
         }
         rc = hang(a, argc - 2, argv + 2);
+        ca.hAdapter = a;
+        (void)kmt.CloseAdapter(&ca);
+        return rc;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "reset")) {
+        KMT_HANDLE a = open_npu();
+        KMT_CLOSEADAPTER ca;
+
+        if (!a) {
+            printf("RESULT: no rknpumcdm adapter by any method\n");
+            return 1;
+        }
+        rc = resets(a, argc >= 3 && atoi(argv[2]) > 0 ? (unsigned int)atoi(argv[2]) : 60);
         ca.hAdapter = a;
         (void)kmt.CloseAdapter(&ca);
         return rc;

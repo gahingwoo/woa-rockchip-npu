@@ -513,6 +513,8 @@ NmNpuHzNow(
     return c.dsu0_hz;
 }
 
+static NTSTATUS APIENTRY NmStopDevice(IN_CONST_PVOID Context);
+
 static NTSTATUS APIENTRY
 NmStartDevice(
     IN_CONST_PVOID Context,
@@ -556,12 +558,18 @@ NmStartDevice(
     NmLog(a, L"Core0Version", NpuRd(&a->Npu, NpuCoreBase(&a->Npu, 0) + PC_VERSION));
     NmTsadcStart(a);
     a->Npu.InterruptsConnected = TRUE;
+    a->PoweredDown = FALSE;
     a->Started = TRUE;
     /* 1 GHz while working, if the firmware offers it (clock.c); needs Started
      * for _DSM. dxgkrnl sends no job before this returns. */
     NpuClkStart(&a->Npu);
     NmLog(a, L"ClockOfferHz", a->Npu.Clk.OfferHz);
     NmPageStart(a);
+    status = NmResetStart(a);
+    if (!NT_SUCCESS(status)) {
+        (VOID)NmStopDevice(a);
+        return NmRet(a, L"Fail_ResetWorker", status);
+    }
     /* the "RK3576 NPU" counter sets, as rknpu.sys registers them (perf.c) */
     NpuPerfRegister(&a->Npu);
     NmLog(a, L"Started", 1);
@@ -576,6 +584,7 @@ NmStopDevice(
     NM_ADAPTER *a = (NM_ADAPTER *)Context;
 
     NmLog(a, L"Stopped", 1);
+    NmResetStop(a);
     NmPageStop(a);      /* what was recorded runs while the IOMMU is still there */
     if (a->Started) {
         a->Npu.InterruptsConnected = FALSE;
@@ -622,7 +631,8 @@ NmDispatchIoRequest(
     return STATUS_NOT_SUPPORTED;
 }
 
-/* No power control: the firmware powers and clocks the NPU, as for rknpu.sys. */
+/* No power control: the firmware powers and clocks the NPU, as for rknpu.sys.
+ * But what it sets up after a sleep has the IOMMUs off (m3.c). */
 static NTSTATUS APIENTRY
 NmSetPowerState(
     IN_CONST_PVOID Context,
@@ -636,6 +646,20 @@ NmSetPowerState(
     UNREFERENCED_PARAMETER(Action);
     if (Uid == DISPLAY_ADAPTER_HW_ID && a)
         NmLog(a, L"AdapterPowerState", (ULONG)State);
+    if (Uid == DISPLAY_ADAPTER_HW_ID && a && a->Started) {
+        if (State != PowerDeviceD0 && !a->PoweredDown) {
+            a->PoweredDown = TRUE;
+            NpuMcdmPowerDown(&a->Npu);
+        } else if (State == PowerDeviceD0 && a->PoweredDown) {
+            NTSTATUS status = NpuMcdmPowerUp(&a->Npu);
+            ULONG n;
+
+            a->PoweredDown = FALSE;
+            NmLog(a, L"PowerUp", (ULONG)status);
+            for (n = 0; n < NM_CORE_NODES; n++)
+                NmNodeKick(a, n);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -652,6 +676,7 @@ NmUnload(
     VOID
     )
 {
+    NpuMapNotifyStop();
 }
 
 static NTSTATUS APIENTRY
@@ -794,6 +819,7 @@ NmDpcRoutine(
             if (n < NM_CORE_NODES)
                 NmNodeKick(a, n);       /* and a dxgkrnl job waiting for that core starts */
         }
+    NmResetWakeIfOwed(a);
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
 }
 
@@ -1155,6 +1181,7 @@ DriverEntry(
     )
 {
     DRIVER_INITIALIZATION_DATA init;
+    NTSTATUS status;
 
     RtlZeroMemory(&init, sizeof(init));
     init.Version = NM_DDI_INTERFACE;
@@ -1209,5 +1236,11 @@ DriverEntry(
     init.DxgkDdiSetVirtualMachineData = NmSetVirtualMachineData;
     init.DxgkDdiCollectDiagnosticInfo = NmCollectDiagnosticInfo;
 
-    return DxgkInitialize(DriverObject, RegistryPath, &init);
+    status = NpuMapNotifyStart();   /* m3.c: user mappings end with their process */
+    if (!NT_SUCCESS(status))
+        return status;
+    status = DxgkInitialize(DriverObject, RegistryPath, &init);
+    if (!NT_SUCCESS(status))
+        NpuMapNotifyStop();
+    return status;
 }

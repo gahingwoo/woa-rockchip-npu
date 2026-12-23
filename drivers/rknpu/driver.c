@@ -60,6 +60,7 @@
 #include <acpiioct.h>      /* NpuOsEvalAcpi */
 
 DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_UNLOAD NpuEvtDriverUnload;
 EVT_WDF_DRIVER_DEVICE_ADD NpuEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE NpuEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE NpuEvtReleaseHardware;
@@ -71,6 +72,7 @@ EVT_WDF_INTERRUPT_DPC NpuEvtDpc;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL NpuEvtIoDeviceControl;
 EVT_WDF_IO_IN_CALLER_CONTEXT NpuEvtIoInCallerContext;
 EVT_WDF_FILE_CLEANUP NpuEvtFileCleanup;
+EVT_WDF_FILE_CLOSE NpuEvtFileClose;
 EVT_WDF_DEVICE_FILE_CREATE NpuEvtFileCreate;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP NpuEvtDeviceCleanup;
 
@@ -359,6 +361,18 @@ NpuEvtFileCleanup(
     NpuM3FileCleanup(GetContext(WdfFileObjectGetDevice(FileObject)), FileObject);
 }
 
+/* No request of the handle is left. */
+VOID
+NpuEvtFileClose(
+    _In_ WDFFILEOBJECT FileObject
+    )
+{
+    PFILE_CONTEXT f = GetFileContext(FileObject);
+
+    NpuDomPut(GetContext(WdfFileObjectGetDevice(FileObject)), f->Dom);
+    f->Dom = NULL;
+}
+
 VOID
 NpuEvtDeviceCleanup(
     _In_ WDFOBJECT Object
@@ -429,14 +443,50 @@ NpuEvtFileCreate(
     )
 {
     PDEVICE_CONTEXT ctx = GetContext(Device);
+    BOOLEAN admin = WdfRequestGetRequestorMode(Request) != UserMode || NpuCallerIsAdmin(Request);
+    PEPROCESS process;
 
-    UNREFERENCED_PARAMETER(FileObject);
-    if (WdfRequestGetRequestorMode(Request) == UserMode && !NpuCallerIsAdmin(Request) &&
-        !(ctx->UserAccess && ctx->Mmu.On)) {
+    GetFileContext(FileObject)->Admin = admin;
+    if (!admin && !(ctx->UserAccess && ctx->Mmu.On)) {
         WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
         return;
     }
-    WdfRequestComplete(Request, STATUS_SUCCESS);
+    /* the opener's directory, wherever the handle goes later */
+    process = IoGetRequestorProcess(WdfRequestWdmGetIrp(Request));
+    GetFileContext(FileObject)->Dom = NpuDomGet(ctx, process ? process : PsGetCurrentProcess());
+    WdfRequestComplete(Request, GetFileContext(FileObject)->Dom ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES);
+}
+
+BOOLEAN
+NpuOwnerIsAdmin(
+    _In_opt_ NPU_OWNER Owner
+    )
+{
+    return Owner != NULL && GetFileContext(Owner)->Admin;
+}
+
+BOOLEAN
+NpuOwnerIsClosed(
+    _In_opt_ NPU_OWNER Owner
+    )
+{
+    return Owner == NULL || GetFileContext(Owner)->Closed;
+}
+
+PNPU_DOM
+NpuOwnerDom(
+    _In_ NPU_OWNER Owner
+    )
+{
+    return GetFileContext(Owner)->Dom;
+}
+
+VOID
+NpuOwnerClose(
+    _In_ NPU_OWNER Owner
+    )
+{
+    GetFileContext(Owner)->Closed = TRUE;
 }
 
 /*
@@ -489,7 +539,7 @@ NpuEvtDeviceAdd(
     )
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
-    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES attr, fattr;
     WDF_FILEOBJECT_CONFIG fcfg;
     WDF_IO_QUEUE_CONFIG qcfg;
     WDFDEVICE device;
@@ -517,8 +567,9 @@ NpuEvtDeviceAdd(
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = NpuEvtD0ExitPreInterrupts;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
-    WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NpuEvtFileCreate, WDF_NO_EVENT_CALLBACK, NpuEvtFileCleanup);
-    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, WDF_NO_OBJECT_ATTRIBUTES);
+    WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NpuEvtFileCreate, NpuEvtFileClose, NpuEvtFileCleanup);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fattr, FILE_CONTEXT);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, &fattr);
     WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, NpuEvtIoInCallerContext);
 
     /* M6: not exclusive; charsiu opens one handle per core. Each handle
@@ -581,6 +632,15 @@ NpuEvtDeviceAdd(
     return STATUS_SUCCESS;
 }
 
+VOID
+NpuEvtDriverUnload(
+    _In_ WDFDRIVER Driver
+    )
+{
+    UNREFERENCED_PARAMETER(Driver);
+    NpuMapNotifyStop();
+}
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -588,9 +648,14 @@ DriverEntry(
     )
 {
     WDF_DRIVER_CONFIG cfg;
+    NTSTATUS status;
 
     WDF_DRIVER_CONFIG_INIT(&cfg, NpuEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    cfg.EvtDriverUnload = NpuEvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        return status;
+    return NpuMapNotifyStart();     /* m3.c: user mappings end with their process */
 }
 
 /*

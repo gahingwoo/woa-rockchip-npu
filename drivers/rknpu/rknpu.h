@@ -20,6 +20,7 @@
 
 #include "rknpu_ioctl.h"
 #include "rknpu_regcmd.h"
+#include "npudom.h"         /* the IOMMU registers and tables, and the switch */
 
 #define RKNPU_LOG(fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rknpu: " fmt "\n", __VA_ARGS__)
@@ -69,34 +70,6 @@
 #define RK3576_TASK_PP_EN       (1u << 16)
 #define RK3576_TASK_COUNT_CLEAR (1u << 17)
 #define RK3576_TASK_LAST_LAYER_CLEAR (1u << 18)
-#define RK_MMU_STATUS_PAGING    0x00000001u
-
-/* IOMMU (rockchip-iommu.c) */
-#define RK_MMU_DTE_ADDR         0x00u
-#define RK_MMU_STATUS           0x04u
-#define RK_MMU_COMMAND          0x08u   /* M6 */
-#define RK_MMU_PAGE_FAULT_ADDR  0x0Cu
-#define RK_MMU_ZAP_ONE_LINE     0x10u   /* M6 */
-#define RK_MMU_INT_RAWSTAT      0x14u
-#define RK_MMU_INT_CLEAR        0x18u
-#define RK_MMU_INT_MASK         0x1Cu
-#define RK_MMU_INT_STATUS       0x20u
-#define RK_MMU_AUTO_GATING      0x24u   /* M6 */
-
-/* M6: RK_MMU_STATUS bits, RK_MMU_COMMAND values, interrupt bits */
-#define RK_MMU_ST_PAGE_FAULT_ACTIVE 0x00000002u
-#define RK_MMU_ST_STALL_ACTIVE  0x00000004u
-#define RK_MMU_CMD_ENABLE_PAGING    0u
-#define RK_MMU_CMD_DISABLE_PAGING   1u
-#define RK_MMU_CMD_ENABLE_STALL     2u
-#define RK_MMU_CMD_DISABLE_STALL    3u
-#define RK_MMU_CMD_ZAP_CACHE        4u
-#define RK_MMU_CMD_PAGE_FAULT_DONE  5u
-#define RK_MMU_CMD_FORCE_RESET      6u
-#define RK_MMU_IRQ_PAGE_FAULT   0x01u
-#define RK_MMU_IRQ_BUS_ERROR    0x02u
-#define RK_MMU_IRQ_MASK         (RK_MMU_IRQ_PAGE_FAULT | RK_MMU_IRQ_BUS_ERROR)
-#define RK_MMU_DISABLE_FETCH_DTE_TIME_LIMIT 0x80000000u   /* AUTO_GATING bit 31 */
 
 /* M6: the NPU address space, in 64 KiB chunks (iommu.c) */
 #define NPU_IOVA_CHUNK_SHIFT    16u
@@ -168,24 +141,52 @@ typedef struct _NPU_BO {
     BOOLEAN         IovaMapped;     /* M6: in the page table (iommu.c) */
     PVOID           UserVa;         /* the caller's mapping, or NULL */
     PEPROCESS       Process;        /* referenced while UserVa is set */
+    LIST_ENTRY      MapLink;        /* on m3.c's list of user mappings while UserVa is set */
     NPU_OWNER       Owner;
+    struct _NPU_DOM *Dom;           /* whose directory has it: the owner's, which outlives it */
 } NPU_BO, *PNPU_BO;
 
 #define RKNPU_BO_HASH           256u
 
+/* M4: a core's copy arena: the streams that run (m3.c NpuArenaEnsure). */
+typedef struct _NPU_ARENA {
+    PUCHAR          Kva;
+    PHYSICAL_ADDRESS Pa;
+    ULONG           Dma;            /* M6: its NPU address (= Pa in bypass mode) */
+    PMDL            Mdl;            /* M6, IOMMU mode: its pages */
+} NPU_ARENA;
+
 /*
- * M6: the driver's NPU address space (iommu.c). One page directory, its page
- * tables allocated as needed, all write-combined so the IOMMU (not coherent)
- * sees every write after a barrier; every one of the four IOMMU instances
- * points at it. BoLock protects all of it.
+ * A page directory, its page tables allocated as needed, all write-combined
+ * so the IOMMU (not coherent) sees every write after a barrier. Dom0 is the
+ * device's: everybody's with NpuPerProcess 0 (the default). With 1 every
+ * process that uses the NPU has one of its own (npudom.h), with its buffers
+ * and its copy arenas in it and nothing of another process; Dom0 is then
+ * empty and what an idle core is given when a process is gone. Handles,
+ * D3DKMT devices and heaps hold references. BoLock.
  */
-typedef struct _NPU_MMU {
-    BOOLEAN         On;             /* IOMMU mode (Device Parameters\M6Iommu, default 1) */
+typedef struct _NPU_DOM {
+    LIST_ENTRY      Link;           /* Mmu.Doms; not Dom0 */
+    LONG            Refs;
+    PEPROCESS       Process;        /* referenced, so its address names no other */
     PULONG          Dt;             /* 1024 directory entries */
     PHYSICAL_ADDRESS DtPa;
     PULONG          Pt[NPU_PT_ENTRIES];
     PHYSICAL_ADDRESS PtPa[NPU_PT_ENTRIES];
-    ULONG           PtPages;        /* the directory included */
+    NPU_ARENA       Arena[RKNPU_NUM_CORES];     /* JobLock */
+} NPU_DOM, *PNPU_DOM;
+
+/*
+ * M6: the driver's NPU address space (iommu.c): one for the device, whoever's
+ * directory an address is in. BoLock protects all of it.
+ */
+typedef struct _NPU_MMU {
+    BOOLEAN         On;             /* IOMMU mode (Device Parameters\M6Iommu, default 1) */
+    BOOLEAN         PerProcess;     /* Device Parameters\NpuPerProcess = 1, default 0 */
+    NPU_DOM         Dom0;
+    LIST_ENTRY      Doms;
+    ULONG           DomCount;       /* on Doms */
+    ULONG           PtPages;        /* all directories and tables */
     RTL_BITMAP      Chunks;         /* NPU_IOVA_CHUNKS bits, one per 64 KiB */
     PULONG          ChunkBits;
     PNPU_BO        *ChunkOwner;     /* NPU_IOVA_CHUNKS entries: the buffer, or NULL */
@@ -247,12 +248,18 @@ typedef struct _CORE_STATE {
 #else
     KSPIN_LOCK      IntLock;        /* rknpu_os.h, NpuIntLock */
     KIRQL           IntIrql;
+    LONG            Hold;           /* an escape waits on or resets the core: dxgkrnl's queue
+                                     * starts nothing (interrupt lock; m3.c NpuCoreHold) */
+    BOOLEAN         MmuBlocked;     /* a reset is under way: NpuMmuEnsureLocked leaves the
+                                     * IOMMU to it (BoLock) */
 #endif
     ULONG           Gsiv;
     volatile LONG   IsrCount;
     volatile LONG   IsrUnclaimed;
     volatile LONG   DpcCount;
     volatile LONG   MmuReady;       /* paging is on, as the driver left it (iommu.c) */
+    npud_core       Walk;           /* the directory the IOMMUs have (npudom.h): KMDF JobLock and
+                                     * BoLock, rknpumcdm the interrupt lock */
     BOOLEAN         MmuMasked;      /* rknpumcdm: a fault with no job masked the IOMMU's interrupt (interrupt lock) */
     ULONG           LastPcStatus;
     ULONG           LastMmuIntStatus[RKNPU_MMUS_PER_CORE];
@@ -267,11 +274,7 @@ typedef struct _CORE_STATE {
     volatile LONG   JobsTimedOut;
     volatile LONG   Resets;
 
-    /* M4: the copy arena, allocated by the first RKNPU_SUBMIT_COPY on the core */
-    PUCHAR          Arena;
-    PHYSICAL_ADDRESS ArenaPa;
-    ULONG           ArenaDma;       /* M6: its NPU address (= ArenaPa in bypass mode) */
-    PMDL            ArenaMdl;       /* M6, IOMMU mode: its pages */
+    /* M4: the copy arenas are in NPU_DOM */
     PUCHAR          ArenaShadow;    /* M8: a cached, driver-only copy where the streams are checked */
 
     /* M8: where SUBMIT's time goes (QPC ticks, JobLock) */
@@ -388,6 +391,14 @@ typedef struct _INTERRUPT_CONTEXT {
 } INTERRUPT_CONTEXT, *PINTERRUPT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(INTERRUPT_CONTEXT, GetInterruptContext)
+
+typedef struct _FILE_CONTEXT {
+    BOOLEAN         Admin;          /* who opened the handle (driver.c NpuEvtFileCreate) */
+    BOOLEAN         Closed;         /* NpuM3FileCleanup ran (JobLock and BoLock) */
+    PNPU_DOM        Dom;            /* from create to close; NULL if the create was refused */
+} FILE_CONTEXT, *PFILE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext)
 #endif
 
 static __forceinline ULONG NpuRd(PDEVICE_CONTEXT c, ULONG off)
@@ -489,6 +500,15 @@ NTSTATUS NpuOsEvalAcpi(_In_ PDEVICE_CONTEXT Ctx, _In_reads_bytes_(InLen) PVOID I
                        _Out_writes_bytes_(OutLen) PVOID Out, _In_ ULONG OutLen, _Out_ ULONG_PTR *Got);
 
 /* m3.c */
+/* driver.c or rknpumcdm/escape.c: opened by an administrator, SYSTEM or the kernel */
+BOOLEAN NpuOwnerIsAdmin(_In_opt_ NPU_OWNER Owner);
+/* its cleanup has run: nothing more is entered for it (JobLock or BoLock held) */
+BOOLEAN NpuOwnerIsClosed(_In_opt_ NPU_OWNER Owner);
+VOID NpuOwnerClose(_In_ NPU_OWNER Owner);
+/* its directory (&Mmu.Dom0 with NpuPerProcess 0) */
+PNPU_DOM NpuOwnerDom(_In_ NPU_OWNER Owner);
+NTSTATUS NpuMapNotifyStart(VOID);       /* DriverEntry; the driver does not load without it */
+VOID NpuMapNotifyStop(VOID);            /* unload */
 NTSTATUS NpuM3DeviceInit(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuM3D0Entry(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuM3D0Exit(_In_ PDEVICE_CONTEXT Ctx);
@@ -518,9 +538,16 @@ VOID NpuPerfJobDoneLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 /* iommu.c (M6). BoLock held for everything but Init, Free and the ISR part. */
 NTSTATUS NpuMmuInit(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuMmuFree(_In_ PDEVICE_CONTEXT Ctx);
-NTSTATUS NpuMmuMapLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PMDL Mdl, _In_ SIZE_T Size, _In_ BOOLEAN Writable,
+/* A process's directory, made if needed, with a reference; NULL without memory.
+ * No lock held, PASSIVE_LEVEL. */
+PNPU_DOM NpuDomGet(_In_ PDEVICE_CONTEXT Ctx, _In_ PEPROCESS Process);
+VOID NpuDomPut(_In_ PDEVICE_CONTEXT Ctx, _In_opt_ PNPU_DOM Dom);
+/* Before a job of Dom's process on core N, which has none: FALSE, do not start it. */
+BOOLEAN NpuMmuUse(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_ PNPU_DOM Dom);
+VOID NpuArenaFree(_In_ PDEVICE_CONTEXT Ctx, _In_ PNPU_DOM Dom, _In_ ULONG N);    /* m3.c */
+NTSTATUS NpuMmuMapLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PNPU_DOM Dom, _In_ PMDL Mdl, _In_ SIZE_T Size, _In_ BOOLEAN Writable,
                          _In_opt_ PNPU_BO Bo, _Out_ ULONG *Iova);
-VOID NpuMmuUnmapLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T Size);
+VOID NpuMmuUnmapLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PNPU_DOM Dom, _In_ ULONG Iova, _In_ SIZE_T Size);
 PNPU_BO NpuMmuOwnerLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova);
 NTSTATUS NpuMmuEnsureLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 #ifdef RKNPU_MCDM
@@ -536,18 +563,22 @@ NTSTATUS NpuMmuReserveLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ SIZE_T Size, _Out_ U
 NTSTATUS NpuMmuMapAtLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T ReservedSize,
                            _In_reads_(Pages) const PFN_NUMBER *Pfn, _In_ ULONG Pages, _In_ BOOLEAN Writable,
                            _In_ PNPU_BO Bo);
-VOID NpuMmuClearLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T ReservedSize, _In_ ULONG Pages);
-VOID NpuMmuReleaseLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG Iova, _In_ SIZE_T ReservedSize,
+VOID NpuMmuClearLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PNPU_DOM Dom, _In_ ULONG Iova, _In_ SIZE_T ReservedSize,
+                       _In_ ULONG Pages);
+VOID NpuMmuReleaseLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PNPU_DOM Dom, _In_ ULONG Iova, _In_ SIZE_T ReservedSize,
                          _In_ ULONG MappedPages);
 NTSTATUS NpuMcdmCopyStreamsLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER Owner, _In_ ULONG N,
                                   _Inout_updates_(Count) rknpu_task *Tasks, _In_ ULONG Count,
                                   _Out_writes_bytes_(DstBytes) PUCHAR Dst, _In_ ULONG DstDma, _In_ ULONG DstBytes,
                                   _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _Out_ ULONG *Key);
-VOID NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
+BOOLEAN NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
                            _In_ ULONG Count, _In_ NPU_OWNER Owner, _In_ ULONG CbufKey, _In_ ULONGLONG Seq,
                            _In_ LONGLONG SubmitQpc);
 BOOLEAN NpuMcdmJobStopLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+VOID NpuMcdmPowerDown(_In_ PDEVICE_CONTEXT Ctx);
+NTSTATUS NpuMcdmPowerUp(_In_ PDEVICE_CONTEXT Ctx);
+VOID NpuMcdmCoreKick(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);   /* rknpumcdm/command.c */
 #endif
 
 /* clock.c */
