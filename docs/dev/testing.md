@@ -9,6 +9,11 @@ What CI checks, and how a board run is done.
   in-memory stand-in for the driver (`tools/rknputest/fakedev.c`), including
   two threads with overlapping jobs, the CBUF collision case, and a run
   under the old M3 busy rule that must fail.
+- `make -C port check`: charsiu's device layer on an in-memory driver, and
+  the drivers' own code on a made-up NPU: `domtest` (two processes and the
+  IOMMU) and `drvtest` (`m3.c`, `iommu.c` and `hw.c` of both drivers, under
+  programs that are killed, hang, fault, never wait, or go through a sleep;
+  `drvtest SEED STEPS` tries more).
 - `tools/m3gen`: the GEMM register streams and the allow list, regenerated
   and compared byte for byte with what is checked in.
 - The board scripts (`tools/m4`, `m6`, `m7`) must parse.

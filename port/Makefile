@@ -185,6 +185,15 @@ $(B)/host/domtest: test/domtest.c test/xport_fake.c $(CHARSIU)/src/job_rk3588.c 
                    | test/simmmu.h $(TOP)/drivers/rknpu/npudom.h $(B)/host
 	$(CC) $(HCFLAGS) -DRKNPU_FAKE_SIM -fsanitize=address,undefined -o $@ $^ -lm -lpthread
 
+# the driver's own m3.c, iommu.c and hw.c on a made-up NPU, under programs that
+# misbehave: as rknpu.sys has them, and as rknpumcdm.sys does (test/wdk: the
+# kernel they are compiled against)
+DRV      := $(addprefix $(TOP)/drivers/rknpu/,m3.c iommu.c hw.c)
+DRV_H    := $(wildcard $(TOP)/drivers/rknpu/*.h test/wdk/*.h)
+$(B)/host/drvtest $(B)/host/drvtest-mcdm: test/drvtest.c $(DRV) $(DRV_H) $(TOP)/include/rknpu_ioctl.h | $(B)/host
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -fsanitize=address,undefined \
+	    -Itest/wdk -I$(TOP)/include $(if $(findstring mcdm,$@),-DRKNPU_MCDM) -o $@ test/drvtest.c $(DRV)
+
 # MCDM M0: the escape tunnel's layout, checks, errnos and a round trip
 # through a stand-in for drivers/rknpumcdm/escape.c
 $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_escape.h \
@@ -206,10 +215,11 @@ $(B)/host/topotest: test/topotest.c compat/cpu_topo.h $(CHARSIU)/src/sched.h | $
 	$(CC) $(HCFLAGS) -I$(CHARSIU)/src -fsanitize=address,undefined -o $@ test/topotest.c
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
-      $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake $(B)/host/domtest
+      $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake $(B)/host/domtest \
+      $(B)/host/drvtest $(B)/host/drvtest-mcdm
 
 check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake \
-       $(B)/host/domtest
+       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm
 	$(B)/host/devtest
 	$(B)/host/escapetest
 	$(B)/host/mcdmtest
@@ -218,6 +228,8 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_PER_PROCESS=1 $(B)/host/npu_cache_test-fake 1 1
 	$(B)/host/domtest shared
 	$(B)/host/domtest per-process
+	$(B)/host/drvtest
+	$(B)/host/drvtest-mcdm
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \
 	    test $$? = 1 && grep -q '^FAIL: ' $(B)/host/stale.txt
 

@@ -40,7 +40,10 @@ page-table format.
   nothing needs doing); paging goes off before a `_DSM` core reset and at D0
   exit, so the next OS finds what the firmware left.
 - A page fault stops the job with `RKNPU_JOB_MMU_FAULT`; WAIT resets the
-  core and returns the fault address.
+  core and returns the fault address. If nobody waits, because the program
+  was killed, the next SUBMIT resets the core before it starts its job.
+- A job nobody waits for is stopped when another SUBMIT wants its core and it
+  has run for 10 s, the longest a WAIT may last.
 - Buffers are limited to 1536 MiB in total.
 
 ## Safety
