@@ -1067,30 +1067,104 @@ NpuCopyStreamsLocked(
 }
 
 /*
- * The mapping is undone in the process that made it, and only there.
- * PASSIVE_LEVEL. FALSE if the caller is another process: that happens only
- * when a duplicated handle outlived the process that mapped the buffer, and
- * then neither choice is safe. Attaching to a process whose address space
- * may already be gone and unmapping in it can bugcheck; freeing pages that
- * are still mapped in it leaves a user mapping of memory Windows will hand
- * to someone else. So the buffer is leaked instead (BoDestroy): its pages
- * stay allocated to this driver, and whatever is left of the mapping goes
- * with the process.
+ * User mappings end with the process that made them, or before. A duplicated
+ * handle can keep a buffer alive past that process, so the driver cannot wait
+ * for the buffer to go: every mapped buffer is on NpuMaps, and the process
+ * notification unmaps what a process leaves behind, while its address space
+ * is still there. The lock covers the list and the buffers' UserVa and
+ * Process. It is taken after BoLock, never before it, and is the driver's,
+ * not the device's: the notification knows no device.
  */
-static BOOLEAN
+static FAST_MUTEX NpuMapLock;
+static LIST_ENTRY NpuMaps;
+
+/* NpuMapLock held; the caller drops the process reference afterwards. */
+static PEPROCESS
+BoUnmapLocked(
+    _Inout_ PNPU_BO Bo
+    )
+{
+    PEPROCESS p = Bo->Process;
+    PVOID va = Bo->UserVa;
+    KAPC_STATE apc;
+
+    if (!va || !p)
+        return NULL;
+    RemoveEntryList(&Bo->MapLink);
+    Bo->UserVa = NULL;
+    Bo->Process = NULL;
+    if (p == PsGetCurrentProcess()) {
+        MmUnmapLockedPages(va, Bo->Mdl);
+    } else {
+        /* its notification has not run yet, and cannot while this holds the
+         * lock: the address space stands */
+        KeStackAttachProcess(p, &apc);
+        MmUnmapLockedPages(va, Bo->Mdl);
+        KeUnstackDetachProcess(&apc);
+    }
+    return p;
+}
+
+/* The buffer has no user mapping any more. PASSIVE_LEVEL, any process. */
+static VOID
 BoUnmap(
     _Inout_ PNPU_BO Bo
     )
 {
-    if (!Bo->UserVa)
-        return TRUE;
-    if (Bo->Process != PsGetCurrentProcess())
-        return FALSE;
-    MmUnmapLockedPages(Bo->UserVa, Bo->Mdl);
-    Bo->UserVa = NULL;
-    ObDereferenceObject(Bo->Process);
-    Bo->Process = NULL;
-    return TRUE;
+    PEPROCESS p;
+
+    ExAcquireFastMutex(&NpuMapLock);
+    p = BoUnmapLocked(Bo);
+    ExReleaseFastMutex(&NpuMapLock);
+    if (p)
+        ObDereferenceObject(p);
+}
+
+static VOID
+NpuProcessNotify(
+    _In_ HANDLE ParentId,
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN Create
+    )
+{
+    PLIST_ENTRY e, next;
+    PEPROCESS p;
+
+    UNREFERENCED_PARAMETER(ParentId);
+    UNREFERENCED_PARAMETER(ProcessId);
+    if (Create)
+        return;
+    /* the process's last thread is here, in its context */
+    ExAcquireFastMutex(&NpuMapLock);
+    for (e = NpuMaps.Flink; e != &NpuMaps; e = next) {
+        PNPU_BO bo = CONTAINING_RECORD(e, NPU_BO, MapLink);
+
+        next = e->Flink;
+        if (bo->Process != PsGetCurrentProcess())
+            continue;
+        p = BoUnmapLocked(bo);
+        if (p)
+            ObDereferenceObject(p);
+    }
+    ExReleaseFastMutex(&NpuMapLock);
+}
+
+NTSTATUS
+NpuMapNotifyStart(
+    VOID
+    )
+{
+    ExInitializeFastMutex(&NpuMapLock);
+    InitializeListHead(&NpuMaps);
+    return PsSetCreateProcessNotifyRoutine(NpuProcessNotify, FALSE);
+}
+
+VOID
+NpuMapNotifyStop(
+    VOID
+    )
+{
+    (VOID)PsSetCreateProcessNotifyRoutine(NpuProcessNotify, TRUE);
 }
 
 /*
@@ -1121,11 +1195,7 @@ BoDestroy(
     _In_ PNPU_BO Bo
     )
 {
-    if (!BoUnmap(Bo)) {
-        RKNPU_LOG("buffer %u (NPU 0x%08x + 0x%Ix) is still mapped in another process; leaking it",
-                  Bo->Handle, Bo->Dma, Bo->Size);
-        return;
-    }
+    BoUnmap(Bo);
     if (Bo->PagesMdl) {
         /* M6: MmAllocatePagesForMdlEx pages, mapped once into the kernel */
         if (Bo->Kva)
@@ -1323,9 +1393,12 @@ NpuBoMap(
             }
         }
         if (va) {
+            ObReferenceObject(PsGetCurrentProcess());
+            ExAcquireFastMutex(&NpuMapLock);
             bo->UserVa = va;
             bo->Process = PsGetCurrentProcess();
-            ObReferenceObject(bo->Process);
+            InsertTailList(&NpuMaps, &bo->MapLink);
+            ExReleaseFastMutex(&NpuMapLock);
             status = STATUS_SUCCESS;
         } else {
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1363,8 +1436,10 @@ NpuBoUnmap(
         status = STATUS_INVALID_HANDLE;
     else if (!bo->UserVa)
         status = STATUS_INVALID_DEVICE_STATE;
-    else if (!BoUnmap(bo))
+    else if (bo->Process != PsGetCurrentProcess())
         status = STATUS_ACCESS_DENIED;      /* mapped by another process */
+    else
+        BoUnmap(bo);
     NpuLockRelease(Ctx->BoLock);
     if (NT_SUCCESS(status))
         NpuCrumb(Ctx, RKNPU_CRUMB_BO_UNMAP, 0, 0, in->handle, 0);

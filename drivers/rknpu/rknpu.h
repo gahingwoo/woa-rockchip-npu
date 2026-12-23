@@ -168,6 +168,7 @@ typedef struct _NPU_BO {
     BOOLEAN         IovaMapped;     /* M6: in the page table (iommu.c) */
     PVOID           UserVa;         /* the caller's mapping, or NULL */
     PEPROCESS       Process;        /* referenced while UserVa is set */
+    LIST_ENTRY      MapLink;        /* on m3.c's list of user mappings while UserVa is set */
     NPU_OWNER       Owner;
 } NPU_BO, *PNPU_BO;
 
@@ -493,6 +494,8 @@ NTSTATUS NpuOsEvalAcpi(_In_ PDEVICE_CONTEXT Ctx, _In_reads_bytes_(InLen) PVOID I
                        _Out_writes_bytes_(OutLen) PVOID Out, _In_ ULONG OutLen, _Out_ ULONG_PTR *Got);
 
 /* m3.c */
+NTSTATUS NpuMapNotifyStart(VOID);       /* DriverEntry; the driver does not load without it */
+VOID NpuMapNotifyStop(VOID);            /* unload */
 NTSTATUS NpuM3DeviceInit(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuM3D0Entry(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuM3D0Exit(_In_ PDEVICE_CONTEXT Ctx);

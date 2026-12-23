@@ -60,6 +60,7 @@
 #include <acpiioct.h>      /* NpuOsEvalAcpi */
 
 DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_UNLOAD NpuEvtDriverUnload;
 EVT_WDF_DRIVER_DEVICE_ADD NpuEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE NpuEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE NpuEvtReleaseHardware;
@@ -581,6 +582,15 @@ NpuEvtDeviceAdd(
     return STATUS_SUCCESS;
 }
 
+VOID
+NpuEvtDriverUnload(
+    _In_ WDFDRIVER Driver
+    )
+{
+    UNREFERENCED_PARAMETER(Driver);
+    NpuMapNotifyStop();
+}
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -588,9 +598,14 @@ DriverEntry(
     )
 {
     WDF_DRIVER_CONFIG cfg;
+    NTSTATUS status;
 
     WDF_DRIVER_CONFIG_INIT(&cfg, NpuEvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    cfg.EvtDriverUnload = NpuEvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        return status;
+    return NpuMapNotifyStart();     /* m3.c: user mappings end with their process */
 }
 
 /*

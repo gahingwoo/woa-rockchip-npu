@@ -668,6 +668,7 @@ NmUnload(
     VOID
     )
 {
+    NpuMapNotifyStop();
 }
 
 static NTSTATUS APIENTRY
@@ -1171,6 +1172,7 @@ DriverEntry(
     )
 {
     DRIVER_INITIALIZATION_DATA init;
+    NTSTATUS status;
 
     RtlZeroMemory(&init, sizeof(init));
     init.Version = NM_DDI_INTERFACE;
@@ -1225,5 +1227,11 @@ DriverEntry(
     init.DxgkDdiSetVirtualMachineData = NmSetVirtualMachineData;
     init.DxgkDdiCollectDiagnosticInfo = NmCollectDiagnosticInfo;
 
-    return DxgkInitialize(DriverObject, RegistryPath, &init);
+    status = NpuMapNotifyStart();   /* m3.c: user mappings end with their process */
+    if (!NT_SUCCESS(status))
+        return status;
+    status = DxgkInitialize(DriverObject, RegistryPath, &init);
+    if (!NT_SUCCESS(status))
+        NpuMapNotifyStop();
+    return status;
 }
