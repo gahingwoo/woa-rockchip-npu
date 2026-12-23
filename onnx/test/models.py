@@ -5,10 +5,11 @@
 
 Runs each model once on ONNX Runtime's CPU provider with its profiler, and
 prints per model: the multiply-adds by operator, the part in MatMulInteger
-nodes the provider takes at its default min_macs, and the part of the CPU time
-those nodes cost (on the machine this runs on, four threads). Then the models
-marked "run" go through the provider on the simulated RK3588 and every output
-must equal the CPU provider's bit for bit.
+nodes the provider can take (16 M multiply-adds and more), the part of the CPU
+time those nodes cost (on the machine this runs on, four threads), and how many
+of them it takes by default (4 Mi weights and more). Then the models marked
+"run" go through the provider on the simulated RK3588, with min_macs at 16 M,
+and every output must equal the CPU provider's bit for bit.
 
 SPDX-License-Identifier: GPL-2.0-only
 """
@@ -24,6 +25,7 @@ import onnxruntime as ort
 
 EP = "CharsiuExecutionProvider"
 MIN_MACS = 16 << 20
+MIN_WEIGHTS = 4 << 20      # the provider's default
 HF = "https://huggingface.co/{}/resolve/{}/onnx/{}"
 MODELS = [
     # name, repository, revision, file, free dimensions, run on the simulator
@@ -106,7 +108,7 @@ def profile(path, dims, cache):
     events = [e for e in json.load(open(trace)) if e.get("cat") == "Node" and e["name"].endswith("_kernel_time")]
     os.remove(trace)
     events = events[len(events) // 2:]          # the second run
-    by, ms, taken = collections.Counter(), collections.Counter(), [0, 0, 0]
+    by, ms, taken = collections.Counter(), collections.Counter(), [0, 0, 0, 0]
     for e in events:
         a = e["args"]
         op, n = a["op_name"], macs(a["op_name"], a)
@@ -116,21 +118,22 @@ def profile(path, dims, cache):
         # input here; a product of two inputs still shows its second matrix
         shapes = [next(iter(t.values())) for t in a.get("input_type_shape", [])]
         if op == "MatMulInteger" and not (len(shapes) > 1 and len(shapes[1]) > 2) and n >= MIN_MACS:
-            taken = [taken[0] + 1, taken[1] + n, taken[2] + e["dur"] / 1000]
+            weights = shapes[0][-1] * next(iter(a["output_type_shape"][0].values()))[-1]
+            taken = [taken[0] + 1, taken[1] + n, taken[2] + e["dur"] / 1000, taken[3] + (weights >= MIN_WEIGHTS)]
     return by, ms, taken
 
 
 def main():
     lib, cache = os.path.abspath(sys.argv[1]), sys.argv[2]
     lines, bad = [], 0
-    print("| model | multiply-adds | taken: nodes, multiply-adds, CPU time | where the rest is |\n|---|---|---|---|")
+    print("| model | multiply-adds | can take: nodes, multiply-adds, CPU time | takes by default | where the rest is |\n|---|---|---|---|---|")
     for name, repo, rev, file, dims, run in MODELS:
         path = fetch(repo, rev, file, cache)
         by, ms, taken = profile(path, dims, cache)
         total, time = sum(by.values()), sum(ms.values())
         rest = ", ".join(f"{op} {100 * n / total:.0f}%" for op, n in by.most_common(4) if n)
         slow = ", ".join(f"{op} {100 * t / time:.0f}%" for op, t in ms.most_common(4))
-        print(f"| {name} | {total / 1e6:.0f} M | {taken[0]}, {100 * taken[1] / total:.0f}%, {100 * taken[2] / time:.0f}% "
+        print(f"| {name} | {total / 1e6:.0f} M | {taken[0]}, {100 * taken[1] / total:.0f}%, {100 * taken[2] / time:.0f}% | {taken[3]} "
               f"| by multiply-adds: {rest}; by CPU time ({time:.0f} ms): {slow} |", flush=True)
         if run:
             lines.append((name, path, dims))
@@ -140,11 +143,11 @@ def main():
     for name, path, dims in lines:
         cpu = ort.InferenceSession(path, options(), providers=["CPUExecutionProvider"])
         so = options()
-        so.add_provider_for_devices(dev, {"verify": "always"})
+        so.add_provider_for_devices(dev, {"verify": "always", "min_macs": str(MIN_MACS)})
         npu = ort.InferenceSession(path, so)
         f = feeds(cpu, dims)
         same = all(np.array_equal(x, y) for x, y in zip(cpu.run(None, f), npu.run(None, f)))
-        out = (ctypes.c_uint64 * 6)()
+        out = (ctypes.c_uint64 * 10)()
         ctypes.CDLL(lib).CharsiuEpGetStats(out)
         good = same and out[1] and not out[3] and not out[5]
         bad += not good

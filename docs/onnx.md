@@ -1,10 +1,12 @@
 # The NPU for ONNX Runtime programs
 
-Status 2026-12-23, branch `onnx-ep`: `rknpu_ep.dll`, a plugin for ONNX
+Status 2026-12-23, branch `onnx-ep-speed`: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives the RK3588 NPU's matrix products to Windows programs that load
-it. **Work in progress**: it has run in ONNX Runtime on a simulated RK3588 in
-CI (ARM64 Linux and ARM64 Windows), not on a board. The RK3576 is not
-supported yet.
+it. **Work in progress**: the first version (branch `onnx-ep`) gave exact
+results on a TaishanPi 4M and was faster than the CPU only with large weights
+and few rows ([below](#speed)). This version changes how the CPU feeds and
+reads the NPU; it has run on the simulated RK3588 in CI, not on a board. The
+RK3576 is not supported yet.
 
 ## Which programs, on which board
 
@@ -32,7 +34,8 @@ python C:\rknpu\test\test_ep.py C:\rknpu\rknpu_ep.dll --bench
 ```
 
 The first must end in `PASS: 4 groups`. The second prints CPU and NPU times by
-size; send them back, they set `min_macs`. In your own program:
+size, and from which size of weights the NPU wins; that sets `min_weights`. In
+your own program:
 
 ```python
 import onnxruntime as ort
@@ -53,7 +56,8 @@ writes and many Hugging Face repositories carry as `model_quantized.onnx` or
 | Option | Default | Meaning |
 |---|---|---|
 | `cores` | 3 | NPU cores, 1 to 3; the first session decides for the process |
-| `min_macs` | 16777216 | products with fewer multiply-adds than this stay on the CPU. A guess |
+| `min_weights` | 4194304 | weights with fewer values (K x N) than this stay on the CPU |
+| `min_macs` | not set | instead: products with fewer multiply-adds (rows x K x N) than this stay on the CPU. 0 takes everything |
 | `verify` | `first` | compare with the CPU: `off`, each node's `first` NPU run, or `always` |
 
 ## What it does
@@ -69,8 +73,8 @@ Limits:
 
 - One program at a time: MCDM allows one process, and the plugin holds
   charsiu's NPU lock until the program ends. A second program gets the CPU.
-- A node the plugin has taken but finds too small in a run uses the plugin's
-  own CPU loop, which has one thread; ONNX Runtime's has several.
+- With `min_macs`, a node the plugin has taken but finds too small in a run
+  uses the plugin's own CPU loop, not ONNX Runtime's.
 - The library is GPL-2.0. You may load it into any program you run; shipping
   it together with a closed one is a licence question.
 
@@ -95,7 +99,10 @@ Facts, with sources:
 - **How an NPU is found.** ONNX Runtime calls a device an NPU only if DXCore
   does ([device_discovery.cc](https://github.com/microsoft/onnxruntime/blob/v1.32.0/onnxruntime/core/platform/windows/device_discovery.cc)),
   which takes the MCDM driver. Under `rknpu.sys` the plugin goes with the CPU
-  device, and ONNX Runtime's selection policies still pick it (tested).
+  device, and ONNX Runtime's selection policies still pick it (tested). With
+  the NPU device, the policies that prefer an NPU pick it; `DEFAULT` means
+  "prefer the CPU" and does not
+  ([provider_policy_context.cc](https://github.com/microsoft/onnxruntime/blob/v1.32.0/onnxruntime/core/session/provider_policy_context.cc)).
 - **Windows ML** is ONNX Runtime
   ([versions](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/onnx-versions):
   2.6.93 carries 1.30.1) and lets a program
@@ -150,10 +157,12 @@ the run; ours falls back. We took the idea, none of the code.
 | activation, softmax, normalisation | no, the CPU | no |
 
 Measured in CI with `onnx/test/models.py`: one run on ONNX Runtime's CPU
-provider, four threads of an ARM server, default `min_macs`. "CPU time" is
+provider, four threads of an ARM server. "On the NPU" is with `min_macs` at
+16 M; **by default the plugin takes none of these nodes**, because their
+weights are below 4 Mi and the RK3588's CPU was faster. "CPU time" is
 that machine's, so read it as an order of size, not as the RK3588's.
 
-| Model (int8, dynamic) | Multiply-adds | Of them on the NPU now | CPU time of those nodes | What is missing |
+| Model (int8, dynamic) | Multiply-adds | Of them on the NPU | CPU time of those nodes | What is missing |
 |---|---|---|---|---|
 | Text embedding, all-MiniLM-L6-v2, 128 tokens | 1434 M | 95% (36 nodes) | 23% of 12 ms | attention's float product, 5% |
 | Language model, SmolLM2-135M, 128-token prompt | 17213 M | 74% (150 nodes) | 19% of 134 ms | the output layer, a float product, 21% |
@@ -173,26 +182,50 @@ that server, because the rest of the model still runs on the CPU. The server's
 CPU has faster int8 instructions than the RK3588's, so the share on the board
 should be larger (a guess).
 
-Facts about speed: charsiu's 393 tokens a second for a Qwen3-0.6B prompt are
-about 240 thousand million multiply-adds a second, everything included. The
-plugin has no board number yet. Guess: it helps long inputs (whole documents,
-prompts), not one token at a time, and frees CPU cores more than it saves
-time.
+## Speed
+
+First version (branch `onnx-ep`) on a TaishanPi 4M, `rknpumcdm.sys`, ONNX
+Runtime 1.32.0, `--bench`: milliseconds of one `MatMulInteger`, CPU provider
+and NPU.
+
+| Weights, K x N | 1 row | 8 rows | 32 rows | 128 rows | 512 rows |
+|---|---|---|---|---|---|
+| 1024 x 1024 = 1 Mi | 0.05, 0.26 | 0.08, 0.24 | 0.20, 0.36 | 0.70, 0.97 | 2.9, 4.2 |
+| 2048 x 2048 = 4 Mi | 0.87, 0.73 | 4.0, 0.99 | 6.1, 2.6 | 12.2, 12.1 | 52, 54 |
+| 1024 x 8192 = 8 Mi | 3.7, 1.1 | 4.2, 1.8 | 8.2, 5.1 | 25, 32 | 98, 182 |
+
+- **The weights decide.** Up to 1 Mi the CPU won at every row count; from 4 Mi
+  on the NPU won at 1 to 32 rows. Hence `min_weights`; nothing between was
+  measured. A guess at the reason: 4 MB no longer fit the CPU's 3 MB L3 cache.
+- **Many rows were lost on the CPU's side.** charsiu gets about 240 thousand
+  million multiply-adds a second from the same NPU with the same 128 rows a
+  job, reading the output included; at that rate 512 x 1024 x 8192 is 18 ms,
+  not 182. The plugin packed, started, waited and read one round of 128 rows
+  after the other on one thread, and read the int32 output in an order that
+  comes back to each line of the caller's matrix four times, 128 lines apart.
+
+This version reads the output in blocks that write each line once, uses ONNX
+Runtime's threads for that and for packing, and starts the next 128 rows before
+it reads the last ones. `--bench` prints where the time goes: pack, submit,
+wait, sum. **Not measured on a board yet.** On the CI's ARM server, whose
+memory is much faster, the old output loop was slow only by comparison
+(3.5 ms against 2.4 for 512 x 1024 x 8192 on one thread, packing included), so
+CI does not show what the board gains.
 
 ## Recommendation
 
-**RK3588.** Keep the plugin as the one way in. The smallest version useful to
-someone: text embedding of documents in a Python program, once `--board`
-passes and `--bench` shows from which size the NPU wins. If no size wins, do
-not release it before steps 2 and 3. In this order:
+**RK3588.** Keep the plugin as the one way in, and let one board run of this
+version decide how far to go:
 
-1. the board run, and `min_macs` from it;
-2. fp16 `MatMul`, of two inputs and with constant weights: the largest part
-   left in Whisper and the language model. Not exact, so off by default, with
-   an error bound in the tests;
-3. int8 convolution (1x1 first: it is the product we have), for MobileNet and
-   YOLO;
-4. an Arm64EC build; a Windows ML package.
+1. `--bench`. If 128 and 512 rows of 4 Mi weights now take less than half the
+   CPU's time, set `min_weights` from it and go on. If not, stop here: few
+   rows of large weights alone are not a use.
+2. A model with weights that large: text embedding with a 1024-wide encoder
+   (BERT large and its relatives, 1024 x 4096) or Whisper medium. The small
+   models in the table above stay faster on the CPU, whatever the plugin does.
+3. Only then fp16 `MatMul` (attention; not exact, so off by default) or int8
+   convolution (1x1 first: it is the product we have).
+4. An Arm64EC build; a Windows ML package.
 
 **RK3576.** The same plugin with `rknpu.sys`, no MCDM: Windows ML and ONNX
 Runtime both run on 23H2 and Windows 10. It needs the RK3576's int8 program

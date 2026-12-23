@@ -32,6 +32,9 @@ jobs:
           set -eux
           make -C onnx headers
           make -C onnx host check
+          # one memory for the CPU and the NPU: a round that writes where another is read shows
+          CHARSIU_MCDM_CACHED=0 make -C onnx check
+          make -C onnx time | tee -a "$GITHUB_STEP_SUMMARY"
           # nothing of charsiu's leaves the library
           nm -D --defined-only onnx/build/host/librknpu_ep_fake.so | awk '$2 == "T" { print $3 }' | sort > exports.txt
           printf 'CharsiuEpGetStats\nCreateEpFactories\nReleaseEpFactory\n' | diff - exports.txt
@@ -80,6 +83,8 @@ jobs:
         run: |
           set -eux
           make -C onnx headers
+          # the loops without NEON
+          make -C onnx host check
           make -C onnx win LLVM_MINGW="$LLVM_MINGW"
           for f in rknpu_ep rknpu_ep_fake; do
             "$LLVM_MINGW/bin/llvm-objdump" -f "onnx/build/win/$f.dll" | grep -q 'file format coff-arm64'

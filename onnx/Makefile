@@ -5,6 +5,7 @@
 #                  (LLVM_MINGW=its directory), and rknpu_ep_fake.dll
 #   make host      build/host/: librknpu_ep_fake.so and gemmtest, on Linux
 #   make check     run gemmtest
+#   make time      gemmtest --time: the CPU's work around the NPU
 #
 # The fake ones carry port/test/xport_fake.c with charsiu's RK3588 simulator in
 # place of the driver: the same provider and the same register streams, computed
@@ -76,10 +77,13 @@ host: $(B)/host/librknpu_ep_fake.so $(B)/host/gemmtest
 check: $(B)/host/gemmtest
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 $(B)/host/gemmtest
 
+time: $(B)/host/gemmtest
+	RKNPU_FAKE_SOC=3588 $(B)/host/gemmtest --time
+
 $(B)/win/obj $(B)/win/fobj $(B)/host/obj:
 	mkdir -p $@
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all headers win host check clean
+.PHONY: all headers win host check time clean

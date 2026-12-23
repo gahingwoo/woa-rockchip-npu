@@ -7,11 +7,12 @@
   test_ep.py LIBRARY --board    the real one on a board: the groups that need
                                 no simulated fault
   test_ep.py LIBRARY --bench    the time of one MatMulInteger, CPU and NPU, for
-                                a better min_macs
+                                a better min_weights, and where the NPU's went
 
-Every result is compared bit for bit with numpy's own integer product and with
-ONNX Runtime's CPU provider where it has the types. Each group runs in a process of its own, because
-the driver's answer and the counters are kept for the life of one.
+Every result is compared bit for bit with numpy's product and with ONNX
+Runtime's CPU provider where it has the types. Each group runs in a process of
+its own, because the driver's answer and the counters are kept for the life of
+one.
 
 SPDX-License-Identifier: GPL-2.0-only
 """
@@ -27,7 +28,8 @@ import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
 EP = "CharsiuExecutionProvider"
-STATS = ("nodes", "npu", "small", "fallback", "checked", "wrong")
+STAGES = ("pack_us", "submit_us", "wait_us", "sum_us")
+STATS = ("nodes", "npu", "small", "fallback", "checked", "wrong") + STAGES
 rng = np.random.default_rng(7)
 failed, no_cpu = [], []
 
@@ -56,7 +58,7 @@ def session(model, npu, level="BASIC", **opts):
     so.graph_optimization_level = getattr(ort.GraphOptimizationLevel, "ORT_ENABLE_" + level)
     if not npu:
         return ort.InferenceSession(model, so, providers=["CPUExecutionProvider"])
-    so.add_provider_for_devices(DEVICES[:1], {k: str(v) for k, v in opts.items()})
+    so.add_provider_for_devices(DEVICES[:1], {k: str(v) for k, v in opts.items() if v is not None})
     return ort.InferenceSession(model, so)
 
 
@@ -92,9 +94,11 @@ def matmul_integer(a, b, za, zb, free_dims=True, za_const=False):
         names.pop()
     out = helper.make_tensor_value_info("Y", TensorProto.INT32, None)
     m = model([helper.make_node("MatMulInteger", names, ["Y"])], inputs, [out], consts)
-    wide = a.astype(np.int64) - (0 if za is None else za.astype(np.int64))
-    want = wide @ (b.astype(np.int64) - (0 if zb is None else zb.astype(np.int64)))
-    return m, feeds, want.astype(np.int32)
+    # exact: whole numbers of at most 255 * 255 * 65536, far below 2^53. And a
+    # float64 product goes to numpy's BLAS; an int64 one takes minutes when large
+    wide = a.astype(np.float64) - (0 if za is None else za.astype(np.float64))
+    want = wide @ (b.astype(np.float64) - (0 if zb is None else zb.astype(np.float64)))
+    return m, feeds, want.astype(np.int64).astype(np.int32)
 
 
 def codes(dtype, shape):
@@ -122,7 +126,7 @@ def group_exact():
     for ta in (np.uint8, np.int8):
         for tb in (np.uint8, np.int8):
             for shape, cols in (((1, 1, 32), 32), ((1, 7, 384), 384), ((2, 65, 384), 1536),
-                                ((130, 1025), 40), ((1, 3, 5, 33), 7), ((300, 64), 1),
+                                ((130, 1025), 40), ((1, 3, 5, 33), 7), ((300, 64), 1), ((390, 1030), 70),
                                 ((9, 2100), 100)):
                 a, b = codes(ta, shape), codes(tb, (shape[-1], cols))
                 for za, zb in ((None, None), (codes(ta, ()), codes(tb, ())),
@@ -160,12 +164,17 @@ def group_left_alone():
     got, cpu = session(fm, True, min_macs=0).run(None, {"A": x})[0], session(fm, False).run(None, {"A": x})[0]
     check("float MatMul", np.array_equal(got, cpu))
     exact("below min_macs", m, feeds, want, min_macs=10**12)
+    exact("below min_weights", m, feeds, want, min_weights=64 * 96 + 1)
+    exact("the default", m, feeds, want, min_macs=None)
     check("nothing taken", stats()["nodes"] == 0, stats())
     # taken for its unknown rows, then too small in the run
     exact("too small in the run", m, feeds, want, min_macs=100 * 64 * 96)
     s = stats()
     check("computed on the CPU", s["nodes"] == 1 and s["small"] == 1 and not s["npu"], s)
-    for bad in ({"cores": 4}, {"min_macs": "x"}, {"verify": "maybe"}):
+    exact("the default, large weights", *matmul_integer(codes(np.uint8, (3, 2048)), codes(np.int8, (2048, 2048)),
+                                                        None, None), min_macs=None)
+    check("4 M weights are taken by default", stats()["npu"] == 1, stats())
+    for bad in ({"cores": 4}, {"min_macs": "x"}, {"min_weights": "x"}, {"verify": "maybe"}):
         # 1.23's Python package says the error, then makes a session without the provider
         before = stats()["nodes"]
         try:
@@ -226,18 +235,26 @@ def group_network():
 
 
 def group_policy():
-    """a program that asks for "an NPU if there is one", not for this provider"""
+    """a program that asks for "an NPU if there is one", not for this provider
+
+    DEFAULT is "prefer the CPU" (ONNX Runtime's provider_policy_context.cc,
+    1.23.2 and 1.32.0). It takes the first provider of the CPU device, which is
+    ours under rknpu.sys, where there is no NPU device to go with. Under
+    rknpumcdm.sys there is one, and DEFAULT leaves it alone."""
     m = mlp()
     x = rng.standard_normal((1, 8, 384)).astype(np.float32)
     want = session(m, False).run(None, {"X": x})[0]
+    on_npu = DEVICES[0].device.type == ort.OrtHardwareDeviceType.NPU
+    print(f"  the provider's device: {DEVICES[0].device.type}")
     for policy in ("PREFER_NPU", "MAX_EFFICIENCY", "DEFAULT"):
+        runs = 0 if policy == "DEFAULT" and on_npu else 2
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         so.add_session_config_entry(f"ep.{EP.lower()}.min_macs", "0")
         so.set_provider_selection_policy(getattr(ort.OrtExecutionProviderDevicePolicy, policy))
         before = stats()["npu"]
         check(policy, np.array_equal(ort.InferenceSession(m, so).run(None, {"X": x})[0], want))
-        check(policy + " reaches the NPU", stats()["npu"] == before + 2, stats())
+        check(f"{policy}: {runs} products on the NPU", stats()["npu"] == before + runs, stats())
 
 
 def group_job_fails():
@@ -278,20 +295,35 @@ def group_no_npu():
 
 
 def group_bench():
-    print("  rows x K x N: CPU provider ms, NPU ms (medians of 20, verify off)")
-    for k, n in ((384, 384), (576, 1536), (1024, 1024), (2048, 2048), (1024, 8192)):
-        for rows in (1, 8, 32, 128, 512):
-            m, feeds, _ = matmul_integer(codes(np.uint8, (rows, k)), codes(np.int8, (k, n)), None, None)
+    """OrtSession.run's time, medians of 20; the stages are means of all runs"""
+    rows_ = (1, 8, 32, 128, 512)
+    wins = {}
+    print("  rows x K x N: CPU provider ms, NPU ms (of it pack, submit, wait, sum), CPU / NPU")
+    for k, n in ((384, 384), (576, 1536), (1024, 1024), (768, 3072), (1536, 2048), (1024, 4096), (2048, 2048),
+                 (1024, 8192)):
+        b = codes(np.int8, (k, n))
+        for rows in rows_:
+            m, feeds, want = matmul_integer(codes(np.uint8, (rows, k)), b, None, None)
             ms = []
             for npu in (False, True):
                 s_ = session(m, npu, **({"min_macs": 0, "verify": "off"} if npu else {}))
-                t = []
+                before, t = stats(), []
                 for _ in range(21):
                     t0 = time.perf_counter()
-                    s_.run(None, feeds)
+                    got = s_.run(None, feeds)[0]
                     t.append((time.perf_counter() - t0) * 1e3)
+                check(f"{rows} x {k} x {n}, {'NPU' if npu else 'CPU'}", np.array_equal(got, want))
                 ms.append(sorted(t[1:])[10])
-            print(f"  {rows} x {k} x {n} = {rows * k * n / 1e6:.1f} M: {ms[0]:.3f}, {ms[1]:.3f}", flush=True)
+            after = stats()
+            part = ", ".join(f"{(after[x] - before[x]) / 21e3:.3f}" for x in STAGES)
+            wins[k * n, rows] = ms[1] < ms[0]
+            print(f"  {rows} x {k} x {n} = {rows * k * n / 1e6:.1f} M: {ms[0]:.3f}, {ms[1]:.3f} ({part}), "
+                  f"{ms[0] / ms[1]:.2f}", flush=True)
+    sizes = sorted({w for w, _ in wins}, reverse=True)
+    for rows in rows_:
+        won = [w for i, w in enumerate(sizes) if all(wins[x, rows] for x in sizes[:i + 1])]
+        print(f"  {rows} rows: " + (f"the NPU wins from {won[-1] / 1048576:.2f} Mi weights on" if won else
+                                    "the CPU wins with the largest weights"))
     check("on the NPU", not stats()["fallback"], stats())
 
 

@@ -9,7 +9,8 @@
  *     = sum a' b' - zb' * rowsum(a') - za' * colsum(b') + K za' zb'
  *
  * with a' and b' the int8 view of A and B (a uint8 value and its zero point
- * both less 128). Only sum a' b' runs on the NPU (npu_gemm.c). A job that
+ * both less 128). Only sum a' b' runs on the NPU; npu_gemm.c adds the rest
+ * where it reads the NPU's output, on ONNX Runtime's own threads. A job that
  * fails or a result that is wrong turns the NPU off and the CPU computes the
  * node, this time and from then on.
  *
@@ -67,7 +68,15 @@ struct Npu {
 
 struct Options {
 	unsigned cores = 3;
-	uint64_t min_macs = 16u << 20;  // a guess, not measured on a board
+	/*
+	 * Which products go to the NPU. On a TaishanPi 4M (2026-12-23) the size of
+	 * the weights decided, not the multiply-adds: ONNX Runtime's CPU provider
+	 * won at every row count up to 1024 x 1024 weights, which stay in the
+	 * CPU's caches, and lost from 1 row on at 2048 x 2048 and 1024 x 8192,
+	 * which do not. Nothing between 1 M and 4 M was measured.
+	 */
+	uint64_t min_weights = 4u << 20;
+	uint64_t min_macs = 0;
 	int verify = 1;                 // 0 off, 1 a node's first NPU run, 2 every run
 };
 
@@ -76,6 +85,13 @@ struct Ep : OrtEp {
 	const OrtLogger *log;
 	Options opt;
 	bool npu = false;
+
+	// with an unknown row count (-1), one full NPU job's worth of rows
+	bool worth(uint64_t n, uint64_t k, int64_t rows) const
+	{
+		return n * k >= opt.min_weights &&
+		       (rows < 0 ? 128 : static_cast<uint64_t>(rows)) * n * k >= opt.min_macs;
+	}
 };
 
 // what GetCapability and Compile read from one MatMulInteger node
@@ -96,6 +112,7 @@ struct Kernel : OrtNodeComputeInfo {
 	size_t a_at = 0, za_at = 0;     // the fused node's inputs
 	std::vector<int8_t> q;          // n rows of k: the CPU's copy
 	std::vector<int32_t> colsum;    // of q's rows
+	bool zb = false;                // node.zb has a value that is not 0
 	gemm_mat *mat = nullptr;        // under g_npu.lock
 	std::atomic<bool> checked{false};
 };
@@ -276,8 +293,7 @@ try {
 
 		if (!read_node(api, on, r))
 			continue;
-		// with an unknown row count, one full NPU job's worth of rows
-		if (static_cast<uint64_t>(r.rows < 0 ? 128 : r.rows) * r.n * r.k < ep->opt.min_macs)
+		if (!ep->worth(r.n, r.k, r.rows))
 			continue;
 		fo.ort_version_supported = ORT_API_VERSION;
 		fo.drop_constant_initializers = true;   // Compile copies the weights
@@ -299,24 +315,44 @@ void ORT_API_CALL k_release(OrtNodeComputeInfo *, void *) noexcept
 {
 }
 
-// sum a' b' into c, on the NPU where that works
-void product(Kernel *k, const int8_t *a, size_t m, int32_t *c)
+// npu_gemm's threads: ONNX Runtime's, those of the running kernel
+struct Threads : gemm_par {
+	const OrtApi *api;
+	const OrtKernelContext *kernel;
+
+	Threads(const OrtApi *a, const OrtKernelContext *k) : api(a), kernel(k)
+	{
+		ctx = this;
+		run = [](void *self, void (*fn)(void *, size_t), void *arg, size_t n) {
+			Threads *t = static_cast<Threads *>(self);
+
+			// it fails only before the first call
+			if (!ok(t->api, t->api->KernelContext_ParallelFor(t->kernel, fn, n, 0, arg)))
+				for (size_t i = 0; i < n; i++)
+					fn(arg, i);
+		};
+	}
+};
+
+// the whole operator into c, on the NPU where that works
+void product(Kernel *k, const uint8_t *a, uint8_t flip, size_t m, const gemm_zero &zero, const gemm_par &par,
+	     int32_t *c)
 {
 	Ep *ep = k->ep;
 	const Node &r = k->node;
 	bool done = false, wrong = false;
 
-	if (static_cast<uint64_t>(m) * r.n * r.k < ep->opt.min_macs || m > 1u << 24) {
+	if (!ep->worth(r.n, r.k, static_cast<int64_t>(m)) || m > 1u << 24) {
 		g_stats[S_SMALL]++;
 	} else {
 		std::lock_guard<std::mutex> hold(g_npu.lock);
 
-		if (k->mat && !gemm_run(g_npu.dev, k->mat, a, static_cast<unsigned>(m), c)) {
+		if (k->mat && !gemm_run(g_npu.dev, k->mat, a, flip, static_cast<unsigned>(m), &zero, c, &par)) {
 			done = true;
 			if (ep->opt.verify == 2 || (ep->opt.verify == 1 && !k->checked)) {
 				std::vector<int32_t> ref(m * r.n);
 
-				gemm_cpu(k->q.data(), r.n, r.k, a, m, ref.data());
+				gemm_cpu(k->q.data(), r.n, r.k, a, flip, m, &zero, ref.data(), &par);
 				g_stats[S_CHECKED]++;
 				k->checked = true;
 				if (std::memcmp(ref.data(), c, ref.size() * sizeof(int32_t))) {
@@ -336,7 +372,7 @@ void product(Kernel *k, const int8_t *a, size_t m, int32_t *c)
 		say(ep->api, ep->log, ORT_LOGGING_LEVEL_ERROR,
 		    "the NPU gave a wrong result; it is off and the CPU's is used");
 	if (!done)
-		gemm_cpu(k->q.data(), r.n, r.k, a, m, c);
+		gemm_cpu(k->q.data(), r.n, r.k, a, flip, m, &zero, c, &par);
 }
 
 OrtStatus *ORT_API_CALL k_compute(OrtNodeComputeInfo *, void *state, OrtKernelContext *ctx) noexcept
@@ -394,30 +430,19 @@ try {
 		za = view(p, 0, r.a_unsigned);
 	}
 
-	std::vector<int8_t> a(m * r.k);
-	const uint8_t flip = r.a_unsigned ? 0x80 : 0;
-	for (size_t i = 0; i < a.size(); i++)
-		a[i] = static_cast<int8_t>(static_cast<const uint8_t *>(data)[i] ^ flip);
-
-	int32_t *y = static_cast<int32_t *>(out);
-	product(k, a.data(), m, y);
-
 	// the zero points; unsigned, so that it wraps where the CPU's sum would
-	std::vector<uint32_t> col(r.n);
-	for (unsigned o = 0; o < r.n; o++)
-		col[o] = static_cast<uint32_t>(za) * (r.k * static_cast<uint32_t>(r.zb[o]) -
-						      static_cast<uint32_t>(k->colsum[o]));
-	for (size_t i = 0; i < m; i++) {
-		const int8_t *x = a.data() + i * r.k;
-		int32_t *row = y + i * r.n;
-		int32_t sum = 0;
-
-		for (unsigned j = 0; j < r.k; j++)
-			sum += x[j];
+	std::vector<uint32_t> col;
+	if (za) {
+		col.resize(r.n);
 		for (unsigned o = 0; o < r.n; o++)
-			row[o] = static_cast<int32_t>(static_cast<uint32_t>(row[o]) + col[o] -
-						      static_cast<uint32_t>(r.zb[o]) * static_cast<uint32_t>(sum));
+			col[o] = static_cast<uint32_t>(za) * (r.k * static_cast<uint32_t>(r.zb[o]) -
+							      static_cast<uint32_t>(k->colsum[o]));
 	}
+	const gemm_zero zero = { za ? col.data() : nullptr, k->zb ? r.zb.data() : nullptr };
+	const Threads par(api, ctx);
+
+	product(k, static_cast<const uint8_t *>(data), r.a_unsigned ? 0x80 : 0, m, zero, par,
+		static_cast<int32_t *>(out));
 	return nullptr;
 } catch (...) {
 	return static_cast<Kernel *>(state)->ep->api->CreateStatus(ORT_EP_FAIL, "charsiu: out of memory");
@@ -473,6 +498,8 @@ bool build(Ep *ep, const OrtGraph *graph, const OrtNode *fused, Kernel *k)
 	if (!have_a || (!r.za.empty() && !have_za) || !b)
 		return false;
 
+	for (int32_t z : r.zb)
+		k->zb = k->zb || z;
 	// ONNX stores B as K rows of N; the NPU and the CPU loop want N rows of K
 	k->q.resize(static_cast<size_t>(r.n) * r.k);
 	k->colsum.assign(r.n, 0);
@@ -572,9 +599,11 @@ const char *ORT_API_CALL f_version(const OrtEpFactory *) noexcept
 /*
  * ONNX Runtime lists an NPU only if DXCore does, which is the MCDM driver
  * (rknpumcdm.sys). Under rknpu.sys there is none, and the provider goes with
- * the CPU device instead. Naming the provider works either way, and so do
- * ONNX Runtime's selection policies, which rank a CPU device's other providers
- * before its own (1.32's provider_policy_context.cc; the test holds it to that).
+ * the CPU device instead. Naming the provider works either way, and so do the
+ * selection policies that prefer an NPU. DEFAULT means "prefer the CPU" and
+ * picks the first provider of the CPU device: this one under rknpu.sys, because
+ * ONNX Runtime ranks its own last, and ONNX Runtime's alone under rknpumcdm.sys
+ * (provider_policy_context.cc of 1.23.2 and 1.32.0; the test holds it to that).
  */
 OrtStatus *ORT_API_CALL f_devices(OrtEpFactory *self, const OrtHardwareDevice *const *devices, size_t count,
 				  OrtEpDevice **out, size_t max, size_t *used) noexcept
@@ -619,13 +648,19 @@ try {
 	const OrtApi *api = f->api;
 	std::unique_ptr<Ep> ep(new Ep{});
 	std::string verify = option(api, so, "verify", "first");
+	std::string weights = option(api, so, "min_weights", ""), macs = option(api, so, "min_macs", "");
 	uint64_t cores = 0;
 
 	*out = nullptr;
 	if (!number(option(api, so, "cores", "3"), cores) || cores < 1 || cores > 3)
 		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: cores is 1, 2 or 3");
-	if (!number(option(api, so, "min_macs", std::to_string(ep->opt.min_macs).c_str()), ep->opt.min_macs))
-		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_macs is a number");
+	if (!macs.empty()) {
+		if (!number(macs, ep->opt.min_macs))
+			return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_macs is a number");
+		ep->opt.min_weights = 0;        // the caller's rule instead of ours
+	}
+	if (!weights.empty() && !number(weights, ep->opt.min_weights))
+		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_weights is a number");
 	if (verify != "off" && verify != "first" && verify != "always")
 		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: verify is off, first or always");
 	ep->opt.cores = static_cast<unsigned>(cores);
@@ -755,10 +790,20 @@ EP_EXPORT OrtStatus *ReleaseEpFactory(OrtEpFactory *factory)
 /*
  * Counts since the library was loaded: nodes taken; runs on the NPU, too small
  * for it, computed by the CPU because the NPU could not; NPU runs checked
- * against the CPU, and of those wrong.
+ * against the CPU, and of those wrong. Then the microseconds of the NPU runs by
+ * stage: pack, submit, wait, sum (npu_gemm.h says what is in each).
  */
-EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT])
+EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES])
 {
+	uint64_t ns[GEMM_STAGES];
+
 	for (int i = 0; i < S_COUNT; i++)
 		out[i] = g_stats[i];
+	{
+		std::lock_guard<std::mutex> hold(g_npu.lock);
+
+		gemm_times(ns);
+	}
+	for (int i = 0; i < GEMM_STAGES; i++)
+		out[S_COUNT + i] = ns[i] / 1000;
 }

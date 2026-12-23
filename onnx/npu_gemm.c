@@ -6,6 +6,13 @@
  * output channels in shares of 32 a core, each share in tiles that fit the
  * CBUF. Every core has its own device handle and its own buffers.
  *
+ * More than 128 rows are several rounds, a job a core each, and two rounds are
+ * in hand at once: the CPU packs the next round's input while the NPU works,
+ * starts it as soon as the last one ends, and only then sums the last one's
+ * output. Reading the output is most of the CPU's work (4 bytes a cell, in
+ * another order than the caller's), so it goes by blocks, on the caller's
+ * threads (struct gemm_par).
+ *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
  */
@@ -14,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -39,22 +47,33 @@
 #define MARGIN     32768u               /* the NPU's DMA may run past a buffer's data */
 #define WAIT_NS    2000000000ll
 #define UP(v, a)   (((v) + (a) - 1) / (a) * (a))
+#define MIN(a, b)  ((a) < (b) ? (a) : (b))
+#define CLASSES    34u                  /* buffer sizes: 64 KiB to 4 GiB, two an octave */
+#define BLOCK      16u                  /* rows of output summed together */
+#define ITEM_CELLS 16384u               /* output cells one thread takes at a time, about */
+#define CPU_BYTES  (128u << 10)         /* weights the CPU's loop keeps in its cache */
+
+/* one of the two rounds in hand: its input, output and register streams */
+struct slot {
+	struct charsiu_bo in[CLASSES], out[CLASSES], reg;
+	struct charsiu_bo *ib, *ob;     /* this product's */
+	struct charsiu_task *task;
+	unsigned ntask, captask;
+};
 
 struct core {
 	struct charsiu_device *dev;
-	struct charsiu_bo in, out, reg;
-	struct charsiu_task *task;
-	unsigned ntask, captask;
+	struct slot slot[2];
 	int busy;
 };
 
 struct gemm_dev {
 	struct core core[CORES];
 	unsigned cores;
-	uint8_t *stage;                 /* one packed input, copied to each core */
-	size_t stage_len;
 	int dead;
 };
+
+static uint64_t stage_ns[GEMM_STAGES];
 
 struct gemm_mat {
 	unsigned n, k, slices;
@@ -124,6 +143,51 @@ int gemm_probe(char *what, size_t len)
 	return 0;
 }
 
+static uint64_t now_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+/* the time since *t goes to a stage, and the next one starts */
+static void lap(unsigned stage, uint64_t *t)
+{
+	uint64_t n = now_ns();
+
+	stage_ns[stage] += n - *t;
+	*t = n;
+}
+
+void gemm_times(uint64_t ns[GEMM_STAGES])
+{
+	memcpy(ns, stage_ns, sizeof(stage_ns));
+}
+
+/* fn(arg, 0 .. n - 1), on the caller's threads if it gave any */
+static void spread(const struct gemm_par *par, void (*fn)(void *, size_t), void *arg, size_t n)
+{
+	size_t i;
+
+	if (par && n > 1) {
+		par->run(par->ctx, fn, arg, n);
+		return;
+	}
+	for (i = 0; i < n; i++)
+		fn(arg, i);
+}
+
+/* what this thread wrote is on its way to memory before another one tells the NPU */
+static void drain(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
 static void bo_drop(struct charsiu_device *dev, struct charsiu_bo *bo)
 {
 	if (bo->handle)
@@ -146,6 +210,24 @@ static int bo_need(struct charsiu_device *dev, struct charsiu_bo *bo, size_t siz
 		return -1;
 	}
 	return 0;
+}
+
+/*
+ * A buffer of at least `size` bytes out of a slot's set. The driver cleans and
+ * invalidates a whole buffer for every job, so a small product must not get
+ * the largest one's.
+ */
+static struct charsiu_bo *bo_class(struct charsiu_device *dev, struct charsiu_bo *set, size_t size)
+{
+	unsigned c;
+
+	for (c = 0; c < CLASSES; c++) {
+		size_t have = (size_t)((c & 1) ? 3 : 2) << (15 + c / 2);
+
+		if (have >= size)
+			return bo_need(dev, &set[c], have) ? NULL : &set[c];
+	}
+	return NULL;
 }
 
 struct gemm_dev *gemm_open(unsigned cores)
@@ -174,7 +256,7 @@ struct gemm_dev *gemm_open(unsigned cores)
 
 void gemm_close(struct gemm_dev *d)
 {
-	unsigned i;
+	unsigned i, j, c;
 
 	if (!d)
 		return;
@@ -183,13 +265,18 @@ void gemm_close(struct gemm_dev *d)
 
 		if (!co->dev)
 			continue;
-		bo_drop(co->dev, &co->in);
-		bo_drop(co->dev, &co->out);
-		bo_drop(co->dev, &co->reg);
+		for (j = 0; j < 2; j++) {
+			struct slot *sl = &co->slot[j];
+
+			for (c = 0; c < CLASSES; c++) {
+				bo_drop(co->dev, &sl->in[c]);
+				bo_drop(co->dev, &sl->out[c]);
+			}
+			bo_drop(co->dev, &sl->reg);
+			free(sl->task);
+		}
 		charsiu_close(co->dev);
-		free(co->task);
 	}
-	free(d->stage);
 	free(d);
 }
 
@@ -283,197 +370,424 @@ void gemm_unpack(struct gemm_dev *d, struct gemm_mat *t)
 
 /* ---- one product --------------------------------------------------------- */
 
-/* the input cube at w = 1: 16 columns at a time, every row of them */
-static void pack_input(const int8_t *a, size_t stride, unsigned m, unsigned h, unsigned k, unsigned kp,
-		       uint8_t *out)
+/* a product under way */
+struct run {
+	struct gemm_dev *d;
+	const struct gemm_mat *t;
+	const uint8_t *a;
+	uint8_t flip;
+	unsigned m, rounds;
+	const struct gemm_zero *z;
+	int32_t *c;
+	size_t inlen;                   /* bytes of a full round's packed input */
+	unsigned ntile[SLICES];         /* output channels a task, by slice; for the round's rows */
+	/* what the threads do now; a round of -1: nothing */
+	long sum, pack, wait, start;
+	unsigned step[CORES], items[CORES];     /* of sum: rows an item, items a core */
+	int bad;                        /* atomic: a job or a buffer failed */
+};
+
+static unsigned rows_of(const struct run *r, long round)
 {
-	unsigned u, y;
+	return MIN(r->m - (unsigned)round * MMAX, MMAX);
+}
+
+/*
+ * The input cube at w = 1: 16 columns at a time, every row of them. flip is
+ * 0x80 for uint8 codes, which the NPU gets less 128.
+ */
+static void pack_input(const uint8_t *a, uint8_t flip, size_t stride, unsigned m, unsigned h, unsigned k,
+		       unsigned kp, uint8_t *out)
+{
+	unsigned u, y, i;
 
 	for (u = 0; u < kp; u += 16) {
-		unsigned w = u >= k ? 0 : k - u < 16 ? k - u : 16;
+		unsigned w = u >= k ? 0 : MIN(k - u, 16);
 
 		for (y = 0; y < h; y++, out += 16) {
-			if (w < 16 || y >= m)
+			const uint8_t *x = a + (size_t)y * stride + u;
+
+			if (y >= m || !w) {
 				memset(out, 0, 16);
-			if (w && y < m)
-				memcpy(out, a + y * stride + u, w);
+				continue;
+			}
+#if defined(__aarch64__)
+			if (w == 16) {
+				vst1q_u8(out, veorq_u8(vld1q_u8(x), vdupq_n_u8(flip)));
+				continue;
+			}
+#endif
+			for (i = 0; i < w; i++)
+				out[i] = x[i] ^ flip;
+			memset(out + w, 0, 16 - w);
 		}
 	}
 }
 
-/* add one slice's int32 cube (4 channels a surface, h rows) to c */
-static void add_output(const int32_t *raw, unsigned h, unsigned m, unsigned c0, unsigned cn, unsigned n,
-		       int32_t *c)
+static int32_t row_sum(const uint8_t *x, uint8_t flip, unsigned k)
 {
-	unsigned o, y, i;
+	int32_t s = 0;
+	unsigned i = 0;
 
-	for (o = 0; o < cn && c0 + o < n; o += 4) {
-		const int32_t *s = raw + (size_t)o * h;
-		unsigned w = n - c0 - o < 4 ? n - c0 - o : 4;
+#if defined(__aarch64__)
+	int32x4_t v = vdupq_n_s32(0);
 
-		for (y = 0; y < m; y++)
-			for (i = 0; i < w; i++) {
-				int32_t *p = &c[(size_t)y * n + c0 + o + i];
-
-				*p = (int32_t)((uint32_t)*p + (uint32_t)s[y * 4 + i]);
-			}
-	}
+	for (; i + 16 <= k; i += 16)
+		v = vpadalq_s16(v, vpaddlq_s8(vreinterpretq_s8_u8(veorq_u8(vld1q_u8(x + i), vdupq_n_u8(flip)))));
+	s = vaddvq_s32(v);
+#endif
+	for (; i < k; i++)
+		s += (int8_t)(x[i] ^ flip);
+	return s;
 }
 
-/* one core's job: its input copied, its streams written, submitted */
-static int core_start(struct gemm_dev *d, unsigned i, const struct gemm_mat *t, unsigned h, size_t inlen)
+/*
+ * Rows y0 .. y1 - 1 (at most BLOCK) of one core's output into the caller's:
+ * the slices' int32 cubes (4 channels a surface, h rows of them) added up,
+ * and the zero points' terms. 16 channels of a row at a time, so that each
+ * line of the caller's matrix is written once and whole: its rows are often a
+ * multiple of 4 KiB apart, where a line written in four visits falls out of
+ * the cache between them.
+ */
+static void sum_rows(const struct run *r, unsigned i, const int32_t *raw, unsigned h, const uint8_t *a,
+		     unsigned y0, unsigned y1, int32_t *c)
 {
-	struct core *co = &d->core[i];
-	unsigned cn = t->cn[i], s, nt[SLICES], want = 0;
+	const struct gemm_mat *t = r->t;
+	const uint32_t *col = r->z && r->z->col ? r->z->col + t->c0[i] : NULL;
+	const int32_t *zb = r->z && r->z->zb ? r->z->zb + t->c0[i] : NULL;
+	unsigned cn = MIN(t->cn[i], t->n - t->c0[i]), o = 0, y, s;
+	size_t words = (size_t)h * t->cn[i];
+	int32_t rs[BLOCK] = { 0 };
+
+	if (zb)
+		for (y = y0; y < y1; y++)
+			rs[y - y0] = row_sum(a + (size_t)y * t->k, r->flip, t->k);
+#if defined(__aarch64__)
+	for (; o + 16 <= cn; o += 16) {
+		unsigned l;
+
+		for (s = 0; s < t->slices; s++)
+			for (l = 0; l < 4; l++) {
+				const char *p = (const char *)(raw + words * s + (size_t)(o + 32 + l * 4) * h + y0 * 4);
+
+				__builtin_prefetch(p);
+				__builtin_prefetch(p + 64);
+				__builtin_prefetch(p + 128);
+				__builtin_prefetch(p + 192);
+			}
+		for (y = y0; y < y1; y++) {
+			const int32_t *p = raw + (size_t)o * h + y * 4;
+			int32_t *q = c + (size_t)y * t->n + t->c0[i] + o;
+			int32x4_t v[4];
+
+			for (l = 0; l < 4; l++)
+				v[l] = vld1q_s32(p + (size_t)l * 4 * h);
+			for (s = 1; s < t->slices; s++)
+				for (l = 0; l < 4; l++)
+					v[l] = vaddq_s32(v[l], vld1q_s32(p + words * s + (size_t)l * 4 * h));
+			if (col)
+				for (l = 0; l < 4; l++)
+					v[l] = vaddq_s32(v[l], vreinterpretq_s32_u32(vld1q_u32(col + o + l * 4)));
+			if (zb)
+				for (l = 0; l < 4; l++)
+					v[l] = vmlsq_n_s32(v[l], vld1q_s32(zb + o + l * 4), rs[y - y0]);
+			for (l = 0; l < 4; l++)
+				vst1q_s32(q + l * 4, v[l]);
+		}
+	}
+#endif
+	for (; o < cn; o++)
+		for (y = y0; y < y1; y++) {
+			const int32_t *p = raw + (size_t)(o / 4 * 4) * h + y * 4 + o % 4;
+			uint32_t v = 0;
+
+			for (s = 0; s < t->slices; s++)
+				v += (uint32_t)p[words * s];
+			if (col)
+				v += col[o];
+			if (zb)
+				v -= (uint32_t)zb[o] * (uint32_t)rs[y - y0];
+			c[(size_t)y * t->n + t->c0[i] + o] = (int32_t)v;
+		}
+}
+
+/* the register streams of one core's job for a round of h rows */
+static int write_streams(const struct run *r, unsigned i, struct slot *sl, unsigned h)
+{
+	const struct gemm_mat *t = r->t;
+	unsigned cn = t->cn[i], s;
 	size_t inoff = 0, woff = 0, ooff = 0;
-	uint32_t ins[2], outs[1];
-	struct charsiu_joblist job;
 
+	memset(sl->reg.map, 0, (size_t)sl->captask * TASK_BYTES);
+	sl->ntask = 0;
 	for (s = 0; s < t->slices; s++) {
-		struct rk3588_mm mm = mm_of(h, UP(slice_k(t, s), 32u), cn);
-
-		nt[s] = rk3588_max_tile_n(&mm);
-		if (!nt[s])
-			return -1;
-		want += (cn + nt[s] - 1) / nt[s];
-	}
-	if (want > co->captask) {
-		struct charsiu_task *p = realloc(co->task, want * sizeof(*p));
-
-		if (!p)
-			return -1;
-		co->task = p;
-		co->captask = want;
-	}
-	if (bo_need(co->dev, &co->in, inlen + MARGIN) ||
-	    bo_need(co->dev, &co->out, (size_t)h * cn * 4 * t->slices + MARGIN) ||
-	    bo_need(co->dev, &co->reg, (size_t)want * TASK_BYTES))
-		return -1;
-	if (charsiu_bo_prep(co->dev, &co->in, WAIT_NS))
-		return -1;
-	memcpy(co->in.map, d->stage, inlen);
-	if (charsiu_bo_fini(co->dev, &co->in) || charsiu_bo_prep(co->dev, &co->reg, WAIT_NS))
-		return -1;
-	memset(co->reg.map, 0, (size_t)want * TASK_BYTES);
-	co->ntask = 0;
-	for (s = 0; s < t->slices; s++) {
-		unsigned kp = UP(slice_k(t, s), 32u), n0;
+		unsigned kp = UP(slice_k(t, s), 32u), nt = r->ntile[s], n0;
 		struct rk3588_mm mm = mm_of(h, kp, cn);
 
-		mm.input_addr = (uint32_t)(co->in.dma_address + inoff);
+		mm.input_addr = (uint32_t)(sl->ib->dma_address + inoff);
 		mm.weight_addr = (uint32_t)(t->wt[i].dma_address + woff);
-		mm.output_addr = (uint32_t)(co->out.dma_address + ooff);
-		for (n0 = 0; n0 < cn; n0 += nt[s]) {
-			struct rk3588_tile tile = { n0, cn - n0 < nt[s] ? cn - n0 : nt[s], (size_t)n0 * kp };
-			size_t at = (size_t)co->ntask * TASK_BYTES, words;
+		mm.output_addr = (uint32_t)(sl->ob->dma_address + ooff);
+		for (n0 = 0; n0 < cn; n0 += nt) {
+			struct rk3588_tile tile = { n0, MIN(cn - n0, nt), (size_t)n0 * kp };
+			size_t at = (size_t)sl->ntask * TASK_BYTES, words;
 			struct rk3588_mm sub;
 
 			rk3588_tile_mm(&mm, &tile, &sub);
-			words = rk3588_emit_matmul(&sub, (uint64_t *)((uint8_t *)co->reg.map + at), TASK_WORDS);
+			words = rk3588_emit_matmul(&sub, (uint64_t *)((uint8_t *)sl->reg.map + at), TASK_WORDS);
 			if (!words)
 				return -1;
-			co->task[co->ntask].regcmd = (uint32_t)(co->reg.dma_address + at);
-			co->task[co->ntask].regcmd_count = (uint32_t)words;
-			co->ntask++;
+			sl->task[sl->ntask].regcmd = (uint32_t)(sl->reg.dma_address + at);
+			sl->task[sl->ntask].regcmd_count = (uint32_t)words;
+			sl->ntask++;
 		}
 		inoff += UP((size_t)h * kp, 256);
 		woff += (size_t)cn * kp;
 		ooff += (size_t)h * cn * 4;
 	}
-	if (charsiu_bo_fini(co->dev, &co->reg))
-		return -1;
-	ins[0] = co->in.handle;
-	ins[1] = t->wt[i].handle;
-	outs[0] = co->out.handle;
-	memset(&job, 0, sizeof(job));
-	job.tasks = co->task;
-	job.task_count = co->ntask;
-	job.in_handles = ins;
-	job.in_count = 2;
-	job.out_handles = outs;
-	job.out_count = 1;
-	/* set first: a job cut in two may fail with its first half running */
-	co->busy = 1;
-	return charsiu_submit_jobs(co->dev, &job, 1) ? -1 : 0;
+	return 0;
 }
 
-/* at most MMAX rows */
-static int run_rows(struct gemm_dev *d, const struct gemm_mat *t, const int8_t *a, unsigned m, int32_t *c)
+/* room for the largest round in the first `slots` slots, before any job runs */
+static int make_room(struct run *r, unsigned slots)
 {
-	unsigned h = UP(m, 4u), i, s;
-	size_t len = 0;
-	int bad = 0;
+	const struct gemm_mat *t = r->t;
+	unsigned h = UP(rows_of(r, 0), 4u), i, j, s;
 
-	for (s = 0; s < t->slices; s++)
-		len += UP((size_t)h * UP(slice_k(t, s), 32u), 256);
-	if (len > d->stage_len) {
-		uint8_t *p = realloc(d->stage, len);
-
-		if (!p)
-			return -1;
-		d->stage = p;
-		d->stage_len = len;
-	}
-	len = 0;
+	r->inlen = 0;
 	for (s = 0; s < t->slices; s++) {
-		unsigned kw = slice_k(t, s), kp = UP(kw, 32u);
+		struct rk3588_mm mm = mm_of(h, UP(slice_k(t, s), 32u), UP(t->n, 32u));
 
-		pack_input(a + s * KSLICE, t->k, m, h, kw, kp, d->stage + len);
-		len += UP((size_t)h * kp, 256);
-	}
-	memset(c, 0, (size_t)m * t->n * sizeof(*c));
-	for (i = 0; i < d->cores && !bad; i++)
-		if (t->cn[i] && core_start(d, i, t, h, len))
-			bad = 1;
-	/* every core that started is waited for, also after a failure */
-	for (i = 0; i < d->cores; i++) {
-		struct core *co = &d->core[i];
-
-		if (!co->busy)
-			continue;
-		co->busy = 0;
-		if (charsiu_bo_prep(co->dev, &co->out, WAIT_NS)) {
-			bad = 1;
-			continue;
-		}
-		for (s = 0; s < t->slices && !bad; s++)
-			add_output((const int32_t *)co->out.map + (size_t)h * t->cn[i] * s, h, m,
-				   t->c0[i], t->cn[i], t->n, c);
-	}
-	return bad ? -1 : 0;
-}
-
-int gemm_run(struct gemm_dev *d, const struct gemm_mat *t, const int8_t *a, unsigned m, int32_t *c)
-{
-	unsigned r, rows;
-
-	if (d->dead)
-		return -1;
-	for (r = 0; r < m; r += rows) {
-		rows = m - r < MMAX ? m - r : MMAX;
-		if (run_rows(d, t, a + (size_t)r * t->k, rows, c + (size_t)r * t->n)) {
-			d->dead = 1;
+		/* the tile for this many rows fits a shorter round too */
+		r->ntile[s] = rk3588_max_tile_n(&mm);
+		if (!r->ntile[s])
 			return -1;
+		r->inlen += UP((size_t)h * mm.k, 256);
+	}
+	for (i = 0; i < r->d->cores; i++) {
+		struct charsiu_device *dev = r->d->core[i].dev;
+		unsigned want = 0;
+
+		if (!t->cn[i])
+			continue;
+		for (s = 0; s < t->slices; s++)
+			want += (t->cn[i] + r->ntile[s] - 1) / r->ntile[s];
+		for (j = 0; j < slots; j++) {
+			struct slot *sl = &r->d->core[i].slot[j];
+
+			if (want > sl->captask) {
+				struct charsiu_task *p = realloc(sl->task, want * sizeof(*p));
+
+				if (!p)
+					return -1;
+				sl->task = p;
+				sl->captask = want;
+			}
+			sl->ib = bo_class(dev, sl->in, r->inlen + MARGIN);
+			sl->ob = bo_class(dev, sl->out, (size_t)h * t->cn[i] * 4 * t->slices + MARGIN);
+			if (!sl->ib || !sl->ob || bo_need(dev, &sl->reg, (size_t)sl->captask * TASK_BYTES))
+				return -1;
 		}
 	}
 	return 0;
 }
 
+/*
+ * One piece of the CPU's work beside a running round: a block of rows of
+ * r->sum's output, or of r->pack's input and streams. They are for different
+ * slots, or for a slot whose job has ended.
+ */
+static void work_item(void *v, size_t it)
+{
+	struct run *r = v;
+	const struct gemm_mat *t = r->t;
+	unsigned i, m, h, s, j;
+	size_t at = 0;
+
+	if (r->sum >= 0)
+		for (i = 0; i < r->d->cores; i++) {
+			const uint8_t *a = r->a + (size_t)r->sum * MMAX * t->k;
+			int32_t *c = r->c + (size_t)r->sum * MMAX * t->n;
+			unsigned y, end;
+
+			if (it >= r->items[i]) {
+				it -= r->items[i];
+				continue;
+			}
+			m = rows_of(r, r->sum);
+			end = MIN(((unsigned)it + 1) * r->step[i], m);
+			for (y = (unsigned)it * r->step[i]; y < end; y += BLOCK)
+				sum_rows(r, i, r->d->core[i].slot[r->sum & 1].ob->map, UP(m, 4u), a, y,
+					 MIN(y + BLOCK, end), c);
+			return;
+		}
+	i = (unsigned)(it / (t->slices + 1));
+	s = (unsigned)(it % (t->slices + 1));
+	if (!t->cn[i])
+		return;
+	m = rows_of(r, r->pack);
+	h = UP(m, 4u);
+	if (s == t->slices) {
+		if (write_streams(r, i, &r->d->core[i].slot[r->pack & 1], h))
+			__atomic_store_n(&r->bad, 1, __ATOMIC_RELAXED);
+	} else {
+		for (j = 0; j < s; j++)
+			at += UP((size_t)h * UP(slice_k(t, j), 32u), 256);
+		pack_input(r->a + (size_t)r->pack * MMAX * t->k + s * KSLICE, r->flip, t->k, m, h, slice_k(t, s),
+			   UP(slice_k(t, s), 32u), (uint8_t *)r->d->core[i].slot[r->pack & 1].ib->map + at);
+	}
+	drain();
+}
+
+/* sum one round and pack another; -1 for either: none */
+static void work(struct run *r, const struct gemm_par *par, long sum, long pack)
+{
+	size_t n = 0, cells = 0;
+	unsigned i;
+
+	r->sum = sum;
+	r->pack = pack;
+	for (i = 0; sum >= 0 && i < r->d->cores; i++) {
+		unsigned m = rows_of(r, sum), cn = r->t->cn[i];
+
+		r->step[i] = cn ? UP(MIN(ITEM_CELLS / cn + 1, MMAX), BLOCK) : MMAX;
+		r->items[i] = cn ? (m + r->step[i] - 1) / r->step[i] : 0;
+		n += r->items[i];
+		cells += (size_t)m * cn * r->t->slices;
+	}
+	if (pack >= 0) {
+		n += (size_t)r->d->cores * (r->t->slices + 1);
+		cells += r->inlen;
+	}
+	/* a few microseconds of work are not worth waking a thread for */
+	spread(cells < ITEM_CELLS ? NULL : par, work_item, r, n);
+}
+
+/* one core: wait for round r->wait, then start round r->start; -1: not that */
+static void turn_core(void *v, size_t i)
+{
+	struct run *r = v;
+	struct core *co = &r->d->core[i];
+	struct slot *sl;
+	uint32_t ins[2], outs[1];
+	struct charsiu_joblist job;
+
+	if (r->wait >= 0 && co->busy) {
+		co->busy = 0;
+		if (charsiu_bo_prep(co->dev, co->slot[r->wait & 1].ob, WAIT_NS))
+			__atomic_store_n(&r->bad, 1, __ATOMIC_RELAXED);
+	}
+	if (r->start < 0 || !r->t->cn[i] || __atomic_load_n(&r->bad, __ATOMIC_RELAXED))
+		return;
+	/*
+	 * The input and the streams get no PREP_BO: only the CPU writes them, and
+	 * the job that read them last has been waited for.
+	 */
+	sl = &co->slot[r->start & 1];
+	ins[0] = sl->ib->handle;
+	ins[1] = r->t->wt[i].handle;
+	outs[0] = sl->ob->handle;
+	memset(&job, 0, sizeof(job));
+	job.tasks = sl->task;
+	job.task_count = sl->ntask;
+	job.in_handles = ins;
+	job.in_count = 2;
+	job.out_handles = outs;
+	job.out_count = 1;
+	if (charsiu_bo_fini(co->dev, sl->ib) || charsiu_bo_fini(co->dev, &sl->reg)) {
+		__atomic_store_n(&r->bad, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	/* set first: a job cut in two may fail with its first half running */
+	co->busy = 1;
+	if (charsiu_submit_jobs(co->dev, &job, 1))
+		__atomic_store_n(&r->bad, 1, __ATOMIC_RELAXED);
+}
+
+/* each core on a thread of its own: three system calls that wait for nothing in common */
+static int turn(struct run *r, const struct gemm_par *par, long wait, long start)
+{
+	r->wait = wait;
+	r->start = start;
+	spread(par, turn_core, r, r->d->cores);
+	return r->bad;
+}
+
+int gemm_run(struct gemm_dev *d, const struct gemm_mat *t, const uint8_t *a, uint8_t flip, unsigned m,
+	     const struct gemm_zero *z, int32_t *c, const struct gemm_par *par)
+{
+	struct run r;
+	uint64_t now = now_ns();
+	long i;
+
+	if (d->dead)
+		return -1;
+	if (!m)
+		return 0;
+	memset(&r, 0, sizeof(r));
+	r.d = d;
+	r.t = t;
+	r.a = a;
+	r.flip = flip;
+	r.m = m;
+	r.z = z;
+	r.c = c;
+	r.rounds = (m + MMAX - 1) / MMAX;
+	r.bad = make_room(&r, r.rounds > 1 ? 2 : 1);
+	if (!r.bad) {
+		work(&r, par, -1, 0);
+		lap(GEMM_PACK, &now);
+		turn(&r, par, -1, 0);
+		lap(GEMM_SUBMIT, &now);
+		if (r.rounds > 1 && !r.bad)
+			work(&r, par, -1, 1);
+		lap(GEMM_PACK, &now);
+	}
+	for (i = 0; i < (long)r.rounds && !r.bad; i++) {
+		if (turn(&r, par, i, i + 1 < (long)r.rounds ? i + 1 : -1))
+			break;
+		lap(GEMM_WAIT, &now);
+		work(&r, par, i, i + 2 < (long)r.rounds ? i + 2 : -1);
+		lap(GEMM_SUM, &now);
+	}
+	if (!r.bad)
+		return 0;
+	/* every job that started is waited for, also after a failure */
+	for (i = 0; i < (long)d->cores; i++)
+		if (d->core[i].busy) {
+			d->core[i].busy = 0;
+			(void)charsiu_bo_prep(d->core[i].dev, d->core[i].slot[0].ob, WAIT_NS);
+		}
+	d->dead = 1;
+	return -1;
+}
+
 /* ---- the CPU ------------------------------------------------------------- */
 
-static void cpu_plain(const int8_t *q, unsigned n, unsigned k, const int8_t *a, size_t m, int32_t *c)
+struct cpu_run {
+	const int8_t *q;
+	const uint8_t *a;
+	uint8_t flip;
+	unsigned n, k, rows, cols;      /* rows and columns an item */
+	size_t m, across;               /* items beside each other */
+	const struct gemm_zero *z;
+	int32_t *c;
+	void (*fn)(const struct cpu_run *u, unsigned o0, unsigned o1, size_t r0, size_t r1);
+};
+
+static void cpu_plain(const struct cpu_run *u, unsigned o0, unsigned o1, size_t r0, size_t r1)
 {
 	size_t r;
 	unsigned o, i;
 
-	for (r = 0; r < m; r++)
-		for (o = 0; o < n; o++) {
-			const int8_t *x = a + r * k, *y = q + (size_t)o * k;
+	for (r = r0; r < r1; r++)
+		for (o = o0; o < o1; o++) {
+			const int8_t *y = u->q + (size_t)o * u->k;
+			const uint8_t *x = u->a + r * u->k;
 			int32_t s = 0;
 
-			for (i = 0; i < k; i++)
-				s += x[i] * y[i];
-			c[r * n + o] = s;
+			for (i = 0; i < u->k; i++)
+				s += (int8_t)(x[i] ^ u->flip) * y[i];
+			u->c[r * u->n + o] = s;
 		}
 }
 
@@ -489,25 +803,26 @@ static int has_dotprod(void)
 
 /* four outputs at a time, so a row of a is read once for them */
 __attribute__((target("arch=armv8.2-a+dotprod")))
-static void cpu_dot(const int8_t *q, unsigned n, unsigned k, const int8_t *a, size_t m, int32_t *c)
+static void cpu_dot(const struct cpu_run *u, unsigned o0, unsigned o1, size_t r0, size_t r1)
 {
+	const int8x16_t f = vreinterpretq_s8_u8(vdupq_n_u8(u->flip));
+	unsigned k = u->k, o, i, j;
 	size_t r;
-	unsigned o, i, j;
 
-	for (r = 0; r < m; r++) {
-		const int8_t *x = a + r * k;
+	for (r = r0; r < r1; r++) {
+		const uint8_t *x = u->a + r * k;
 
-		for (o = 0; o < n; o += 4) {
-			unsigned w = n - o < 4 ? n - o : 4;
+		for (o = o0; o < o1; o += 4) {
+			unsigned w = MIN(o1 - o, 4);
 			const int8_t *y[4];
 			int32x4_t s[4];
 
 			for (j = 0; j < 4; j++) {
-				y[j] = q + (size_t)(o + (j < w ? j : 0)) * k;
+				y[j] = u->q + (size_t)(o + (j < w ? j : 0)) * k;
 				s[j] = vdupq_n_s32(0);
 			}
 			for (i = 0; i + 16 <= k; i += 16) {
-				int8x16_t v = vld1q_s8(x + i);
+				int8x16_t v = veorq_s8(vreinterpretq_s8_u8(vld1q_u8(x + i)), f);
 
 				s[0] = vdotq_s32(s[0], v, vld1q_s8(y[0] + i));
 				s[1] = vdotq_s32(s[1], v, vld1q_s8(y[1] + i));
@@ -519,25 +834,55 @@ static void cpu_dot(const int8_t *q, unsigned n, unsigned k, const int8_t *a, si
 				unsigned e;
 
 				for (e = i; e < k; e++)
-					t += x[e] * y[j][e];
-				c[r * n + o + j] = t;
+					t += (int8_t)(x[e] ^ u->flip) * y[j][e];
+				u->c[r * u->n + o + j] = t;
 			}
 		}
 	}
 }
 #endif
 
-void gemm_cpu(const int8_t *q, unsigned n, unsigned k, const int8_t *a, size_t m, int32_t *c)
+static void cpu_item(void *v, size_t it)
 {
-#if defined(__aarch64__)
-	static int dp = -1;
+	const struct cpu_run *u = v;
+	const uint32_t *col = u->z ? u->z->col : NULL;
+	const int32_t *zb = u->z ? u->z->zb : NULL;
+	unsigned o0 = (unsigned)(it % u->across) * u->cols, o1 = MIN(o0 + u->cols, u->n), o;
+	size_t r0 = it / u->across * u->rows, r1 = MIN(r0 + u->rows, u->m), r;
 
-	if (dp < 0)
-		dp = has_dotprod();
-	if (dp) {
-		cpu_dot(q, n, k, a, m, c);
-		return;
+	u->fn(u, o0, o1, r0, r1);
+	for (r = r0; (col || zb) && r < r1; r++) {
+		uint32_t s = zb ? (uint32_t)row_sum(u->a + r * u->k, u->flip, u->k) : 0;
+		int32_t *c = u->c + r * u->n;
+
+		for (o = o0; o < o1; o++)
+			c[o] = (int32_t)((uint32_t)c[o] + (col ? col[o] : 0) - (zb ? (uint32_t)zb[o] * s : 0));
 	}
+}
+
+void gemm_cpu(const int8_t *q, unsigned n, unsigned k, const uint8_t *a, uint8_t flip, size_t m,
+	      const struct gemm_zero *z, int32_t *c, const struct gemm_par *par)
+{
+	struct cpu_run u;
+
+	if (!m || !n)
+		return;
+	memset(&u, 0, sizeof(u));
+	u.q = q;
+	u.n = n;
+	u.k = k;
+	u.a = a;
+	u.flip = flip;
+	u.m = m;
+	u.z = z;
+	u.c = c;
+	u.rows = 64;
+	u.cols = UP(CPU_BYTES / k + 1, 16u);
+	u.across = (n + u.cols - 1) / u.cols;
+	u.fn = cpu_plain;
+#if defined(__aarch64__)
+	if (has_dotprod())
+		u.fn = cpu_dot;
 #endif
-	cpu_plain(q, n, k, a, m, c);
+	spread(par, cpu_item, &u, u.across * ((m + u.rows - 1) / u.rows));
 }
