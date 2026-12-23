@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # The ONNX Runtime 1.23.2 C headers rknpu_ep is built against (MIT, Microsoft),
 # into the directory named. 1.23 is the first API with plugin providers; a
 # library built against it is loaded by every later runtime.
