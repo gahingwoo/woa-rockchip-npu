@@ -53,7 +53,7 @@ NmCreateDevice(
     dev->System = Arg->Flags.SystemDevice ? TRUE : FALSE;
     /* Called in the creating process (D3DKMTCreateDevice): its token
      * decides, as \\.\RKNPU's open does for rknpu.sys. */
-    dev->Admitted = NmCallerAdmitted(a);
+    dev->Admitted = NmCallerAdmitted(a, &dev->Admin);
     InterlockedIncrement(&a->Devices);
     Arg->hDevice = dev;
     return STATUS_SUCCESS;

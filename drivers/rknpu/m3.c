@@ -1672,6 +1672,8 @@ NpuSubmit(
     if (in.core >= NpuCores(Ctx) || in.task_count == 0 || in.task_count > RKNPU_MAX_TASKS ||
         (in.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
         return STATUS_INVALID_PARAMETER;
+    if (!rknpu_submit_copy_ok(in.flags, NpuOwnerIsAdmin(fo)))
+        return STATUS_ACCESS_DENIED;
     m7path = (in.flags & RKNPU_SUBMIT_M7_PATH) ? TRUE : FALSE;
     RtlZeroMemory(ph, sizeof(ph));
     copy = (in.flags & RKNPU_SUBMIT_COPY) ? TRUE : FALSE;

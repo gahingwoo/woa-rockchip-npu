@@ -92,6 +92,7 @@ typedef struct _NM_ADAPTER NM_ADAPTER;
 typedef struct _NM_DEVICE {
     NM_ADAPTER *Adapter;
     BOOLEAN Admitted;       /* may use the NPU (escape.c, NmCallerAdmitted) */
+    BOOLEAN Admin;          /* made by an administrator, SYSTEM or the kernel */
     BOOLEAN System;         /* dxgkrnl's own device */
     volatile LONG Escapes;
 } NM_DEVICE;
@@ -243,7 +244,7 @@ NTSTATUS NmSync(_In_ NM_ADAPTER *A, _In_ PKSYNCHRONIZE_ROUTINE Routine, _In_ PVO
 
 /* escape.c */
 NTSTATUS APIENTRY NmEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE *Esc);
-BOOLEAN NmCallerAdmitted(_In_ NM_ADAPTER *A);
+BOOLEAN NmCallerAdmitted(_In_ NM_ADAPTER *A, _Out_ BOOLEAN *Admin);
 
 /* command.c */
 VOID NmQueueInit(_In_ NM_ADAPTER *A);

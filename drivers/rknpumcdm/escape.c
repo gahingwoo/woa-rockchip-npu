@@ -29,21 +29,35 @@
  */
 BOOLEAN
 NmCallerAdmitted(
-    _In_ NM_ADAPTER *A
+    _In_ NM_ADAPTER *A,
+    _Out_ BOOLEAN *Admin
     )
 {
     SECURITY_SUBJECT_CONTEXT sc;
     BOOLEAN admin;
 
+    *Admin = TRUE;
     if (ExGetPreviousMode() == KernelMode)
         return TRUE;
     SeCaptureSubjectContext(&sc);
     SeLockSubjectContext(&sc);
     /* LocalSystem's token carries BUILTIN\Administrators, so SYSTEM passes */
-    admin = SeTokenIsAdmin(SeQuerySubjectContextToken(&sc));
+    /* A token impersonated below SecurityImpersonation names someone the
+     * thread may not act as: the I/O manager would refuse it, so does this. */
+    admin = !(sc.ClientToken != NULL && sc.ImpersonationLevel < SecurityImpersonation) &&
+            SeTokenIsAdmin(SeQuerySubjectContextToken(&sc));
     SeUnlockSubjectContext(&sc);
     SeReleaseSubjectContext(&sc);
+    *Admin = admin;
     return admin || (A->UserAccess && A->Npu.Mmu.On);
+}
+
+BOOLEAN
+NpuOwnerIsAdmin(
+    _In_opt_ NPU_OWNER Owner
+    )
+{
+    return Owner != NULL && ((NM_DEVICE *)Owner)->Admin;
 }
 
 /* One IOCTL with its buffers set up: M2, then the caller-context codes,

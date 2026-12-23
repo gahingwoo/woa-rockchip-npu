@@ -430,14 +430,22 @@ NpuEvtFileCreate(
     )
 {
     PDEVICE_CONTEXT ctx = GetContext(Device);
+    BOOLEAN admin = WdfRequestGetRequestorMode(Request) != UserMode || NpuCallerIsAdmin(Request);
 
-    UNREFERENCED_PARAMETER(FileObject);
-    if (WdfRequestGetRequestorMode(Request) == UserMode && !NpuCallerIsAdmin(Request) &&
-        !(ctx->UserAccess && ctx->Mmu.On)) {
+    GetFileContext(FileObject)->Admin = admin;
+    if (!admin && !(ctx->UserAccess && ctx->Mmu.On)) {
         WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
         return;
     }
     WdfRequestComplete(Request, STATUS_SUCCESS);
+}
+
+BOOLEAN
+NpuOwnerIsAdmin(
+    _In_opt_ NPU_OWNER Owner
+    )
+{
+    return Owner != NULL && GetFileContext(Owner)->Admin;
 }
 
 /*
@@ -490,7 +498,7 @@ NpuEvtDeviceAdd(
     )
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
-    WDF_OBJECT_ATTRIBUTES attr;
+    WDF_OBJECT_ATTRIBUTES attr, fattr;
     WDF_FILEOBJECT_CONFIG fcfg;
     WDF_IO_QUEUE_CONFIG qcfg;
     WDFDEVICE device;
@@ -519,7 +527,8 @@ NpuEvtDeviceAdd(
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NpuEvtFileCreate, WDF_NO_EVENT_CALLBACK, NpuEvtFileCleanup);
-    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, WDF_NO_OBJECT_ATTRIBUTES);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fattr, FILE_CONTEXT);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, &fattr);
     WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, NpuEvtIoInCallerContext);
 
     /* M6: not exclusive; charsiu opens one handle per core. Each handle

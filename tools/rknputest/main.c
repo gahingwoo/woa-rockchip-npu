@@ -1229,6 +1229,12 @@ static int m3_selftest(void)
     unsigned int base[M3_NBUF], i, j;
     int bad = 0;
 
+    /* who may run a stream in place: administrators only */
+    if (rknpu_submit_copy_ok(0, 0) || rknpu_submit_copy_ok(RKNPU_SUBMIT_NO_CRUMBS, 0) ||
+        !rknpu_submit_copy_ok(RKNPU_SUBMIT_COPY, 0) || !rknpu_submit_copy_ok(0, 1)) {
+        printf("  m3: an ordinary user's SUBMIT without COPY is let through, or a copied one is not\n");
+        bad = 1;
+    }
     base[M3_BUF_INPUT] = bos[0].addr + 0x1000;
     base[M3_BUF_WEIGHT] = bos[1].addr;
     base[M3_BUF_OUTPUT] = bos[2].addr + 0x2000;

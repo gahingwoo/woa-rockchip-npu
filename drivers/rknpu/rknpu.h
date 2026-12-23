@@ -393,6 +393,12 @@ typedef struct _INTERRUPT_CONTEXT {
 } INTERRUPT_CONTEXT, *PINTERRUPT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(INTERRUPT_CONTEXT, GetInterruptContext)
+
+typedef struct _FILE_CONTEXT {
+    BOOLEAN         Admin;          /* who opened the handle (driver.c NpuEvtFileCreate) */
+} FILE_CONTEXT, *PFILE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILE_CONTEXT, GetFileContext)
 #endif
 
 static __forceinline ULONG NpuRd(PDEVICE_CONTEXT c, ULONG off)
@@ -494,6 +500,8 @@ NTSTATUS NpuOsEvalAcpi(_In_ PDEVICE_CONTEXT Ctx, _In_reads_bytes_(InLen) PVOID I
                        _Out_writes_bytes_(OutLen) PVOID Out, _In_ ULONG OutLen, _Out_ ULONG_PTR *Got);
 
 /* m3.c */
+/* driver.c or rknpumcdm/escape.c: opened by an administrator, SYSTEM or the kernel */
+BOOLEAN NpuOwnerIsAdmin(_In_opt_ NPU_OWNER Owner);
 NTSTATUS NpuMapNotifyStart(VOID);       /* DriverEntry; the driver does not load without it */
 VOID NpuMapNotifyStop(VOID);            /* unload */
 NTSTATUS NpuM3DeviceInit(_In_ PDEVICE_CONTEXT Ctx);

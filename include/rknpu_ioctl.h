@@ -441,6 +441,18 @@ typedef struct rknpu_submit_in {
     rknpu_task tasks[RKNPU_MAX_TASKS];
 } rknpu_submit_in;
 
+/*
+ * Who may leave RKNPU_SUBMIT_COPY out: administrators and SYSTEM (rknputest's
+ * M3 tests). A stream that runs in place lies in a buffer the NPU can write,
+ * so a job of the same caller can change it after the check, and what then
+ * runs was checked by nobody. An ordinary user's SUBMIT without the flag is
+ * refused with STATUS_ACCESS_DENIED.
+ */
+static __inline int rknpu_submit_copy_ok(unsigned int flags, int admin)
+{
+    return admin || (flags & RKNPU_SUBMIT_COPY) != 0;
+}
+
 /* SUBMIT, out. */
 typedef struct rknpu_submit_out {
     unsigned long long seqno;           /* for WAIT */
