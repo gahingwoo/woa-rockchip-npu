@@ -37,6 +37,7 @@ JLCLab (LCKFB) TaishanPi 3M，Windows 11 23H2，2026-11-26，风扇开启：Llam
 - [RK3588](docs/rk3588.md)（英文）：TaishanPi 4M 的安装和初步检查
 - [MCDM](docs/mcdm.md)（英文）：把 RK3588 的 NPU 作为 Windows 计算设备（26100 及以后）
 - [Windows 上的 charsiu](docs/zh-CN/charsiu.md)：命令、安装脚本、谁能用 NPU
+- 想修点什么？看[参与进来](CONTRIBUTING.zh-CN.md)：在 Linux 上就能测试，在自己的 fork 里编译
 - 开发文档（英文）：[架构和设置](docs/dev/architecture.md)、[测试](docs/dev/testing.md)、[性能](docs/dev/performance.md)、[性能计数器](docs/dev/perfcounters.md)、[tools/m0](tools/m0/README.md)
 
 ## 许可证
