@@ -540,6 +540,8 @@ struct fake_core {
     volatile long slots[NM_SLOTS];
     volatile long gen;
     unsigned int frees;
+    int paging_off;             /* the core's IOMMU is off: no job may start */
+    unsigned int refused;
 };
 
 static int fq_busy(void *drv, unsigned int node)
@@ -548,14 +550,19 @@ static int fq_busy(void *drv, unsigned int node)
     return ((struct fake_core *)drv)->busy;
 }
 
-static void fq_start(void *drv, unsigned int node, nmq_job *job)
+static int fq_start(void *drv, unsigned int node, nmq_job *job)
 {
     struct fake_core *c = (struct fake_core *)drv;
 
     (void)node;
     CHECK(c->running == NULL);
+    if (c->paging_off) {
+        c->refused++;
+        return 0;
+    }
     c->running = job;
     c->starts++;
+    return 1;
 }
 
 static void fq_free(void *drv, void *ctx, unsigned int slot, unsigned int gen)
@@ -805,13 +812,39 @@ static void test_queue(void)
     fq_end(&q, &c, &ops, &v, 1, 1);
     CHECK(v.completed == 18 && fq_slots_busy(&c) == 0);
 
-    /* an adapter-wide reset: every submitted fence counts as done */
-    a = fq_job(&c, 19);
+    /* the core's IOMMU is off: no job reaches the core, each one completes
+     * as a failed one in its turn, its slot is free and the core is owed a
+     * reset; with paging on again jobs run */
+    gen = c.starts;
+    c.paging_off = 1;
+    c.busy = 1;                                     /* a reset by an escape holds the core */
+    a = fq_job(&c, 181);
     fq_push(&q, &ops, &v, &a);
-    b = fq_job(&c, 20);
+    b = fq_job(&c, 182);
+    fq_push(&q, &ops, &v, &b);
+    CHECK(c.refused == 0 && q.Count == 2 && v.completed == 18);
+    c.busy = 0;
+    count = 0;
+    nmq_advance(&q, &ops, n, &count);
+    CHECK(count == 1);
+    fq_notes(&v, n, count);
+    CHECK(c.starts == gen && c.refused == 2 && c.running == NULL && !q.Running);
+    CHECK(v.completed == 182 && q.Count == 0 && q.NeedReset && fq_slots_busy(&c) == 0);
+    c.paging_off = 0;
+    q.NeedReset = 0;
+    a = fq_job(&c, 183);
+    fq_push(&q, &ops, &v, &a);
+    CHECK(c.starts == gen + 1);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 183);
+
+    /* an adapter-wide reset: every submitted fence counts as done */
+    a = fq_job(&c, 190);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 200);
     fq_push(&q, &ops, &v, &b);
     (void)fq_reset(&q, &c, &ops, &v, 1);
-    CHECK(q.LastCompleted == 20 && q.AdapterResets == 1 && q.Count == 0 && !q.Running);
+    CHECK(q.LastCompleted == 200 && q.AdapterResets == 1 && q.Count == 0 && !q.Running);
     /* b was never resubmitted: dxgkrnl cancels it */
     CHECK(nm_slot_free(c.slots, NM_SLOTS, b.Slot, b.SlotGen));
     CHECK(fq_slots_busy(&c) == 0);
@@ -821,7 +854,7 @@ static void test_queue(void)
         memset(&empty, 0, sizeof(empty));
         empty.TaskCount = 1;
         empty.Ctx = &c;
-        empty.Fence = 30 + fence;
+        empty.Fence = 300 + fence;
         count = 0;
         CHECK(nmq_push(&q, &empty, &ops, n, &count) == 0);
     }

@@ -556,6 +556,7 @@ NmStartDevice(
     NmLog(a, L"Core0Version", NpuRd(&a->Npu, NpuCoreBase(&a->Npu, 0) + PC_VERSION));
     NmTsadcStart(a);
     a->Npu.InterruptsConnected = TRUE;
+    a->PoweredDown = FALSE;
     a->Started = TRUE;
     /* 1 GHz while working, if the firmware offers it (clock.c); needs Started
      * for _DSM. dxgkrnl sends no job before this returns. */
@@ -622,7 +623,8 @@ NmDispatchIoRequest(
     return STATUS_NOT_SUPPORTED;
 }
 
-/* No power control: the firmware powers and clocks the NPU, as for rknpu.sys. */
+/* No power control: the firmware powers and clocks the NPU, as for rknpu.sys.
+ * But what it sets up after a sleep has the IOMMUs off (m3.c). */
 static NTSTATUS APIENTRY
 NmSetPowerState(
     IN_CONST_PVOID Context,
@@ -636,6 +638,20 @@ NmSetPowerState(
     UNREFERENCED_PARAMETER(Action);
     if (Uid == DISPLAY_ADAPTER_HW_ID && a)
         NmLog(a, L"AdapterPowerState", (ULONG)State);
+    if (Uid == DISPLAY_ADAPTER_HW_ID && a && a->Started) {
+        if (State != PowerDeviceD0 && !a->PoweredDown) {
+            a->PoweredDown = TRUE;
+            NpuMcdmPowerDown(&a->Npu);
+        } else if (State == PowerDeviceD0 && a->PoweredDown) {
+            NTSTATUS status = NpuMcdmPowerUp(&a->Npu);
+            ULONG n;
+
+            a->PoweredDown = FALSE;
+            NmLog(a, L"PowerUp", (ULONG)status);
+            for (n = 0; n < NM_CORE_NODES; n++)
+                NmNodeKick(a, n);
+        }
+    }
     return STATUS_SUCCESS;
 }
 

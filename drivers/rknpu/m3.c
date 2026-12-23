@@ -580,8 +580,48 @@ NpuDsmCall(
 }
 
 /*
+ * rknpumcdm: dxgkrnl's queue starts jobs from the ISR, without JobLock. A
+ * WAIT that collects or stops an escaped job, a RESET and a closing handle
+ * hold the core first, so that the job they look at stays the core's job
+ * and none starts while the core is reset, with its IOMMU off. The release
+ * starts what waited. JobLock held. rknpu.sys: JobLock alone does this.
+ */
+#ifdef RKNPU_MCDM
+static VOID
+NpuCoreHold(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+
+    NpuIntLock(core);
+    core->Hold++;
+    NpuIntUnlock(core);
+}
+
+static VOID
+NpuCoreRelease(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+
+    NpuIntLock(core);
+    core->Hold--;
+    NpuIntUnlock(core);
+    NpuMcdmCoreKick(Ctx, N);
+}
+#else
+#define NpuCoreHold(ctx, n)     ((VOID)0)
+#define NpuCoreRelease(ctx, n)  ((VOID)0)
+#endif
+
+/*
  * The core soft reset, then the PC interrupt state the D0 entry leaves.
- * The core's job must already be stopped. PASSIVE_LEVEL.
+ * The core's job must already be stopped and none may start (rknpumcdm: the
+ * core held, or its queue resetting). PASSIVE_LEVEL.
  */
 static NTSTATUS
 NpuResetCore(
@@ -601,6 +641,9 @@ NpuResetCore(
      * paging on again, whatever the reset did to the IOMMU */
     if (Ctx->Mmu.On && NpuSafeToRead(Ctx)) {
         NpuLockAcquire(Ctx->BoLock);
+#ifdef RKNPU_MCDM
+        core->MmuBlocked = TRUE;
+#endif
         NpuMmuDisableLocked(Ctx, N);
         NpuLockRelease(Ctx->BoLock);
     }
@@ -613,6 +656,18 @@ NpuResetCore(
         NpuIntUnlock(core);
         *VersionAfter = NpuRd(Ctx, base + PC_VERSION);
     }
+#ifdef RKNPU_MCDM
+    /* A job rendered before the reset starts with no SUBMIT and no render in
+     * between, so paging comes back here. If it does not, MmuReady stays 0
+     * and NpuMcdmJobStartLocked starts nothing. */
+    if (Ctx->Mmu.On) {
+        NpuLockAcquire(Ctx->BoLock);
+        core->MmuBlocked = FALSE;
+        if (NpuSafeToRead(Ctx))
+            (VOID)NpuMmuEnsureLocked(Ctx, N);
+        NpuLockRelease(Ctx->BoLock);
+    }
+#endif
     RKNPU_LOG("core %u reset: _DSM 0x%08x returned %u, version after 0x%08x (D0 entry 0x%08x)",
               N, status, *DsmRet, *VersionAfter, core->Version);
     NpuCrumb(Ctx, RKNPU_CRUMB_RESET, Seq, N, (ULONG)status, *VersionAfter);
@@ -1850,9 +1905,12 @@ NpuWait(
     }
 
     NpuLockAcquire(Ctx->JobLock);
-    for (n = 0; n < NpuCores(Ctx); n++)
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        NpuCoreHold(Ctx, n);        /* the core found stays held to the end */
         if (in.seqno != 0 && Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
             break;
+        NpuCoreRelease(Ctx, n);
+    }
     if (n == NpuCores(Ctx)) {
         ULONG h;
 
@@ -1896,6 +1954,8 @@ NpuWait(
                 out->m7_flags |= RKNPU_WAIT_OUT_SLEPT;
         }
     }
+    if (n < NpuCores(Ctx))
+        NpuCoreRelease(Ctx, n);
     NpuLockRelease(Ctx->JobLock);
 
     /*
@@ -1944,6 +2004,7 @@ NpuReset(
         return STATUS_INVALID_PARAMETER;
 
     NpuLockAcquire(Ctx->JobLock);
+    NpuCoreHold(Ctx, n);
     if (!NpuSafeToRead(Ctx)) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (JobActive(&Ctx->Core[n].Job)) {
@@ -1959,6 +2020,7 @@ NpuReset(
         *Info = sizeof(*out);
         status = STATUS_SUCCESS;
     }
+    NpuCoreRelease(Ctx, n);
     NpuLockRelease(Ctx->JobLock);
     return status;
 }
@@ -2072,12 +2134,15 @@ NpuM3FileCleanup(
 
     InitializeListHead(&mine);
     NpuLockAcquire(Ctx->JobLock);
-    for (n = 0; n < NpuCores(Ctx); n++)
-        if (Ctx->Core[n].Job.Owner == FileObject && JobActive(&Ctx->Core[n].Job))
-            NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
-    for (n = 0; n < NpuCores(Ctx); n++)
-        if (Ctx->Core[n].Job.Owner == FileObject)
+    for (n = 0; n < NpuCores(Ctx); n++) {
+        NpuCoreHold(Ctx, n);
+        if (Ctx->Core[n].Job.Owner == FileObject) {
+            if (JobActive(&Ctx->Core[n].Job))
+                NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
             Ctx->Core[n].Job.Owner = NULL;
+        }
+        NpuCoreRelease(Ctx, n);
+    }
     /* a later handle may get the same file object address */
     for (n = 0; n < RKNPU_JOB_HISTORY; n++)
         if (Ctx->History[n].Owner == FileObject)
@@ -2260,8 +2325,13 @@ NpuMcdmCopyStreamsLocked(
  * which only an escaped job of the same core racing a dxgkrnl one could
  * meet (charsiu takes one transport for the whole process). The sequence
  * number has bit 63 set, so no escaped WAIT matches it.
+ *
+ * FALSE: not started, because the core's IOMMU is off. The addresses in the
+ * streams would then be physical ones, and the job's sizes and strides are
+ * nobody's to check, so it must never happen, whatever path led here. The
+ * job record says RKNPU_JOB_MMU_FAULT and is not active.
  */
-VOID
+BOOLEAN
 NpuMcdmJobStartLocked(
     _In_ PDEVICE_CONTEXT Ctx,
     _In_ ULONG N,
@@ -2286,6 +2356,14 @@ NpuMcdmJobStartLocked(
     j->CbufKey = CbufKey;
     RtlCopyMemory(j->Tasks, Tasks, Count * sizeof(rknpu_task));
     InterlockedIncrement(&core->JobsSubmitted);
+    if (!core->MmuReady) {
+        InterlockedIncrement(&core->MmuFaults);
+        j->Result = RKNPU_JOB_MMU_FAULT;
+        j->FaultReset = TRUE;       /* no WAIT has it to reset for */
+        j->T0 = KeQueryPerformanceCounter(NULL);
+        j->T1 = j->T0;
+        return FALSE;
+    }
     /* the copies (write-combined) are in memory before OPERATION_ENABLE */
     KeMemoryBarrier();
 #if defined(_M_ARM64)
@@ -2297,6 +2375,7 @@ NpuMcdmJobStartLocked(
     j->T0 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobStartLocked(Ctx, N, SubmitQpc);
     NpuHwSubmit(Ctx, N);
+    return TRUE;
 }
 
 /*
@@ -2346,6 +2425,47 @@ NpuMcdmResetCore(
 
     NpuLockAcquire(Ctx->JobLock);
     status = NpuResetCore(Ctx, N, 0, &ret, &ver);
+    NpuLockRelease(Ctx->JobLock);
+    return status;
+}
+
+/*
+ * The adapter leaves D0 and comes back without a stop and a start (sleep,
+ * hibernation, fast startup). The firmware then sets the NPU up again with
+ * its IOMMUs off, and MmuReady would still say on. rknpu.sys does the same
+ * at D0 exit and entry. PASSIVE_LEVEL.
+ */
+VOID
+NpuMcdmPowerDown(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    NpuLockAcquire(Ctx->JobLock);
+    Ctx->InterruptsConnected = FALSE;       /* SUBMIT and render refuse */
+    NpuM3D0Exit(Ctx);                       /* a running job stopped, paging off */
+    NpuLockRelease(Ctx->JobLock);
+}
+
+NTSTATUS
+NpuMcdmPowerUp(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    rknpu_clock_info c;
+    BOOLEAN clocks;
+    NTSTATUS status;
+    ULONG n;
+
+    NpuLockAcquire(Ctx->JobLock);
+    status = NpuHwD0Entry(Ctx, &c, &clocks);
+    if (NT_SUCCESS(status)) {
+        NpuLockAcquire(Ctx->BoLock);
+        /* a buffer dxgkrnl resubmits comes with no new render */
+        for (n = 0; Ctx->Mmu.On && n < NpuCores(Ctx); n++)
+            (VOID)NpuMmuEnsureLocked(Ctx, n);
+        NpuLockRelease(Ctx->BoLock);
+        Ctx->InterruptsConnected = TRUE;
+    }
     NpuLockRelease(Ctx->JobLock);
     return status;
 }

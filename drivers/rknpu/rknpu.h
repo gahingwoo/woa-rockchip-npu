@@ -247,6 +247,10 @@ typedef struct _CORE_STATE {
 #else
     KSPIN_LOCK      IntLock;        /* rknpu_os.h, NpuIntLock */
     KIRQL           IntIrql;
+    LONG            Hold;           /* an escape waits on or resets the core: dxgkrnl's queue
+                                     * starts nothing (interrupt lock; m3.c NpuCoreHold) */
+    BOOLEAN         MmuBlocked;     /* a reset is under way: NpuMmuEnsureLocked leaves the
+                                     * IOMMU to it (BoLock) */
 #endif
     ULONG           Gsiv;
     volatile LONG   IsrCount;
@@ -543,11 +547,14 @@ NTSTATUS NpuMcdmCopyStreamsLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER Owner
                                   _Inout_updates_(Count) rknpu_task *Tasks, _In_ ULONG Count,
                                   _Out_writes_bytes_(DstBytes) PUCHAR Dst, _In_ ULONG DstDma, _In_ ULONG DstBytes,
                                   _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _Out_ ULONG *Key);
-VOID NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
+BOOLEAN NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
                            _In_ ULONG Count, _In_ NPU_OWNER Owner, _In_ ULONG CbufKey, _In_ ULONGLONG Seq,
                            _In_ LONGLONG SubmitQpc);
 BOOLEAN NpuMcdmJobStopLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+VOID NpuMcdmPowerDown(_In_ PDEVICE_CONTEXT Ctx);
+NTSTATUS NpuMcdmPowerUp(_In_ PDEVICE_CONTEXT Ctx);
+VOID NpuMcdmCoreKick(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);   /* rknpumcdm/command.c */
 #endif
 
 /* clock.c */

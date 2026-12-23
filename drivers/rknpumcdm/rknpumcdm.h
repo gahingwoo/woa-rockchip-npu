@@ -173,6 +173,7 @@ struct _NM_ADAPTER {
     PDEVICE_OBJECT Pdo;
     DXGKRNL_INTERFACE Dxgk;
     BOOLEAN Started;
+    BOOLEAN PoweredDown;    /* left D0 without a stop (NmSetPowerState) */
     BOOLEAN UserAccess;     /* Device Parameters\UserAccess, as rknpu.sys reads it */
     LUID Luid;
 

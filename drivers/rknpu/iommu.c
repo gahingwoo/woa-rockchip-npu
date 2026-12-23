@@ -524,6 +524,11 @@ NpuMmuEnsureLocked(
     if (!Ctx->Mmu.On || !Ctx->Mmu.Dt)
         return STATUS_INVALID_DEVICE_STATE;
 #ifdef RKNPU_MCDM
+    /* A reset of this core is under way (m3.c NpuResetCore) and turns paging
+     * on when it is done: turned on here, the reset would clear it again
+     * behind MmuReady. No job starts meanwhile. */
+    if (Ctx->Core[N].MmuBlocked)
+        return STATUS_SUCCESS;
     /*
      * A render of one context comes while the core starts or runs another's
      * job: SUBMIT's "the core has no job" does not hold here. Read then, the

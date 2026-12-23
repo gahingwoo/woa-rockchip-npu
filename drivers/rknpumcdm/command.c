@@ -1462,7 +1462,8 @@ NmWriteStatus(
 
 /* ---- the queue's way back into the driver (nmqueue.h nmq_ops) ---- */
 
-/* An escaped SUBMIT holds the core, or is about to start it. */
+/* An escaped SUBMIT holds the core, or is about to start it; or an escape
+ * waits on or resets it (m3.c NpuCoreHold). */
 static int
 NmQCoreBusy(
     void *Drv,
@@ -1472,10 +1473,10 @@ NmQCoreBusy(
     NM_ADAPTER *a = (NM_ADAPTER *)Drv;
     CORE_STATE *core = &a->Npu.Core[N];
 
-    return a->Node[N].EscapeSubmitting != 0 || core->Job.InFlight || core->Job.CompletePending;
+    return a->Node[N].EscapeSubmitting != 0 || core->Hold != 0 || core->Job.InFlight || core->Job.CompletePending;
 }
 
-static void
+static int
 NmQStart(
     void *Drv,
     unsigned int N,
@@ -1487,8 +1488,12 @@ NmQStart(
     H->StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     a->Node[N].ProgressQpc = H->StartQpc;
     a->Node[N].ProgressTasks = 0;
-    NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
-                          H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc);
+    if (NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
+                              H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc))
+        return 1;
+    /* the core's IOMMU is off: the job fails here (nmqueue.h) */
+    NmWriteStatus(a, N, H, &a->Npu.Core[N].Job);
+    return 0;
 }
 
 static void
@@ -1659,6 +1664,16 @@ NmNodeKick(
     k.A = A;
     k.Node = N;
     (VOID)NmSync(A, NmSyncKick, &k);
+}
+
+/* m3.c NpuCoreRelease */
+VOID
+NpuMcdmCoreKick(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    NmNodeKick((NM_ADAPTER *)Ctx->Adapter, N);
 }
 
 typedef struct _NM_DONE {
