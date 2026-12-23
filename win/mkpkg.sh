@@ -23,6 +23,7 @@ sh win/zoo.sh "$CH/scripts/charsiu-get" > "$S/zoo.txt"
 printf '%s-win-%s\n' "$(git -C "$CH" describe --always --abbrev=12)" "$(git describe --always --dirty --abbrev=12)" > "$S/VERSION"
 cp LICENSE "$S/LICENSE.txt"
 cp port/libm/LICENSE.optimized-routines "$S/"
+cp LICENSES-RUNTIME.txt THIRD_PARTY.md "$S/"
 cat > "$S/README.txt" <<TXT
 charsiu for Windows on Arm, $(cat "$S/VERSION")
 

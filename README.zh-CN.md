@@ -41,4 +41,4 @@ JLCLab (LCKFB) TaishanPi 3M，Windows 11 23H2，2026-11-26，风扇开启：Llam
 
 ## 许可证
 
-GPL-2.0-only（[LICENSE](LICENSE)），与 charsiu 以及所参照的 Linux 驱动相同。
+GPL-2.0-only（[LICENSE](LICENSE)），与 charsiu 以及所参照的 Linux 驱动相同。包中的其他代码见 [THIRD_PARTY.md](THIRD_PARTY.md)。

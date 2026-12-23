@@ -64,4 +64,4 @@ streams, allow list), `port/` (charsiu's device layer and compat shims),
 ## License
 
 GPL-2.0-only ([LICENSE](LICENSE)), the same as charsiu and the Linux driver
-this follows.
+this follows. Other code in the packages: [THIRD_PARTY.md](THIRD_PARTY.md).
