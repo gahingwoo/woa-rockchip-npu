@@ -895,7 +895,6 @@ MmuClearPtes(
     _In_ ULONG Pages
     )
 {
-    NPU_MMU *m = &Ctx->Mmu;
     ULONG p, n, i;
 
     for (p = 0; p < Pages; p++) {
