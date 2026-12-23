@@ -2175,7 +2175,7 @@ NpuReset(
 
     NpuLockAcquire(Ctx->JobLock);
     NpuCoreHold(Ctx, n);
-    if (!NpuSafeToRead(Ctx)) {
+    if (!Ctx->InterruptsConnected || !NpuSafeToRead(Ctx)) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (JobActive(&Ctx->Core[n].Job)) {
         status = STATUS_DEVICE_BUSY;
@@ -2648,9 +2648,14 @@ NpuMcdmPowerUp(
     status = NpuHwD0Entry(Ctx, &c, &clocks);
     if (NT_SUCCESS(status)) {
         NpuLockAcquire(Ctx->BoLock);
-        /* a buffer dxgkrnl resubmits comes with no new render */
-        for (n = 0; Ctx->Mmu.On && n < NpuCores(Ctx); n++)
+        /* a buffer dxgkrnl resubmits comes with no new render. A render or a
+         * core reset that was under way may have turned paging on after
+         * NpuMcdmPowerDown: MmuReady would say so, and the hardware has lost it */
+        for (n = 0; Ctx->Mmu.On && n < NpuCores(Ctx); n++) {
+            InterlockedExchange(&Ctx->Core[n].MmuReady, 0);
+            Ctx->Core[n].Walk.dom = NULL;
             (VOID)NpuMmuEnsureLocked(Ctx, n);
+        }
         NpuLockRelease(Ctx->BoLock);
         NpuClkStart(Ctx);                   /* 1 GHz again, prepared from the start */
         Ctx->InterruptsConnected = TRUE;
