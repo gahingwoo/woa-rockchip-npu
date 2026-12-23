@@ -255,23 +255,21 @@ NpuIsrCore(
     if (NpuM3Isr(ctx, n))
         ours = TRUE;
 
-    /* The PC block outside a job. The mask is 0 then, so this is not
-     * expected to fire; if it does, do what rocket does on completion. */
-#ifndef RKNPU_MCDM
-    st = ours ? 0 : NpuRd(ctx, base + PC_INTERRUPT_STATUS);
-#else
     /*
-     * rknpumcdm has one ISR for all three lines and looks at every core on
-     * each interrupt, so it also looks at cores whose job is still running.
-     * Their task can finish between NpuM3Isr's RAW_STATUS read (nothing yet)
-     * and this STATUS read (the DPU bits, unmasked by the job): taken for an
-     * interrupt outside a job, the core was stopped and its completion
-     * cleared, the job never ended, and dxgkrnl reset the engine after
-     * 2 s (M1 board run, 2 of 8644 jobs on core 2). With a job in flight the
-     * interrupt is the job's: the line stays up and the next pass takes it.
+     * The PC block outside a job. The mask is 0 then, so this is not
+     * expected to fire; if it does, do what rocket does on completion.
+     *
+     * Not with a job in flight. This routine also runs when that job has
+     * nothing to say yet: rknpumcdm has one ISR for all three lines and looks
+     * at every core, and in rknpu.sys the IOMMUs share the line, which can
+     * also still be up from the task before. The task can then finish between
+     * NpuM3Isr's RAW_STATUS read (nothing yet) and a STATUS read here (the
+     * DPU bits, unmasked by the job): taken for an interrupt outside a job,
+     * the core was stopped and its completion cleared, and the job timed out
+     * (rknpumcdm M1 board run, 2 of 8644 jobs on core 2). The interrupt is
+     * the job's: the line stays up and the next pass takes it.
      */
     st = (ours || core->Job.InFlight) ? 0 : NpuRd(ctx, base + PC_INTERRUPT_STATUS);
-#endif
     if (st) {
         NpuWr(ctx, base + PC_INTERRUPT_MASK, 0);
         NpuWr(ctx, base + PC_OPERATION_ENABLE, 0);
