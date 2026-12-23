@@ -838,6 +838,35 @@ static void test_queue(void)
     fq_end(&q, &c, &ops, &v, 1, 0);
     CHECK(v.completed == 183);
 
+    /* NpuPerProcess (ResetFirst): after a failed job nothing starts, whatever
+     * asks, until the core is reset; the one behind it is not failed */
+    q.ResetFirst = 1;
+    gen = c.starts;
+    a = fq_job(&c, 184);
+    fq_push(&q, &ops, &v, &a);
+    b = fq_job(&c, 185);
+    fq_push(&q, &ops, &v, &b);
+    fq_end(&q, &c, &ops, &v, 0, 0);
+    CHECK(v.completed == 184 && q.Resetting && q.NeedReset && !q.Running && q.Count == 1);
+    count = 0;
+    nmq_advance(&q, &ops, n, &count);
+    CHECK(c.starts == gen + 1 && count == 0);
+    /* the directory does not take: that job fails, and the next waits again */
+    c.paging_off = 1;
+    d = fq_job(&c, 186);
+    fq_push(&q, &ops, &v, &d);
+    count = 0;
+    nmq_reset_done(&q, &ops, n, &count);
+    fq_notes(&v, n, count);
+    CHECK(v.completed == 185 && q.Resetting && q.NeedReset && q.Count == 1 && c.starts == gen + 1);
+    c.paging_off = 0;
+    count = 0;
+    nmq_reset_done(&q, &ops, n, &count);
+    CHECK(q.Running && !q.NeedReset && c.starts == gen + 2);
+    fq_end(&q, &c, &ops, &v, 1, 0);
+    CHECK(v.completed == 186 && fq_slots_busy(&c) == 0);
+    q.ResetFirst = 0;
+
     /* an adapter-wide reset: every submitted fence counts as done */
     a = fq_job(&c, 190);
     fq_push(&q, &ops, &v, &a);

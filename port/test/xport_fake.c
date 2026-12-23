@@ -48,6 +48,14 @@
  *   CHARSIU_MCDM_CACHED  as on rknpumcdm: 0 write-combined, 2 PREP_BO does
  *                        nothing; read when a device is opened
  *   RKNPU_FAKE_STALE     N: every Nth PREP_BO misses the buffer's last line
+ *   RKNPU_FAKE_PER_PROCESS  1: as NpuPerProcess = 1, an IOMMU directory for
+ *                        each process; a test says which process opens next
+ *                        (rkx_fake_process)
+ * Every byte such a job reads or writes goes through a model of the core's
+ * IOMMU (simmmu.h), whose directory the driver's own code switches
+ * (drivers/rknpu/npudom.h). The job walks the strides its stream names: the
+ * input's line and surface, the output's surface. An address with no page
+ * there is a page fault, which stops the job as RKNPU_JOB_MMU_FAULT.
  *
  * M6: a cached buffer counts the PREP_BO and FINI_BO it gets, and SUBMIT
  * refuses (-EIO, logged) a job whose stream buffer was written through its
@@ -80,6 +88,7 @@
 #include "../rknpu_xport.h"
 #ifdef RKNPU_FAKE_SIM
 #include "charsiu_npu3588.h"
+#include "simmmu.h"
 #endif
 
 struct fbo {
@@ -89,11 +98,25 @@ struct fbo {
 	const struct rkx *owner;
 	int mapped;
 	int dirty;              /* M6: CPU access since the last FINI_BO */
+#ifdef RKNPU_FAKE_SIM
+	uint64_t pa;            /* of dram, as the IOMMU's tables say it */
+#endif
 };
+
+#ifdef RKNPU_FAKE_SIM
+/* a process that opened the device, as the driver's NPU_DOM */
+struct fproc {
+	unsigned id, refs;
+	struct sim_dom *dom;
+};
+#endif
 
 struct rkx {
 	int open;
 	int cached;             /* 1; RKNPU_FAKE_SIM: CHARSIU_MCDM_CACHED */
+#ifdef RKNPU_FAKE_SIM
+	struct fproc *proc;
+#endif
 };
 
 struct fjob {
@@ -102,6 +125,7 @@ struct fjob {
 	int active, polled, age;
 	unsigned tasks;
 	unsigned key;           /* M6: rknpu_rc_cbuf_key() over its streams */
+	unsigned result, fault, done;   /* RKNPU_JOB_*, the address, tasks finished */
 };
 
 static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
@@ -150,8 +174,110 @@ static void bo_prep(struct fbo *b)
 	memcpy(b->mem, b->dram, b->size - keep);
 }
 
+#ifdef RKNPU_FAKE_SIM
+static struct sim_mem phys;
+static struct sim_mmu mmu[RKNPU_NUM_CORES];
+static npud_core walk[RKNPU_NUM_CORES];
+static int mmu_ready[RKNPU_NUM_CORES];
+static struct fproc dom0 = { 0, 1, NULL }, *procs[64];
+static unsigned open_as = 1;
+static int per_process;
+static unsigned long long n_faults;
+
+static void mmu_enable(unsigned c, const struct fproc *p)
+{
+	/* core 0 has two instances, 1 and 2 one (NPU_SOC.MmuCount) */
+	mmu[c].mem = &phys;
+	mmu[c].ninst = c ? 1 : 2;
+	sim_mmu_enable(&mmu[c], npud_dte(p->dom->dt_pa));
+	walk[c].dom = p;
+	mmu_ready[c] = 1;
+}
+
+/* NpuMmuEnsureLocked and NpuMmuUse */
+static int mmu_use(unsigned c, const struct fproc *p)
+{
+	npud_ops o = sim_mmu_ops(&mmu[c]);
+
+	if (!mmu_ready[c])
+		mmu_enable(c, &dom0);
+	mmu_ready[c] = npud_use(&walk[c], &o, mmu[c].ninst, p, npud_dte(p->dom->dt_pa));
+	return mmu_ready[c];
+}
+
+static struct fproc *proc_get(void)
+{
+	unsigned i, room = 64;
+
+	if (!dom0.dom) {
+		dom0.dom = sim_dom_new(&phys);
+		per_process = getenv("RKNPU_FAKE_PER_PROCESS") && atoi(getenv("RKNPU_FAKE_PER_PROCESS"));
+	}
+	if (!per_process)
+		return &dom0;
+	for (i = 0; i < 64; i++) {
+		if (procs[i] && procs[i]->id == open_as) {
+			procs[i]->refs++;
+			return procs[i];
+		}
+		if (!procs[i])
+			room = i;
+	}
+	if (room == 64)
+		return NULL;
+	procs[room] = calloc(1, sizeof(*procs[room]));
+	if (!procs[room])
+		return NULL;
+	procs[room]->id = open_as;
+	procs[room]->refs = 1;
+	procs[room]->dom = sim_dom_new(&phys);
+	return procs[room];
+}
+
+/* NpuDomPut */
+static void proc_put(struct fproc *p)
+{
+	unsigned i;
+
+	if (p == &dom0 || --p->refs)
+		return;
+	for (i = 0; i < ncores; i++)
+		if (walk[i].dom == p && (!mmu_ready[i] || !mmu_use(i, &dom0))) {
+			walk[i].dom = NULL;
+			mmu_ready[i] = 0;
+		}
+	for (i = 0; i < 64; i++)
+		if (procs[i] == p)
+			procs[i] = NULL;
+	sim_dom_free(&phys, p->dom);
+	free(p);
+}
+
+static void bo_map(struct fbo *b)
+{
+	b->pa = sim_mem_add(&phys, b->dram, b->size / SIM_PAGE);
+	sim_dom_map(&phys, b->owner->proc->dom, b->addr, b->pa, b->size / SIM_PAGE, 1);
+}
+
+/* NpuMmuUnmapLocked: the entries, then the line zapped on every core that pages */
+static void bo_unmap(struct fbo *b)
+{
+	unsigned c, i, p;
+
+	sim_dom_map(&phys, b->owner->proc->dom, b->addr, 0, b->size / SIM_PAGE, -1);
+	for (c = 0; c < ncores; c++)
+		for (i = 0; mmu_ready[c] && i < mmu[c].ninst; i++)
+			for (p = 0; p < b->size / SIM_PAGE; p++)
+				sim_mmu_wr(&mmu[c], i, RK_MMU_ZAP_ONE_LINE, b->addr + p * SIM_PAGE);
+	sim_mem_drop(&phys, b->pa, b->size / SIM_PAGE);
+}
+#endif
+
 static void bo_drop(struct fbo *b)
 {
+#ifdef RKNPU_FAKE_SIM
+	bo_unmap(b);
+#endif
 	if (b->dram != b->mem)
 		free(b->dram);
 	free(b->mem);
@@ -282,12 +408,136 @@ static unsigned long long fake_ns(void)
 static unsigned long long f_copy_ns, f_check_ns;
 
 #ifdef RKNPU_FAKE_SIM
+/*
+ * One task through the core's IOMMU. charsiu's simulator computes on what
+ * this hands it and takes only the packed input, so a stride that is not the
+ * packed one is walked here, atom by atom, as the DMA would, and the
+ * simulator gets the bytes that were there with the packed stride in its
+ * copy of the stream. Its output goes surface by surface to where the stream
+ * says. *fault: the address that has no page.
+ */
+struct sim_run {
+	struct sim_mmu *u;
+	uint32_t in_addr, line, surf;   /* the input's: bytes */
+	uint32_t w, h;
+	int packed;
+	void *buf[8];
+	unsigned nbuf;
+	uint32_t out_addr;
+	unsigned char *out;
+	size_t out_len;
+	int faulted;
+};
+
+static unsigned sim_reg(const uint64_t *w, unsigned n, unsigned reg)
+{
+	unsigned i, v = 0;
+
+	for (i = 0; i < n; i++)
+		if (RKNPU_RC_TARGET(w[i]) && RKNPU_RC_REG(w[i]) == reg)
+			v = RKNPU_RC_VALUE(w[i]);
+	return v;
+}
+
+static void sim_reg_set(uint64_t *w, unsigned n, unsigned reg, unsigned v)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		if (RKNPU_RC_TARGET(w[i]) && RKNPU_RC_REG(w[i]) == reg)
+			w[i] = RKNPU_RC_ENTRY(RKNPU_RC_TARGET(w[i]), reg, v);
+}
+
 static void *sim_at(void *ctx, uint32_t addr, size_t len, int write)
 {
-	struct fbo *b = find_range(ctx, addr, (unsigned)len);
+	struct sim_run *r = ctx;
+	unsigned char *p = r->nbuf < 8 ? calloc(1, len) : NULL;
+	size_t at, row = (size_t)r->w * 16;
+	unsigned y = 0;
+	uint32_t from = addr;
 
-	(void)write;
-	return b ? (unsigned char *)b->dram + (addr - b->addr) : NULL;
+	if (!p)
+		return NULL;
+	r->buf[r->nbuf++] = p;
+	if (write) {
+		r->out_addr = addr;
+		r->out = p;
+		r->out_len = len;
+		return p;
+	}
+	if (addr != r->in_addr || r->packed) {
+		if (!sim_mmu_copy(r->u, addr == r->in_addr ? 0 : r->u->ninst - 1, addr, p, len, 0))
+			return p;
+		r->faulted = 1;
+		return NULL;
+	}
+	for (at = 0; at < len; at += row) {
+		if (sim_mmu_copy(r->u, 0, from + y * r->line, p + at, row, 0)) {
+			r->faulted = 1;
+			return NULL;
+		}
+		if (++y == r->h) {
+			y = 0;
+			from += r->surf;
+		}
+	}
+	return p;
+}
+
+/* 0 done; 1 a page fault; -1 not a program the simulator knows (*why) */
+static int sim_task(struct sim_mmu *u, const uint64_t *stream, unsigned n, const char **why)
+{
+	uint64_t *words = malloc(n * sizeof(*words));
+	struct sim_run r;
+	size_t surf, step, at;
+	uint32_t con1, con2;
+	int ret;
+
+	if (!words)
+		return -1;
+	memcpy(words, stream, n * sizeof(*words));
+	memset(&r, 0, sizeof(r));
+	r.u = u;
+	r.in_addr = sim_reg(words, n, 0x1070);
+	r.w = sim_reg(words, n, 0x1020) >> 16;
+	r.h = sim_reg(words, n, 0x1020) & 0xffff;
+	con1 = sim_reg(words, n, 0x107c);
+	con2 = sim_reg(words, n, 0x1080);
+	r.line = con1 * 4;
+	r.surf = (uint32_t)((int32_t)(con2 << 4) >> 4) * 16 + con1 * 16;
+	r.packed = r.line == r.w * 16 && r.surf == r.w * r.h * 16;
+	if (!r.packed && r.w && r.h) {
+		sim_reg_set(words, n, 0x107c, r.w * 4);
+		sim_reg_set(words, n, 0x1080, (r.w * r.h - r.w * 4) & 0x0fffffffu);
+	}
+	ret = rk3588_sim_task(words, n, sim_at, &r, why);
+	/* the output, one surface of w x h atoms after another */
+	surf = (size_t)r.w * r.h * 16;
+	step = (size_t)(sim_reg(words, n, 0x4024) >> 4) * 16;
+	for (at = 0; !ret && step && at < r.out_len; at += step)
+		if (sim_mmu_copy(u, u->ninst - 1, r.out_addr + (uint32_t)at, r.out + at, surf, 1)) {
+			r.faulted = 1;
+			ret = -1;
+		}
+	while (r.nbuf)
+		free(r.buf[--r.nbuf]);
+	free(words);
+	return r.faulted ? 1 : ret;
+}
+
+/* for port/test/domtest.c: rkx_open()s from here on are process id's */
+void rkx_fake_process(unsigned id)
+{
+	pthread_mutex_lock(&lk);
+	open_as = id;
+	pthread_mutex_unlock(&lk);
+}
+
+/* a core's IOMMU, and how often it went to another directory */
+struct sim_mmu *rkx_fake_mmu(unsigned core, unsigned *switches)
+{
+	*switches = walk[core].switches;
+	return &mmu[core];
 }
 #endif
 
@@ -298,6 +548,9 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 	struct fjob *j;
 	unsigned allowed = RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | (m6 ? 0 : RKNPU_SUBMIT_CLEAN) |
 			   (m7 ? 0 : RKNPU_SUBMIT_M7_PATH);
+#ifdef RKNPU_FAKE_SIM
+	unsigned faulted = 0, fault = 0, done = 0;
+#endif
 
 	if (in->core >= ncores || !in->task_count || in->task_count > RKNPU_MAX_TASKS ||
 	    (in->flags & ~allowed))
@@ -332,6 +585,10 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 			n_clean++;
 		}
 	}
+#ifdef RKNPU_FAKE_SIM
+	if (!mmu_use(in->core, x->proc))
+		return -EIO;
+#endif
 	/* the copy and the check, as NpuCopyStreamsLocked */
 	for (i = 0; i < in->task_count; i++) {
 		unsigned fetched = (in->tasks[i].regcmd_count + 1) / 2 * 2, bad = 0, k;
@@ -370,8 +627,21 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 #ifdef RKNPU_FAKE_SIM
 		{
 			const char *no = "";
+			struct sim_mmu *u = &mmu[in->core];
+			int r = faulted ? 0 : sim_task(u, dst, fetched, &no);
 
-			if (rk3588_sim_task(dst, fetched, sim_at, x, &no)) {
+			if (r > 0) {
+				unsigned f = 0;
+
+				while (f + 1 < u->ninst && !(u->inst[f].status & RK_MMU_ST_PAGE_FAULT_ACTIVE))
+					f++;
+				faulted = 1;
+				fault = u->inst[f].fault_addr;
+				n_faults++;
+			} else if (!r && !faulted) {
+				done++;
+			}
+			if (r < 0) {
 				n_refused++;
 				fprintf(stderr, "rknpu-fake: not computed: %s\n", no);
 				return -EACCES;
@@ -421,6 +691,16 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 	j->active = 1;
 	j->tasks = in->task_count;
 	j->key = key;
+	j->result = RKNPU_JOB_DONE;
+	j->done = in->task_count;
+#ifdef RKNPU_FAKE_SIM
+	if (faulted) {
+		j->result = RKNPU_JOB_MMU_FAULT;
+		j->fault = fault;
+		j->done = done;
+		mmu_ready[in->core] = 0;        /* the core reset before the next job */
+	}
+#endif
 	n_submit++;
 	n_tasks += in->task_count;
 	if (in->task_count > max_tasks)
@@ -484,15 +764,19 @@ static int do_wait1(struct rkx *x, const rknpu_wait_in *in, rknpu_wait_out *o)
 			return 0;
 		}
 		j->active = 0;
-		o->result = RKNPU_JOB_DONE;
+		o->result = j->result;
 		o->core = c;
-		o->tasks_done = o->task_count = j->tasks;
+		o->task_count = j->tasks;
+		o->tasks_done = j->done;
+		o->fault_addr = j->fault;
 		return 0;
 	}
 	for (h = 0; h < RKNPU_JOB_HISTORY; h++)
 		if (hist[h].seq == in->seqno && hist[h].owner == x) {
-			o->result = RKNPU_JOB_DONE;
-			o->tasks_done = o->task_count = hist[h].tasks;
+			o->result = hist[h].result;
+			o->task_count = hist[h].tasks;
+			o->tasks_done = hist[h].done;
+			o->fault_addr = hist[h].fault;
 			return 0;
 		}
 	o->result = RKNPU_JOB_UNKNOWN;
@@ -521,6 +805,14 @@ struct rkx *rkx_open(const char *path, int *err)
 #ifdef RKNPU_FAKE_SIM
 	if (getenv("CHARSIU_MCDM_CACHED"))
 		x->cached = atoi(getenv("CHARSIU_MCDM_CACHED"));
+	pthread_mutex_lock(&lk);
+	x->proc = proc_get();
+	pthread_mutex_unlock(&lk);
+	if (!x->proc) {
+		free(x);
+		*err = -ENOMEM;
+		return NULL;
+	}
 #endif
 	return x;
 }
@@ -544,6 +836,9 @@ void rkx_close(struct rkx *x)
 			i++;
 		}
 	}
+#ifdef RKNPU_FAKE_SIM
+	proc_put(x->proc);
+#endif
 	pthread_mutex_unlock(&lk);
 	free(x);
 }
@@ -623,6 +918,9 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 #endif
 		bos[nbo].owner = x;
 		bos[nbo].mapped = 0;
+#ifdef RKNPU_FAKE_SIM
+		bo_map(&bos[nbo]);
+#endif
 		next_addr += size + 4096;
 		total += size;
 		if (total > total_peak)
