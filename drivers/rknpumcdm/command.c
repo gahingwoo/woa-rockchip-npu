@@ -2047,10 +2047,12 @@ NmSyncAbort(
     NpuIntLock(core);
     if (q->S.Running && !q->S.FaultHeld) {
         /* still running: stopped and written as RKNPU_JOB_TIMEOUT; ended
-         * since dxgkrnl looked: written with what it did. Either way it
-         * is the aborted one (TDR in Windows 8, the special case). */
-        if (NpuMcdmJobStopLocked(&x->A->Npu, x->Node) || core->Job.CompletePending)
-            NmWriteStatus(x->A, x->Node, nmq_head(&q->S), &core->Job);
+         * since dxgkrnl looked: written with what it did; cut off by a sleep
+         * (m3.c NpuM3D0Exit): RKNPU_JOB_TIMEOUT too, or its caller would
+         * wait for a status that never comes. Always it is the aborted one
+         * (TDR in Windows 8, the special case). */
+        (VOID)NpuMcdmJobStopLocked(&x->A->Npu, x->Node);
+        NmWriteStatus(x->A, x->Node, nmq_head(&q->S), &core->Job);
         core->Job.CompletePending = FALSE;
     }
     x->Fence = nmq_abort(&q->S, x->Adapter, &x->A->QOps, &was);
