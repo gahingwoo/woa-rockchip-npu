@@ -497,6 +497,36 @@ NpuM3JobFaultLocked(
 }
 
 /*
+ * TRUE once the core's job has ended, FALSE after Ms. JobLock held, so no
+ * other job takes the core. Done alone does not say it: the DPC sets it after
+ * it has let the job go, and when it is held up there, the next job may be
+ * running before the last one's Done comes. A WAIT would then report that job
+ * as done, and a closing handle free its buffers under it.
+ */
+static BOOLEAN
+NpuJobWait(
+    _Inout_ CORE_STATE *Core,
+    _In_ ULONG Ms
+    )
+{
+    LONGLONG end = (LONGLONG)KeQueryInterruptTime() + (LONGLONG)Ms * 10000, left;
+    LARGE_INTEGER due;
+
+    for (;;) {
+        /* first, then the look: a Done for this job can only come after it */
+        KeResetEvent(&Core->Done);
+        KeMemoryBarrier();
+        if (!JobActive(&Core->Job))
+            return TRUE;
+        left = end - (LONGLONG)KeQueryInterruptTime();
+        if (left <= 0)
+            return FALSE;
+        due.QuadPart = -left;
+        (VOID)KeWaitForSingleObject(&Core->Done, Executive, KernelMode, FALSE, &due);
+    }
+}
+
+/*
  * Stop a job the interrupt has not finished: what rocket_reset() writes
  * before it waits. TRUE if the job was still in flight (it timed out); FALSE
  * if it finished after all, in which case its DPC has run when this returns.
@@ -693,18 +723,14 @@ NpuJobFinish(
 {
     CORE_STATE *core = &Ctx->Core[N];
     CORE_JOB *j = &core->Job;
-    LARGE_INTEGER timeout, t0, t1;
-    NTSTATUS wait = STATUS_SUCCESS, rs = STATUS_SUCCESS;
+    LARGE_INTEGER t0, t1;
+    NTSTATUS rs = STATUS_SUCCESS;
     ULONG ret = 0, ver = 0, i;
     BOOLEAN timedOut = FALSE;
 
     t0 = KeQueryPerformanceCounter(NULL);
-    if (JobActive(j)) {
-        timeout.QuadPart = -10000LL * TimeoutMs;    /* 0: just look (M6 WAIT has waited) */
-        wait = KeWaitForSingleObject(&core->Done, Executive, KernelMode, FALSE, &timeout);
-        if (wait == STATUS_TIMEOUT)
-            timedOut = NpuJobStop(Ctx, N);
-    }
+    if (JobActive(j) && !NpuJobWait(core, TimeoutMs))   /* 0: just look (M6 WAIT has waited) */
+        timedOut = NpuJobStop(Ctx, N);
     t1 = KeQueryPerformanceCounter(NULL);
 
     /* M6: an IOMMU fault stopped it (NpuM3JobFaultLocked); reset the core once */
@@ -1995,8 +2021,12 @@ NpuWait(
             for (n = 0; n < NpuCores(Ctx); n++)
                 if (Ctx->Core[n].Job.Seq == in.seqno && Ctx->Core[n].Job.Owner == fo)
                     break;
-            if (n < NpuCores(Ctx))
+            if (n < NpuCores(Ctx)) {
+                /* as in NpuJobWait: the last job's Done may come late */
+                KeResetEvent(&Ctx->Core[n].Done);
+                KeMemoryBarrier();
                 active = JobActive(&Ctx->Core[n].Job);
+            }
             NpuLockRelease(Ctx->JobLock);
             if (!active) {
                 if (!woke.QuadPart)
