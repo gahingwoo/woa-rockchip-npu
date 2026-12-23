@@ -58,7 +58,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\rknpu\rknpu-perfcounters.
 Get-Counter "\RK3576 NPU(*)\% Busy Time", "\RK3576 NPU(*)\Jobs/sec" -Continuous
 ```
 
-woa-rockchip 的 `rk3576-tools-arm64` 工具包会自动注册，其中的 rk-monitor 在托盘里显示 NPU、GPU、CPU 负载。详见[性能计数器](../dev/perfcounters.md)（英文）。
+woa-rockchip 的 `rockchip-tools-arm64` 工具包会自动注册，其中的 rk-monitor 在托盘里显示 NPU、GPU、CPU 负载。详见[性能计数器](../dev/perfcounters.md)（英文）。
 
 ## 预期结果
 

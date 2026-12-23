@@ -5,8 +5,8 @@
 Rockchip NPUs under Windows on Arm: a KMDF driver (`rknpu.sys`) and a
 port of the [charsiu](https://github.com/gahingwoo/charsiu) LLM runtime,
 so models that run on the NPU under Linux run on it under Windows. The
-RK3576 is supported, and the RK3588 is board-tested on the TaishanPi 4M
-(MCDM from Windows 26100).
+RK3576 is supported. RK3588 support is work in progress, board-tested on the
+TaishanPi 4M (MCDM from Windows 26100).
 
 New to these boards? Start at
 [edk2-rk3576](https://github.com/gahingwoo/edk2-rk3576#from-a-new-board-to-windows-or-linux):
@@ -25,11 +25,11 @@ the firmware and Windows come first.
 | ArmSoM CM5-IO | board-tested on Windows 10 (in [woa-rockchip](https://github.com/gahingwoo/woa-rockchip#rk3576-boards)'s table) |
 | RK3588 (JLCLab (LCKFB) TaishanPi 4M): `rknpu.sys`, three cores, charsiu's RK3588 backend | board-tested: driver and `rknputest info` ([RK3588](docs/rk3588.md)) |
 | RK3588 MCDM driver (`rknpumcdm.sys`, Windows 26100 and later) | board-tested: jobs through dxgkrnl, Task Manager NPU graphs, charsiu exact ([MCDM](docs/mcdm.md)) |
-| RK3588 NPU at 1 GHz | board-tested: no wrong result in the stress test, 393 tok/s prompt and 20.1 tok/s decode; needs firmware newer than v1.1-tspi4m.1, otherwise 750 MHz |
+| RK3588 NPU at 1 GHz | board-tested: no wrong result in the stress test, 393 tok/s prompt and 20.1 tok/s decode; needs firmware newer than v1.1-tspi4m.1 and a driver newer than release 0.8.1, otherwise 750 MHz |
 
 The driver and charsiu ship in
-[woa-rockchip 0.8.0](https://github.com/gahingwoo/woa-rockchip/releases/tag/0.8.0)
-and later (driver package and tools); this repository has no release of its
+[woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest)
+0.8.0 and later (driver package and tools); this repository has no release of its
 own. After a board test, update this table (and the one in README.zh-CN.md).
 
 ## Result
