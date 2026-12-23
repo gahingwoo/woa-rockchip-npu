@@ -76,6 +76,9 @@ host: $(B)/host/librknpu_ep_fake.so $(B)/host/gemmtest
 
 check: $(B)/host/gemmtest
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 $(B)/host/gemmtest
+	# one job's result with a bit wrong must be seen, and nothing else
+	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_WRONG=7 $(B)/host/gemmtest > $(B)/host/wrong.txt; \
+	    test $$? = 1 && grep '^FAIL: 1514 of 1515 products exact' $(B)/host/wrong.txt
 
 time: $(B)/host/gemmtest
 	RKNPU_FAKE_SOC=3588 $(B)/host/gemmtest --time

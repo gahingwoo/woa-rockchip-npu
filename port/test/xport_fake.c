@@ -670,10 +670,10 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 			}
 			for (k = 0; wrong_at && n_asked == wrong_at && !i && k < fetched; k++)
 				if (dst[k] && RKNPU_RC_REG(dst[k]) == dst_reg) {
-					unsigned char *o = sim_at(x, RKNPU_RC_VALUE(dst[k]), 4, 1);
+					struct fbo *o = find_range(x, RKNPU_RC_VALUE(dst[k]), 4);
 
 					if (o)
-						o[1] ^= 1;
+						((unsigned char *)o->dram)[RKNPU_RC_VALUE(dst[k]) - o->addr + 1] ^= 1;
 				}
 		}
 #endif
