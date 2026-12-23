@@ -31,9 +31,10 @@ the same text. More numbers: [performance](docs/dev/performance.md).
 
 ## Change it
 
-[Developer documentation](docs/dev/README.md)
+[Developer documentation](docs/dev/README.md) and [CONTRIBUTING](CONTRIBUTING.md):
+test it on Linux without an NPU, build it in your fork.
 
 ## License
 
 GPL-2.0-only ([LICENSE](LICENSE)), the same as charsiu and the Linux driver
-this follows.
+this follows. Other code in the packages: [THIRD_PARTY.md](THIRD_PARTY.md).

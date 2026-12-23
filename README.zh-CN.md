@@ -21,8 +21,8 @@ JLCLab (LCKFB) TaishanPi 3M，Windows 11 23H2，2026-11-26，风扇开启：Llam
 
 ## 开发
 
-[开发文档](docs/dev/README.md)（英文）
+[开发文档](docs/dev/README.md)（英文）。想修点什么？看[参与进来](CONTRIBUTING.zh-CN.md)：在 Linux 上就能测试，在自己的 fork 里编译。
 
 ## 许可证
 
-GPL-2.0-only（[LICENSE](LICENSE)），与 charsiu 以及所参照的 Linux 驱动相同。
+GPL-2.0-only（[LICENSE](LICENSE)），与 charsiu 以及所参照的 Linux 驱动相同。包中的其他代码见 [THIRD_PARTY.md](THIRD_PARTY.md)。
