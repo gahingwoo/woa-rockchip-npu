@@ -78,7 +78,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\rknpu\rknpu-perfcounters.
 Get-Counter "\RK3576 NPU(*)\% Busy Time", "\RK3576 NPU(*)\Jobs/sec" -Continuous
 ```
 
-The `rk3576-tools-arm64` bundle from woa-rockchip registers them for you, and
+The tools bundle from woa-rockchip (`rockchip-tools-arm64`) registers them for you, and
 its rk-monitor shows NPU, GPU and CPU load in the tray. Details:
 [perfcounters](dev/perfcounters.md).
 
