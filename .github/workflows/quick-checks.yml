@@ -1,0 +1,26 @@
+name: Quick checks
+
+# What a change can break without a WDK build: INFs, scripts, interrupt
+# routines, the logic with host tests. One or two minutes; the same as
+# tools/checks/run.sh on your own machine (tools/checks/README.md).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: INFs, scripts and host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/checks/run.sh

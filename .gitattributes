@@ -1,0 +1,7 @@
+# cmd.exe can miss a label in a file whose lines end in LF alone, so .cmd files
+# are checked out with CR LF everywhere. tools/checks/scripts.py checks it.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Stored with CR LF from before this file: left as it is.
+win/charsiu.cmd -text
