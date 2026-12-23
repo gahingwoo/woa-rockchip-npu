@@ -41,6 +41,8 @@ installer), `external/charsiu`
 | RK3588 (JLCLab (LCKFB) TaishanPi 4M): `rknpu.sys`, three cores, charsiu's RK3588 backend | board-tested: driver and `rknputest info` ([RK3588](rk3588.md)) |
 | RK3588 MCDM driver (`rknpumcdm.sys`, Windows 26100 and later) | board-tested: jobs through dxgkrnl, Task Manager NPU graphs, charsiu exact ([MCDM](mcdm.md)) |
 | RK3588 NPU at 1 GHz | board-tested: no wrong result in the stress test, 393 tok/s prompt and 20.1 tok/s decode; needs firmware newer than v1.1-tspi4m.1 and a driver newer than release 0.8.1, otherwise 750 MHz |
+| ONNX Runtime plugin, RK3588 ([ONNX](onnx.md)) | first version exact on the TaishanPi 4M; the current one CI only |
+| One IOMMU directory per process (`NpuPerProcess = 1`, off by default) | CI only |
 
 "board-tested" names the board. After a board test change this table and
 woa-rockchip's [status.toml](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/dev/status.toml).

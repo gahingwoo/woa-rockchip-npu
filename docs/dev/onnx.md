@@ -1,8 +1,8 @@
 # The NPU for ONNX Runtime programs
 
-Status 2026-12-23, branch `onnx-ep-speed`: `rknpu_ep.dll`, a plugin for ONNX
+Status 2026-12-24: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives the RK3588 NPU's matrix products to Windows programs that load
-it. **Work in progress**: the first version (branch `onnx-ep`) gave exact
+it. **Work in progress**: the first version gave exact
 results on a TaishanPi 4M and was faster than the CPU only with large weights
 and few rows ([below](#speed)). This version changes how the CPU feeds and
 reads the NPU; it has run on the simulated RK3588 in CI, not on a board. The
@@ -23,7 +23,7 @@ RK3576 is not supported yet.
 
 You need a TaishanPi 4M with one of this repository's NPU drivers
 ([rk3588.md](rk3588.md), [mcdm.md](mcdm.md)), ARM64 Python 3.12, and the
-`rknpu-ep-arm64` artifact of this branch's ONNX run, unpacked into
+`rknpu-ep-arm64` artifact of an ONNX run, unpacked into
 `C:\rknpu`. Under `rknpu.sys` ordinary users also need `UserAccess = 1`
 ([who may use the NPU](charsiu.md#who-may-use-the-npu)).
 
@@ -184,7 +184,7 @@ should be larger (a guess).
 
 ## Speed
 
-First version (branch `onnx-ep`) on a TaishanPi 4M, `rknpumcdm.sys`, ONNX
+First version on a TaishanPi 4M, `rknpumcdm.sys`, ONNX
 Runtime 1.32.0, `--bench`: milliseconds of one `MatMulInteger`, CPU provider
 and NPU.
 
