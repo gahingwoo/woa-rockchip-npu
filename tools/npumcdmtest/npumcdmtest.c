@@ -10,6 +10,7 @@
  *                        attributes: what Task Manager labels it by.
  *
  *   npumcdmtest burn [S] [--cores C] [--k K] [--n N] [--m M] [--reps R] [--hold H]
+ *                    [--resets 1]
  *                        M1: charsiu's RK3588 int32 GEMM (rk3588_gemm_bench,
  *                        default K = N = 1024, M = 64, C = 3, R = 200 a
  *                        round) through D3DKMTRender, round after round
@@ -26,6 +27,11 @@
  *                        At the end: the paging node's (Copy) running
  *                        time beside the driver's measured paging work,
  *                        the --hold maps and unmaps included.
+ *                        --resets 1 asks for a core reset over the escape a
+ *                        thousand times a second meanwhile, on every core in
+ *                        turn, from another D3DKMT device of this process: a
+ *                        busy core refuses, and no job may fail or give a
+ *                        wrong result.
  *
  *   npumcdmtest stats    dxgkrnl's statistics for the NPU adapter now
  *                        (totals since boot), as burn prints them.
@@ -40,9 +46,9 @@
  *
  *   npumcdmtest reset [S]
  *                        core resets over the escape, on every core in turn,
- *                        for S seconds (default 60): run it beside a burn in
- *                        another window. A busy core refuses, that is counted.
- *                        No job may fail or give a wrong result meanwhile.
+ *                        for S seconds (default 60), with nothing else on the
+ *                        NPU: dxgkrnl lets one process at a time have the
+ *                        adapter, so beside jobs it is burn --resets 1.
  *
  * Exit: 0 the NPU adapter answered the escape round trip (burn: every
  * round exact, every core used ran jobs, none faulted, no reset; hang:
@@ -937,10 +943,28 @@ static void paging_print(const KQS_SNAP *s, const rknpu_mcdm_info *m0, unsigned 
         printf("  running time / work on the node: %.2f\n", node_ms / work_node);
 }
 
+static int resets(KMT_HANDLE adapter, unsigned int secs, const volatile LONG *stop);
+
+typedef struct {
+    KMT_HANDLE adapter;
+    volatile LONG stop;
+    int rc;
+} RESETS_THREAD;
+
+static DWORD WINAPI resets_thread(LPVOID arg)
+{
+    RESETS_THREAD *r = (RESETS_THREAD *)arg;
+
+    r->rc = resets(r->adapter, 3600, &r->stop);
+    return 0;
+}
+
 static int burn(KMT_HANDLE adapter, int argc, char **argv)
 {
     char *bargv[16], cores[8] = "3", k[16] = "1024", n[16] = "1024", m[16] = "64", reps[16] = "200";
-    char hold[16] = "0";
+    char hold[16] = "0", with_resets[16] = "0";
+    RESETS_THREAD rt;
+    HANDLE resetter = NULL;
     unsigned int seconds = 30, ncores = 3, round = 0, bad = 0, c;
     struct rkx_kmt *holder = NULL;
     unsigned long long held = 0;
@@ -958,7 +982,8 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     for (i = 0; i + 1 < argc; i += 2) {
         char *dst = !strcmp(argv[i], "--cores") ? cores : !strcmp(argv[i], "--k") ? k :
                     !strcmp(argv[i], "--n") ? n : !strcmp(argv[i], "--m") ? m :
-                    !strcmp(argv[i], "--reps") ? reps : !strcmp(argv[i], "--hold") ? hold : NULL;
+                    !strcmp(argv[i], "--reps") ? reps : !strcmp(argv[i], "--hold") ? hold :
+                    !strcmp(argv[i], "--resets") ? with_resets : NULL;
 
         if (!dst) {
             printf("burn: unknown option %s\n", argv[i]);
@@ -999,6 +1024,15 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         m0 = mp;
     if (atoi(hold) > 0)
         holder = hold_open((unsigned int)atoi(hold), &held);
+    if (atoi(with_resets) > 0) {
+        memset(&rt, 0, sizeof(rt));
+        rt.adapter = adapter;
+        resetter = CreateThread(NULL, 0, resets_thread, &rt, 0, NULL);
+        if (!resetter) {
+            printf("burn: no thread for --resets\n");
+            bad++;
+        }
+    }
     mp = m0;
     t0 = GetTickCount64();
     do {
@@ -1028,6 +1062,13 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         }
     } while (now - t0 < (ULONGLONG)seconds * 1000 && bad < 3);
 
+    if (resetter) {
+        InterlockedExchange(&rt.stop, 1);
+        WaitForSingleObject(resetter, INFINITE);
+        CloseHandle(resetter);
+        if (rt.rc)
+            bad++;
+    }
     if (holder)
         rkx_kmt_close(holder);
     if (sampler) {
@@ -1243,8 +1284,8 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
     return bad || r ? 2 : 0;
 }
 
-/* Escaped core resets beside another program's jobs (see the top). */
-static int resets(KMT_HANDLE adapter, unsigned int secs)
+/* Escaped core resets, for secs or until *stop (see the top). */
+static int resets(KMT_HANDLE adapter, unsigned int secs, const volatile LONG *stop)
 {
     KMT_CREATEDEVICE cd;
     KMT_DESTROYDEVICE dd;
@@ -1256,10 +1297,11 @@ static int resets(KMT_HANDLE adapter, unsigned int secs)
     cd.u.hAdapter = adapter;
     st = kmt.CreateDevice(&cd);
     if (st < 0) {
-        printf("FAIL: D3DKMTCreateDevice 0x%08lx\n", (unsigned long)st);
+        printf("FAIL: D3DKMTCreateDevice 0x%08lx%s\n", (unsigned long)st,
+               rkx_mcdm_other_process((unsigned int)st) ? ": another process has the NPU" : "");
         return 2;
     }
-    while (GetTickCount64() - t0 < (ULONGLONG)secs * 1000) {
+    while (GetTickCount64() - t0 < (ULONGLONG)secs * 1000 && !(stop && *stop)) {
         rknpu_reset_in in;
         rknpu_reset_out out;
         int r;
@@ -1375,7 +1417,7 @@ int main(int argc, char **argv)
             printf("RESULT: no rknpumcdm adapter by any method\n");
             return 1;
         }
-        rc = resets(a, argc >= 3 && atoi(argv[2]) > 0 ? (unsigned int)atoi(argv[2]) : 60);
+        rc = resets(a, argc >= 3 && atoi(argv[2]) > 0 ? (unsigned int)atoi(argv[2]) : 60, NULL);
         ca.hAdapter = a;
         (void)kmt.CloseAdapter(&ca);
         return rc;

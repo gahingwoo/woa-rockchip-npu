@@ -423,7 +423,8 @@ D3DKMTCreateDevice; the driver itself never refuses one. charsiu now says
 the NPU is in use by another process and waits for it, as its NPU lock does
 on Linux; `CHARSIU_NPU_WAIT=0` gives up at once. A tool that only reads
 counters (`npumcdmtest stats`) also needs a device, so run it in the same
-window after charsiu, not beside it.
+window after charsiu, not beside it. Core resets beside running jobs are
+`npumcdmtest burn 60 --resets 1`, from the same process.
 
 GpuMmu (a page table per process on the RK IOMMU) would lift that limit.
 It is not planned: charsiu runs one process, and rknpu.sys never shared a
