@@ -72,6 +72,7 @@ EVT_WDF_INTERRUPT_DPC NpuEvtDpc;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL NpuEvtIoDeviceControl;
 EVT_WDF_IO_IN_CALLER_CONTEXT NpuEvtIoInCallerContext;
 EVT_WDF_FILE_CLEANUP NpuEvtFileCleanup;
+EVT_WDF_FILE_CLOSE NpuEvtFileClose;
 EVT_WDF_DEVICE_FILE_CREATE NpuEvtFileCreate;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP NpuEvtDeviceCleanup;
 
@@ -360,6 +361,18 @@ NpuEvtFileCleanup(
     NpuM3FileCleanup(GetContext(WdfFileObjectGetDevice(FileObject)), FileObject);
 }
 
+/* No request of the handle is left. */
+VOID
+NpuEvtFileClose(
+    _In_ WDFFILEOBJECT FileObject
+    )
+{
+    PFILE_CONTEXT f = GetFileContext(FileObject);
+
+    NpuDomPut(GetContext(WdfFileObjectGetDevice(FileObject)), f->Dom);
+    f->Dom = NULL;
+}
+
 VOID
 NpuEvtDeviceCleanup(
     _In_ WDFOBJECT Object
@@ -431,13 +444,17 @@ NpuEvtFileCreate(
 {
     PDEVICE_CONTEXT ctx = GetContext(Device);
     BOOLEAN admin = WdfRequestGetRequestorMode(Request) != UserMode || NpuCallerIsAdmin(Request);
+    PEPROCESS process;
 
     GetFileContext(FileObject)->Admin = admin;
     if (!admin && !(ctx->UserAccess && ctx->Mmu.On)) {
         WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
         return;
     }
-    WdfRequestComplete(Request, STATUS_SUCCESS);
+    /* the opener's directory, wherever the handle goes later */
+    process = IoGetRequestorProcess(WdfRequestWdmGetIrp(Request));
+    GetFileContext(FileObject)->Dom = NpuDomGet(ctx, process ? process : PsGetCurrentProcess());
+    WdfRequestComplete(Request, GetFileContext(FileObject)->Dom ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES);
 }
 
 BOOLEAN
@@ -454,6 +471,14 @@ NpuOwnerIsClosed(
     )
 {
     return Owner == NULL || GetFileContext(Owner)->Closed;
+}
+
+PNPU_DOM
+NpuOwnerDom(
+    _In_ NPU_OWNER Owner
+    )
+{
+    return GetFileContext(Owner)->Dom;
 }
 
 VOID
@@ -542,7 +567,7 @@ NpuEvtDeviceAdd(
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = NpuEvtD0ExitPreInterrupts;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
-    WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NpuEvtFileCreate, WDF_NO_EVENT_CALLBACK, NpuEvtFileCleanup);
+    WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NpuEvtFileCreate, NpuEvtFileClose, NpuEvtFileCleanup);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fattr, FILE_CONTEXT);
     WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, &fattr);
     WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, NpuEvtIoInCallerContext);

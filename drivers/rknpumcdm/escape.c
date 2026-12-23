@@ -69,6 +69,14 @@ NpuOwnerIsClosed(
     return Owner == NULL;
 }
 
+PNPU_DOM
+NpuOwnerDom(
+    _In_ NPU_OWNER Owner
+    )
+{
+    return ((NM_DEVICE *)Owner)->Dom;
+}
+
 VOID
 NpuOwnerClose(
     _In_ NPU_OWNER Owner

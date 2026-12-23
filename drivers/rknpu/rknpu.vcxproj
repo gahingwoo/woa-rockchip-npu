@@ -109,6 +109,7 @@
 
   <ItemGroup>
     <ClInclude Include="rknpu.h" />
+    <ClInclude Include="npudom.h" />
     <ClInclude Include="rknpu_os.h" />
     <ClInclude Include="rknpu_perf.h" />
     <ClInclude Include="..\..\include\rknpu_ioctl.h" />

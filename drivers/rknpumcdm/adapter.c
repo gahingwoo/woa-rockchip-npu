@@ -513,6 +513,8 @@ NmNpuHzNow(
     return c.dsu0_hz;
 }
 
+static NTSTATUS APIENTRY NmStopDevice(IN_CONST_PVOID Context);
+
 static NTSTATUS APIENTRY
 NmStartDevice(
     IN_CONST_PVOID Context,
@@ -563,6 +565,11 @@ NmStartDevice(
     NpuClkStart(&a->Npu);
     NmLog(a, L"ClockOfferHz", a->Npu.Clk.OfferHz);
     NmPageStart(a);
+    status = NmResetStart(a);
+    if (!NT_SUCCESS(status)) {
+        (VOID)NmStopDevice(a);
+        return NmRet(a, L"Fail_ResetWorker", status);
+    }
     /* the "RK3576 NPU" counter sets, as rknpu.sys registers them (perf.c) */
     NpuPerfRegister(&a->Npu);
     NmLog(a, L"Started", 1);
@@ -577,6 +584,7 @@ NmStopDevice(
     NM_ADAPTER *a = (NM_ADAPTER *)Context;
 
     NmLog(a, L"Stopped", 1);
+    NmResetStop(a);
     NmPageStop(a);      /* what was recorded runs while the IOMMU is still there */
     if (a->Started) {
         a->Npu.InterruptsConnected = FALSE;
@@ -811,6 +819,7 @@ NmDpcRoutine(
             if (n < NM_CORE_NODES)
                 NmNodeKick(a, n);       /* and a dxgkrnl job waiting for that core starts */
         }
+    NmResetWakeIfOwed(a);
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
 }
 

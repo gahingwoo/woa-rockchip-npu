@@ -95,6 +95,7 @@ typedef struct _NM_DEVICE {
     BOOLEAN Admin;          /* made by an administrator, SYSTEM or the kernel */
     BOOLEAN System;         /* dxgkrnl's own device */
     volatile LONG Escapes;
+    PNPU_DOM Dom;           /* its process's NPU directory (npudom.h) */
 } NM_DEVICE;
 
 /*
@@ -114,6 +115,8 @@ typedef struct _NM_ALLOCATION {
     ULONG Opens;            /* how often that device has it open (BoLock) */
     PMDL Mdl;               /* while mapped: VidMm's pages (a partial MDL), mapped at Bo.Kva */
     ULONG MappedPages;
+    /* Bo.Dom: the creating process's directory, a reference of the heap's own:
+     * it may be unmapped after its device is gone */
     NPU_BO Bo;
 } NM_ALLOCATION;
 
@@ -211,6 +214,10 @@ struct _NM_ADAPTER {
     KEVENT PageWake;
     PKTHREAD PageThread;
     volatile LONG PageStop;
+    /* NpuPerProcess: resets the core of a failed job (nmqueue.h ResetFirst) */
+    KEVENT ResetWake;
+    PKTHREAD ResetThread;
+    volatile LONG ResetStop;
     PVOID PagePrivEnd;              /* where BuildPagingBuffer's last record ended */
     volatile LONG PageOpsNode, PageOpsSync, PageRingFull, PageUnexact, PageMaxUs, PageMapFails;
     volatile LONG64 PageWorkQpcNode, PageWorkQpcSync, PageBusyQpc;
@@ -255,6 +262,9 @@ VOID NmPageStop(_In_ NM_ADAPTER *A);
 ULONG NmNodeIsrLocked(_In_ NM_ADAPTER *A, _In_ ULONG N, _Out_writes_(NM_NOTES_MAX) NM_NOTE *Notes);
 VOID NmNotify(_In_ NM_ADAPTER *A, _In_reads_(Count) const NM_NOTE *Notes, _In_ ULONG Count);
 VOID NmNodeKick(_In_ NM_ADAPTER *A, _In_ ULONG N);
+NTSTATUS NmResetStart(_In_ NM_ADAPTER *A);
+VOID NmResetStop(_In_ NM_ADAPTER *A);
+VOID NmResetWakeIfOwed(_In_ NM_ADAPTER *A);
 VOID NmMcdmInfo(_In_ NM_ADAPTER *A, _Out_ rknpu_mcdm_info *Info);
 NTSTATUS NmAllocInfo(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_ const rknpu_mcdm_alloc_in *In,
                      _Out_ rknpu_mcdm_alloc_out *Out);

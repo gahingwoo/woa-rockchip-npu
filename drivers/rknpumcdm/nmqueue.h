@@ -88,7 +88,8 @@ typedef struct nmq_node {
     unsigned char NeedReset;        /* a job faulted: reset the core before the next */
     unsigned char FaultHeld;        /* Q[Head] faulted and dxgkrnl was told DMA_FAULTED */
     unsigned char Resetting;        /* a reset is under way: start nothing */
-    unsigned char Pad[3];
+    unsigned char ResetFirst;       /* a failed job's core is reset before any other job (NpuPerProcess) */
+    unsigned char Pad[2];
     unsigned int PreemptFence;
     unsigned int LastCompleted;
     unsigned int LastSubmitted;
@@ -169,6 +170,7 @@ static __inline void nmq_advance(nmq_node *q, const nmq_ops *ops, nmq_note *note
         if (!ops->Start(ops->Drv, q->Node, h)) {
             ops->SlotFree(ops->Drv, h->Ctx, h->Slot, h->SlotGen);
             q->NeedReset = 1;
+            q->Resetting = q->ResetFirst;
             q->Faulted++;
             q->Completed++;
             q->LastCompleted = h->Fence;
@@ -219,6 +221,10 @@ static __inline void nmq_complete(nmq_node *q, int ok, int fault_report, int sta
             return;
         }
         q->NeedReset = 1;
+        /* What the failed job still has on the bus must not meet the next
+         * process's directory: the driver resets the core first, then calls
+         * nmq_reset_done. */
+        q->Resetting = q->ResetFirst;
     }
     ops->SlotFree(ops->Drv, h->Ctx, h->Slot, h->SlotGen);
     q->LastCompleted = h->Fence;

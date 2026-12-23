@@ -442,6 +442,11 @@ NpuM2DeviceControl(
         o->pt_pages = ctx->Mmu.PtPages;
         o->m7_version = RKNPU_M7_VERSION;
         o->m8_version = RKNPU_M8_VERSION;
+        if (ctx->Mmu.PerProcess && ctx->Mmu.On)
+            o->flags |= RKNPU_INFO_PER_PROCESS;
+        o->directories = ctx->Mmu.DomCount;
+        for (i = 0; i < NpuCores(ctx); i++)
+            o->mmu_switches += ctx->Core[i].Walk.switches;
         *Info = sizeof(*o);
         break;
     }

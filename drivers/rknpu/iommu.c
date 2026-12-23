@@ -19,7 +19,7 @@
  *
  *   - One address space for the device: a page directory (1024 entries of
  *     4 MiB) and page tables of 1024 4 KiB pages, allocated as they are
- *     needed. v2 entries carry a 40-bit physical address (rk_mk_dte_v2,
+ *     needed; with NpuPerProcess 1 a directory for each process (npudom.h). v2 entries carry a 40-bit physical address (rk_mk_dte_v2,
  *     rk_mk_pte_v2). All four instances point at the same directory.
  *   - The tables are write-combined (Normal non-cacheable): the IOMMU walks
  *     them over the bus and is not coherent, so a table write is visible to
@@ -95,27 +95,6 @@ TableBarrier(VOID)
 #endif
 }
 
-/* rk_mk_dte_v2(): 31:12 address 31:12, 11:8 address 35:32, 7:4 address 39:36, 0 valid */
-static ULONG
-MkDteV2(
-    _In_ ULONGLONG Pa
-    )
-{
-    ULONGLONG v = (Pa & 0xFFFFF000ull) | ((Pa & 0xF00000000ull) >> 24) | ((Pa & 0xF000000000ull) >> 32);
-
-    return (ULONG)(v & 0xFFFFFFF0ull) | 0x1u;
-}
-
-/* rk_mk_pte_v2(): the same address encoding, bit 1 readable, bit 2 writable */
-static ULONG
-MkPteV2(
-    _In_ ULONGLONG Pa,
-    _In_ BOOLEAN Writable
-    )
-{
-    return MkDteV2(Pa) | 0x2u | (Writable ? 0x4u : 0u);
-}
-
 /* ---------------------------------------------------------- the tables */
 
 static PVOID
@@ -151,44 +130,61 @@ NpuMmuInit(
 
     if (!m->On)
         return STATUS_SUCCESS;
-    m->Dt = (PULONG)TablePageAlloc(&m->DtPa);
+    InitializeListHead(&m->Doms);
+    m->Dom0.Dt = (PULONG)TablePageAlloc(&m->Dom0.DtPa);
+    if (m->Dom0.Dt)
+        m->PtPages = 1;
     m->ChunkBits = (PULONG)ExAllocatePool2(POOL_FLAG_NON_PAGED, NPU_IOVA_CHUNKS / 8, RKNPU_POOL_TAG);
     m->ChunkOwner = (PNPU_BO *)ExAllocatePool2(POOL_FLAG_NON_PAGED, NPU_IOVA_CHUNKS * sizeof(PNPU_BO),
                                                RKNPU_POOL_TAG);
-    if (!m->Dt || !m->ChunkBits || !m->ChunkOwner) {
+    if (!m->Dom0.Dt || !m->ChunkBits || !m->ChunkOwner) {
         NpuMmuFree(Ctx);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    m->PtPages = 1;
     RtlInitializeBitMap(&m->Chunks, m->ChunkBits, NPU_IOVA_CHUNKS);
     RtlClearAllBits(&m->Chunks);
     /* below 1 MiB, and the top chunk (an IOVA + length must not wrap) */
     RtlSetBits(&m->Chunks, 0, NPU_IOVA_FIRST_CHUNK);
     RtlSetBits(&m->Chunks, NPU_IOVA_CHUNKS - 1, 1);
     m->Hint = NPU_IOVA_FIRST_CHUNK;
-    RKNPU_LOG("IOMMU mode: page directory at 0x%llx", m->DtPa.QuadPart);
+    RKNPU_LOG("IOMMU mode: page directory at 0x%llx, %s", m->Dom0.DtPa.QuadPart,
+              m->PerProcess ? "and one for each process" : "one for all");
     return STATUS_SUCCESS;
 }
 
-/* Device cleanup: every buffer is gone and paging is off. */
+/* A directory's pages. Nothing walks it any more. */
+static VOID
+DomTablesFree(
+    _In_ NPU_MMU *M,
+    _Inout_ PNPU_DOM Dom
+    )
+{
+    ULONG i;
+
+    for (i = 0; i < NPU_PT_ENTRIES; i++) {
+        if (Dom->Pt[i]) {
+            MmFreeContiguousMemory(Dom->Pt[i]);
+            Dom->Pt[i] = NULL;
+            M->PtPages--;
+        }
+    }
+    if (Dom->Dt) {
+        MmFreeContiguousMemory(Dom->Dt);
+        Dom->Dt = NULL;
+        M->PtPages--;
+    }
+}
+
+/* Device cleanup: every handle is closed, every buffer is gone and paging is
+ * off, so no process has a directory left. */
 VOID
 NpuMmuFree(
     _In_ PDEVICE_CONTEXT Ctx
     )
 {
     NPU_MMU *m = &Ctx->Mmu;
-    ULONG i;
 
-    for (i = 0; i < NPU_PT_ENTRIES; i++) {
-        if (m->Pt[i]) {
-            MmFreeContiguousMemory(m->Pt[i]);
-            m->Pt[i] = NULL;
-        }
-    }
-    if (m->Dt) {
-        MmFreeContiguousMemory(m->Dt);
-        m->Dt = NULL;
-    }
+    DomTablesFree(m, &m->Dom0);
     if (m->ChunkBits) {
         ExFreePoolWithTag(m->ChunkBits, RKNPU_POOL_TAG);
         m->ChunkBits = NULL;
@@ -197,26 +193,128 @@ NpuMmuFree(
         ExFreePoolWithTag(m->ChunkOwner, RKNPU_POOL_TAG);
         m->ChunkOwner = NULL;
     }
-    m->PtPages = 0;
+}
+
+/* ------------------------------------------- a directory for each process */
+
+PNPU_DOM
+NpuDomGet(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PEPROCESS Process
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    PNPU_DOM dom, found = NULL;
+    PLIST_ENTRY e;
+
+    if (!m->On || !m->PerProcess)
+        return &m->Dom0;
+    /* made before the lock: a process that has one already gives it back */
+    dom = (PNPU_DOM)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*dom), RKNPU_POOL_TAG);
+    if (dom) {
+        dom->Dt = (PULONG)TablePageAlloc(&dom->DtPa);
+        if (!dom->Dt) {
+            ExFreePoolWithTag(dom, RKNPU_POOL_TAG);
+            dom = NULL;
+        }
+    }
+    NpuLockAcquire(Ctx->BoLock);
+    for (e = m->Doms.Flink; e != &m->Doms; e = e->Flink)
+        if (CONTAINING_RECORD(e, NPU_DOM, Link)->Process == Process) {
+            found = CONTAINING_RECORD(e, NPU_DOM, Link);
+            break;
+        }
+    if (!found && dom) {
+        ObReferenceObject(Process);
+        dom->Process = Process;
+        InsertTailList(&m->Doms, &dom->Link);
+        m->DomCount++;
+        m->PtPages++;
+        found = dom;
+        dom = NULL;
+    }
+    if (found)
+        found->Refs++;
+    NpuLockRelease(Ctx->BoLock);
+    if (dom) {
+        MmFreeContiguousMemory(dom->Dt);
+        ExFreePoolWithTag(dom, RKNPU_POOL_TAG);
+    }
+    return found;
+}
+
+/*
+ * The last reference: every handle, device and heap of the process is gone,
+ * so its jobs have ended and its buffers are unmapped. The process may have
+ * died during one of them: closing its handles waited for the job, or
+ * stopped it and reset the core (NpuM3FileCleanup; dxgkrnl, for its jobs),
+ * before anything here. A core may still have the directory loaded: it gets
+ * the empty one before the pages go.
+ */
+VOID
+NpuDomPut(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_opt_ PNPU_DOM Dom
+    )
+{
+    NPU_MMU *m = &Ctx->Mmu;
+    BOOLEAN last, safe;
+    ULONG n;
+
+    if (!Dom || Dom == &m->Dom0)
+        return;
+    NpuLockAcquire(Ctx->BoLock);
+    last = --Dom->Refs == 0;
+    if (last) {
+        RemoveEntryList(&Dom->Link);
+        m->DomCount--;
+        safe = NpuSafeToRead(Ctx);
+        for (n = 0; n < NpuCores(Ctx); n++) {
+            CORE_STATE *core = &Ctx->Core[n];
+
+#ifdef RKNPU_MCDM
+            NpuIntLock(core);
+#endif
+            if (core->Walk.dom == Dom && (!safe || !NpuMmuUse(Ctx, n, &m->Dom0))) {
+                /* off, or it did not follow: no job starts before a full enable */
+                core->Walk.dom = NULL;
+                InterlockedExchange(&core->MmuReady, 0);
+            }
+#ifdef RKNPU_MCDM
+            NpuIntUnlock(core);
+#endif
+        }
+    }
+    NpuLockRelease(Ctx->BoLock);
+    if (!last)
+        return;
+    for (n = 0; n < NpuCores(Ctx); n++)
+        NpuArenaFree(Ctx, Dom, n);
+    NpuLockAcquire(Ctx->BoLock);
+    DomTablesFree(m, Dom);
+    NpuLockRelease(Ctx->BoLock);
+    ObDereferenceObject(Dom->Process);
+    ExFreePoolWithTag(Dom, RKNPU_POOL_TAG);
 }
 
 /* The page table for Iova, made (and entered in the directory) if needed. */
 static PULONG
 PtGetLocked(
     _In_ NPU_MMU *M,
+    _In_ PNPU_DOM Dom,
     _In_ ULONG Iova
     )
 {
     ULONG d = Iova >> 22;
 
-    if (!M->Pt[d]) {
-        M->Pt[d] = (PULONG)TablePageAlloc(&M->PtPa[d]);
-        if (!M->Pt[d])
+    if (!Dom->Pt[d]) {
+        Dom->Pt[d] = (PULONG)TablePageAlloc(&Dom->PtPa[d]);
+        if (!Dom->Pt[d])
             return NULL;
         M->PtPages++;
-        M->Dt[d] = MkDteV2((ULONGLONG)M->PtPa[d].QuadPart);
+        Dom->Dt[d] = npud_dte((ULONGLONG)Dom->PtPa[d].QuadPart);
     }
-    return M->Pt[d];
+    return Dom->Pt[d];
 }
 
 /* ------------------------------------------------------------- zapping */
@@ -248,7 +346,8 @@ ZapLines(
 /* ------------------------------------------------------------- mapping */
 
 /*
- * Map the pages of Mdl (Size bytes, page multiple) at a fresh IOVA. Bo is
+ * Map the pages of Mdl (Size bytes, page multiple) at a fresh IOVA, in Dom's
+ * directory only. Bo is
  * entered as the chunks' owner (NULL for the driver's own memory, which no
  * stream may name). The IOVA range is Size rounded up to whole chunks with
  * at least one page to spare: that page, and the rest of the last chunk,
@@ -257,6 +356,7 @@ ZapLines(
 NTSTATUS
 NpuMmuMapLocked(
     _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PNPU_DOM Dom,
     _In_ PMDL Mdl,
     _In_ SIZE_T Size,
     _In_ BOOLEAN Writable,
@@ -269,7 +369,7 @@ NpuMmuMapLocked(
     ULONG pages = (ULONG)(Size >> PAGE_SHIFT), chunks, first, p, iova;
 
     *Iova = 0;
-    if (!m->On || !m->Dt || pages == 0)
+    if (!m->On || !m->Dom0.Dt || pages == 0)
         return STATUS_INVALID_DEVICE_STATE;
     chunks = (ULONG)((Size + PAGE_SIZE + ((1u << NPU_IOVA_CHUNK_SHIFT) - 1)) >> NPU_IOVA_CHUNK_SHIFT);
     first = RtlFindClearBitsAndSet(&m->Chunks, chunks, m->Hint);
@@ -279,7 +379,7 @@ NpuMmuMapLocked(
 
     for (p = 0; p < pages; p++) {
         ULONG a = iova + p * PAGE_SIZE;
-        PULONG pt = PtGetLocked(m, a);
+        PULONG pt = PtGetLocked(m, Dom, a);
         ULONGLONG pa = (ULONGLONG)pfn[p] << PAGE_SHIFT;
 
         if (!pt || pa > PHYS_40BIT) {
@@ -287,12 +387,12 @@ NpuMmuMapLocked(
             ULONG q;
 
             for (q = 0; q < p; q++)
-                m->Pt[(iova + q * PAGE_SIZE) >> 22][((iova + q * PAGE_SIZE) >> 12) & 0x3FF] = 0;
+                Dom->Pt[(iova + q * PAGE_SIZE) >> 22][((iova + q * PAGE_SIZE) >> 12) & 0x3FF] = 0;
             TableBarrier();
             RtlClearBits(&m->Chunks, first, chunks);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        pt[(a >> 12) & 0x3FF] = MkPteV2(pa, Writable);
+        pt[(a >> 12) & 0x3FF] = npud_pte(pa, Writable);
     }
     TableBarrier();
     for (p = 0; p < chunks; p++)
@@ -314,6 +414,7 @@ NpuMmuMapLocked(
 VOID
 NpuMmuUnmapLocked(
     _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PNPU_DOM Dom,
     _In_ ULONG Iova,
     _In_ SIZE_T Size
     )
@@ -321,15 +422,15 @@ NpuMmuUnmapLocked(
     NPU_MMU *m = &Ctx->Mmu;
     ULONG pages = (ULONG)(Size >> PAGE_SHIFT), chunks, first, p;
 
-    if (!m->On || !m->Dt || Iova == 0)
+    if (!m->On || !m->Dom0.Dt || Iova == 0)
         return;
     chunks = (ULONG)((Size + PAGE_SIZE + ((1u << NPU_IOVA_CHUNK_SHIFT) - 1)) >> NPU_IOVA_CHUNK_SHIFT);
     first = Iova >> NPU_IOVA_CHUNK_SHIFT;
     for (p = 0; p < pages; p++) {
         ULONG a = Iova + p * PAGE_SIZE;
 
-        if (m->Pt[a >> 22])
-            m->Pt[a >> 22][(a >> 12) & 0x3FF] = 0;
+        if (Dom->Pt[a >> 22])
+            Dom->Pt[a >> 22][(a >> 12) & 0x3FF] = 0;
     }
     TableBarrier();
     ZapLines(Ctx, Iova, pages);
@@ -458,10 +559,11 @@ MmuStatusPair(
 static NTSTATUS
 MmuEnable(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ ULONG N
+    _In_ ULONG N,
+    _In_ ULONG want
     )
 {
-    ULONG want = MkDteV2((ULONGLONG)Ctx->Mmu.DtPa.QuadPart), i;
+    ULONG i;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (!MmuStall(Ctx, N))
@@ -501,8 +603,8 @@ out:
     if (!MmuUnstall(Ctx, N))
         RKNPU_LOG("core %u IOMMU: unstall timed out, status 0x%08x", N, MmuStatusPair(Ctx, N));
     InterlockedIncrement(&Ctx->Core[N].MmuEnables);
-    RKNPU_LOG("core %u IOMMU: paging on with directory 0x%llx: 0x%08x, status 0x%08x",
-              N, Ctx->Mmu.DtPa.QuadPart, status, MmuStatusPair(Ctx, N));
+    RKNPU_LOG("core %u IOMMU: paging on with directory 0x%08x: 0x%08x, status 0x%08x",
+              N, want, status, MmuStatusPair(Ctx, N));
     return status;
 }
 
@@ -517,11 +619,13 @@ NpuMmuEnsureLocked(
     _In_ ULONG N
     )
 {
-    ULONG want = MkDteV2((ULONGLONG)Ctx->Mmu.DtPa.QuadPart), i;
+    CORE_STATE *core = &Ctx->Core[N];
+    const NPU_DOM *dom;
+    ULONG want, i;
     BOOLEAN ok = TRUE;
     NTSTATUS status;
 
-    if (!Ctx->Mmu.On || !Ctx->Mmu.Dt)
+    if (!Ctx->Mmu.On || !Ctx->Mmu.Dom0.Dt)
         return STATUS_INVALID_DEVICE_STATE;
 #ifdef RKNPU_MCDM
     /* A reset of this core is under way (m3.c NpuResetCore) and turns paging
@@ -541,6 +645,9 @@ NpuMmuEnsureLocked(
     if (!Ctx->MmuCheck && Ctx->Core[N].MmuReady)
         return STATUS_SUCCESS;
 #endif
+    /* the directory it has, or the device's; the job's own comes next (NpuMmuUse) */
+    dom = core->Walk.dom ? (const NPU_DOM *)core->Walk.dom : &Ctx->Mmu.Dom0;
+    want = npud_dte((ULONGLONG)dom->DtPa.QuadPart);
     for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
         if (!(MmuRd(Ctx, N, i, RK_MMU_STATUS) & RK_MMU_STATUS_PAGING) ||
             ((MmuRd(Ctx, N, i, RK_MMU_DTE_ADDR) ^ want) & ~0xFu))
@@ -551,12 +658,92 @@ NpuMmuEnsureLocked(
         for (i = 0; i < NpuMmuCount(Ctx, N); i++)
             if (MmuRd(Ctx, N, i, RK_MMU_INT_MASK) != RK_MMU_IRQ_MASK)
                 MmuWr(Ctx, N, i, RK_MMU_INT_MASK, RK_MMU_IRQ_MASK);
-        InterlockedExchange(&Ctx->Core[N].MmuReady, 1);
+        core->Walk.dom = dom;
+        InterlockedExchange(&core->MmuReady, 1);
         return STATUS_SUCCESS;
     }
-    status = MmuEnable(Ctx, N);
-    InterlockedExchange(&Ctx->Core[N].MmuReady, NT_SUCCESS(status));
+    status = MmuEnable(Ctx, N, want);
+    core->Walk.dom = NT_SUCCESS(status) ? dom : NULL;
+    InterlockedExchange(&core->MmuReady, NT_SUCCESS(status));
     return status;
+}
+
+/* ------------------------------------------------ the switch (npudom.h) */
+
+typedef struct _MMU_OPS_CTX {
+    PDEVICE_CONTEXT Ctx;
+    ULONG           N;
+} MMU_OPS_CTX;
+
+static unsigned int
+MmuOpRd(
+    void *Drv,
+    unsigned int I,
+    unsigned int Reg
+    )
+{
+    MMU_OPS_CTX *c = (MMU_OPS_CTX *)Drv;
+
+    return MmuRd(c->Ctx, c->N, I, Reg);
+}
+
+static void
+MmuOpWr(
+    void *Drv,
+    unsigned int I,
+    unsigned int Reg,
+    unsigned int V
+    )
+{
+    MMU_OPS_CTX *c = (MMU_OPS_CTX *)Drv;
+
+    MmuWr(c->Ctx, c->N, I, Reg, V);
+}
+
+static void
+MmuOpPause(
+    void *Drv
+    )
+{
+    UNREFERENCED_PARAMETER(Drv);
+    KeStallExecutionProcessor(1);
+}
+
+/*
+ * Core N, idle and with paging on, walks Dom's directory. Nothing to do when
+ * it does already, which with NpuPerProcess 0 is always. FALSE: it does not,
+ * and MmuReady is off until a full enable (SUBMIT's, or the core reset the
+ * queue is owed), so no job runs on whatever it walks now.
+ *
+ * rknpumcdm: the core's interrupt lock held, any IRQL up to the ISR's.
+ * rknpu.sys: JobLock and BoLock, or BoLock when no job can start (NpuDomPut).
+ */
+BOOLEAN
+NpuMmuUse(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N,
+    _In_ PNPU_DOM Dom
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+    MMU_OPS_CTX c;
+    npud_ops ops;
+
+    if (!core->MmuReady)
+        return FALSE;
+    if (core->Walk.dom == Dom)
+        return TRUE;
+    c.Ctx = Ctx;
+    c.N = N;
+    ops.drv = &c;
+    ops.rd = MmuOpRd;
+    ops.wr = MmuOpWr;
+    ops.pause = MmuOpPause;
+    TableBarrier();
+    if (npud_use(&core->Walk, &ops, NpuMmuCount(Ctx, N), Dom, npud_dte((ULONGLONG)Dom->DtPa.QuadPart)))
+        return TRUE;
+    InterlockedExchange(&core->MmuReady, 0);
+    return FALSE;
 }
 
 /* rk_iommu_disable(): paging off, DTE_ADDR 0, interrupts masked. BoLock held. */
@@ -569,6 +756,7 @@ NpuMmuDisableLocked(
     ULONG i;
 
     InterlockedExchange(&Ctx->Core[N].MmuReady, 0);
+    Ctx->Core[N].Walk.dom = NULL;
     if (!Ctx->Mmu.On || !NpuSafeToRead(Ctx))
         return;
     if (MmuCondition(Ctx, N, MMU_NO_PAGING) && MmuRd(Ctx, N, 0, RK_MMU_DTE_ADDR) == 0 &&
@@ -684,7 +872,7 @@ NpuMmuReserveLocked(
     ULONG chunks, first;
 
     *Iova = 0;
-    if (!m->On || !m->Dt || Size == 0 || (Size & (PAGE_SIZE - 1)))
+    if (!m->On || !m->Dom0.Dt || Size == 0 || (Size & (PAGE_SIZE - 1)))
         return STATUS_INVALID_DEVICE_STATE;
     chunks = MmuChunksFor(Size);
     first = RtlFindClearBitsAndSet(&m->Chunks, chunks, m->Hint);
@@ -702,6 +890,7 @@ NpuMmuReserveLocked(
 static VOID
 MmuClearPtes(
     _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PNPU_DOM Dom,
     _In_ ULONG Iova,
     _In_ ULONG Pages
     )
@@ -712,8 +901,8 @@ MmuClearPtes(
     for (p = 0; p < Pages; p++) {
         ULONG a = Iova + p * PAGE_SIZE;
 
-        if (m->Pt[a >> 22])
-            m->Pt[a >> 22][(a >> 12) & 0x3FF] = 0;
+        if (Dom->Pt[a >> 22])
+            Dom->Pt[a >> 22][(a >> 12) & 0x3FF] = 0;
     }
     TableBarrier();
     if (Pages <= 256) {
@@ -748,18 +937,18 @@ NpuMmuMapAtLocked(
     NPU_MMU *m = &Ctx->Mmu;
     ULONG p, first = Iova >> NPU_IOVA_CHUNK_SHIFT, chunks = MmuChunksFor(ReservedSize);
 
-    if (!m->On || !m->Dt || Iova == 0 || Pages == 0 || ((SIZE_T)Pages << PAGE_SHIFT) > ReservedSize)
+    if (!m->On || !m->Dom0.Dt || Iova == 0 || Pages == 0 || ((SIZE_T)Pages << PAGE_SHIFT) > ReservedSize)
         return STATUS_INVALID_PARAMETER;
     for (p = 0; p < Pages; p++) {
         ULONG a = Iova + p * PAGE_SIZE;
-        PULONG pt = PtGetLocked(m, a);
+        PULONG pt = PtGetLocked(m, Bo->Dom, a);
         ULONGLONG pa = (ULONGLONG)Pfn[p] << PAGE_SHIFT;
 
         if (!pt || pa > PHYS_40BIT) {
-            MmuClearPtes(Ctx, Iova, p);
+            MmuClearPtes(Ctx, Bo->Dom, Iova, p);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        pt[(a >> 12) & 0x3FF] = MkPteV2(pa, Writable);
+        pt[(a >> 12) & 0x3FF] = npud_pte(pa, Writable);
     }
     TableBarrier();
     for (p = 0; p < chunks; p++)
@@ -775,6 +964,7 @@ NpuMmuMapAtLocked(
 VOID
 NpuMmuClearLocked(
     _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PNPU_DOM Dom,
     _In_ ULONG Iova,
     _In_ SIZE_T ReservedSize,
     _In_ ULONG Pages
@@ -783,18 +973,19 @@ NpuMmuClearLocked(
     NPU_MMU *m = &Ctx->Mmu;
     ULONG p, first = Iova >> NPU_IOVA_CHUNK_SHIFT, chunks = MmuChunksFor(ReservedSize);
 
-    if (!m->On || !m->Dt || Iova == 0)
+    if (!m->On || !m->Dom0.Dt || Iova == 0)
         return;
     for (p = 0; p < chunks; p++)
         m->ChunkOwner[first + p] = NULL;
     if (Pages)
-        MmuClearPtes(Ctx, Iova, Pages);
+        MmuClearPtes(Ctx, Dom, Iova, Pages);
 }
 
 /* Give a reserved range back (cleared first if still mapped). */
 VOID
 NpuMmuReleaseLocked(
     _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PNPU_DOM Dom,
     _In_ ULONG Iova,
     _In_ SIZE_T ReservedSize,
     _In_ ULONG MappedPages
@@ -803,9 +994,9 @@ NpuMmuReleaseLocked(
     NPU_MMU *m = &Ctx->Mmu;
     ULONG chunks = MmuChunksFor(ReservedSize);
 
-    if (!m->On || !m->Dt || Iova == 0)
+    if (!m->On || !m->Dom0.Dt || Iova == 0)
         return;
-    NpuMmuClearLocked(Ctx, Iova, ReservedSize, MappedPages);
+    NpuMmuClearLocked(Ctx, Dom, Iova, ReservedSize, MappedPages);
     RtlClearBits(&m->Chunks, Iova >> NPU_IOVA_CHUNK_SHIFT, chunks);
     m->ChunksUsed -= chunks;
 }
