@@ -1,82 +1,47 @@
-# 在 Windows 下使用 NPU
+# 用 charsiu 使用 NPU
 
-在 Windows 11 23H2 上打开 NPU、安装驱动，并用 charsiu 跑模型。这些步骤是在 JLCLab (LCKFB) TaishanPi 3M 上跑的；在 Radxa ROCK 4D 上驱动也能同样绑定（下面的速度是 TaishanPi 的）。[English](../use.md)
+[English](../use.md) | 简体中文
 
-Windows 本身用 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/INSTALL.zh-CN.md) 安装。`charsiu` 安装脚本（[charsiu.md](charsiu.md)）可以代做第 3 到 6 步，但只在 CI 里跑过；下面的步骤是在板子上实际跑过的。
+`charsiu` 在 NPU 上运行语言模型。哪些板子能用、怎么打开 NPU、有多快：见 [NPU 和 AI 程序](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/npu.zh-CN.md)。
 
-## 需要准备
+## 安装
 
-- edk2-rk3576 固件 [0.5.0 或更新](https://github.com/gahingwoo/edk2-rk3576/releases/latest)。
-- 本仓库同一次 CI 运行的两个产物：`rknpu-m7-arm64`（驱动、`rknputest.exe`、`signer.cer`、`rknpu-reinstall.ps1`、`rknpu-perfcounters.ps1`）和 `charsiu-m7-arm64`（`charsiu_run.exe` 和基准测试脚本）。
-- 一个模型。跑过的是 unsloth 的 `Llama-3.2-1B-Instruct-Q8_0.gguf`（sha256 `3f87a880...`，约 1.3 GB）。C 盘空间不多，可以放在 U 盘或另一个分区上。
-- SoC 上装风扇（见"已知问题"）。
+从 [woa-rockchip 最新正式版](https://github.com/gahingwoo/woa-rockchip/releases/latest)：
 
-## 步骤
+1. [驱动包](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/update.zh-CN.md)：`install.cmd /online <板子>`；
+2. `rockchip-tools-arm64-<版本>.zip`：解压后运行里面的 `install.cmd`；
+3. 重启。
 
-1. 在固件设置的 ACPI / Device Tree 页确认 "NPU (experimental)" 已打开（默认打开）；没有的话打开并重启。在 UEFI Shell 里：`setvar AcpiNpu -guid 8b4f2e3d-ac5e-4f9b-c2d6-3e7e9f1b4d8c -bs -rt -nv =01`，然后 `reset`。
-2. 在 Windows 里：`w32tm /resync /force`。
-3. 把两个产物解压到同一个文件夹，比如 `C:\rknpu`。
-4. 用管理员身份信任签名证书，并暂存驱动：
+## 命令
 
-   ```
-   certutil -addstore -f Root C:\rknpu\signer.cer
-   certutil -addstore -f TrustedPublisher C:\rknpu\signer.cer
-   pnputil /add-driver C:\rknpu\rknpu\rknpu.inf
-   ```
-
-5. 以 SYSTEM 身份把设备标记为需要重装，然后重启：
-
-   ```
-   schtasks /create /tn rknpu-reinstall /sc once /st 23:59 /ru SYSTEM /f /tr "powershell -NoProfile -ExecutionPolicy Bypass -File C:\rknpu\rknpu-reinstall.ps1"
-   schtasks /run /tn rknpu-reinstall
-   schtasks /delete /tn rknpu-reinstall /f
-   shutdown /r /t 0
-   ```
-
-6. 检查：`C:\rknpu\rknputest.exe info` 最后一行是 `RKNPU INFO: OK`，设备管理器在 *Neural processors* 下列出 "Rockchip RK3576 NPU"。
-7. 在管理员命令提示符里，在 NPU 上跑一段提示词：
-
-   ```
-   set CHARSIU_NPU=1
-   set CHARSIU_NPU_QUANT=1
-   set CHARSIU_NPU_W4V=1
-   set CHARSIU_NPU_KMAX=1024
-   set CHARSIU_NPU_W4_GROUP=1024
-   set CHARSIU_NPU_MAXN=262144
-   set CHARSIU_COEF_ELEMS=65536
-   C:\rknpu\charsiu_run.exe R:\npu\Llama-3.2-1B-Instruct-Q8_0.gguf -p "Hello" -n 128 -c 512 -t 4 --cache
-   ```
-
-   `--cache` 把量化后的权重存在模型旁边的一个文件里：第一次运行时写入（准备约 100 秒），之后读取（约 2 秒，刚重启后约 14 秒）。
-
-## 查看 NPU 负载
-
-23H2 的任务管理器没有 NPU 页面，驱动改为提供性能计数器。每次装完驱动后用管理员身份注册一次：
-
-```
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\rknpu\rknpu-perfcounters.ps1
-Get-Counter "\RK3576 NPU(*)\% Busy Time", "\RK3576 NPU(*)\Jobs/sec" -Continuous
-```
-
-woa-rockchip 的 `rockchip-tools-arm64` 工具包会自动注册，其中的 rk-monitor 在托盘里显示 NPU、GPU、CPU 负载。详见[性能计数器](../dev/perfcounters.md)（英文）。
-
-## 预期结果
-
-默认设置，2026-11-26，风扇开启：解码 16.12 tok/s，是同一块板子在 Linux 下 18.15 tok/s 的 89%。输出文字和 CPU 以及 Linux 上的一样。更多见[性能](../dev/performance.md)（英文）。
-
-## 设置
-
-驱动的设置在 `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP3576\0\Device Parameters`（只有 SYSTEM 能写，改完后重启设备）。charsiu 的设置是环境变量。完整的表见[架构](../dev/architecture.md#settings)（英文）。
-
-## 已知问题
-
-| 现象 | 原因和处理 |
+| 命令 | 作用 |
 |---|---|
-| 约 3 tok/s | 没有设第 7 步的七个 `CHARSIU_*` 变量，`charsiu_run.exe` 就在 CPU 上跑。`charsiu` 命令会自动设置 |
-| 12.91 tok/s 而不是 16 | 没装风扇，SoC 降频（2026-11-25 那次没开风扇） |
-| 普通命令提示符打不开 `\\.\RKNPU` | 默认只有管理员能用，除非设了 `UserAccess = 1`（[charsiu.md](charsiu.md#谁能用-npu)） |
-| 没有 `ACPI\RKCP3576` 设备 | 设置里的 "NPU (experimental)" 没打开 |
+| `charsiu pull` | 列出模型；`charsiu pull <名字>` 下载一个 |
+| `charsiu` | 开始对话，按 Ctrl+C 结束 |
+| `charsiu "问题"` | 回答一次 |
+| `charsiu list`、`charsiu rm <名字>` | 已有的模型，删除一个 |
+| `charsiu doctor` | 哪些正常、缺什么 |
+| `charsiu bench` | 这块板子每秒多少 token |
+| `charsiu serve` | 在 `http://127.0.0.1:11434` 提供兼容 OpenAI 的接口，给聊天程序用 |
 
-## 撤销
+其余命令见 `charsiu --help`。模型在 `%LOCALAPPDATA%\charsiu\models`。每个模型旁边还有第二个文件，让下次启动更快：Llama 3.2 1B 一共占 2.6 GB。
 
-在设置里关闭 "NPU (experimental)" 并重启：NPU 保持断电，Windows 也不再看到这个设备。
+`charsiu serve --host 0.0.0.0` 会让局域网里的其他电脑也能用，没有密码。
+
+## 谁能用 NPU
+
+工具包让这个 Windows 的所有用户都能用。在 RK3576 板子上，几个用户的模型共用 NPU 的同一块内存区域，一个用户有可能读到或改掉另一个用户的数据。介意的话，可以只让管理员使用：把 `UserAccess` 设为 0（[方法](../dev/charsiu.zh-CN.md#谁能用-npu)）。
+
+在 TaishanPi 4M 加 Windows 11 24H2 或更新版本上，同一时间只有一个程序能用 NPU，第二个 `charsiu` 会等待。
+
+## 问题
+
+| 现象 | 怎么做 |
+|---|---|
+| 提示没有设备 | 固件设置：把 *NPU (experimental)* 设为 Enabled |
+| 提示没有驱动 | 安装驱动包，重启 |
+| 提示没有权限 | 装完工具后重启一次 |
+| 每秒 3 个 token 左右 | 是 CPU 在算，`charsiu doctor` 会说明原因 |
+| 开始快，后来变慢 | 太热：装风扇 |
+
+手动安装和测试构建：[开发文档](../dev/README.md)（英文）。

@@ -5,7 +5,7 @@
 # after a restart PnP binds the device to the newest staged rknpu package.
 # This replaces `pnputil /install` on a running device, which has bugchecked
 # this board with other drivers. The Enum key is writable by SYSTEM only, so
-# run it as SYSTEM (docs/use.md, step 5, does it through a scheduled task).
+# run it as SYSTEM (docs/dev/manual-install.md, step 5, does it through a scheduled task).
 # It changes nothing else, and prints the value before and after.
 #
 # Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>

@@ -29,7 +29,7 @@ None of that is a hardware result.
 ## On the board
 
 JLCLab (LCKFB) TaishanPi 3M, Windows 11 23H2 with test signing, the NPU option on, the
-driver installed as in [use](../use.md), minidumps on, a fan on the SoC. Run
+driver installed as in [manual install](manual-install.md), minidumps on, a fan on the SoC. Run
 each step as a SYSTEM scheduled task, so a dropped ssh session cannot stop
 it; each writes a zip.
 
@@ -71,4 +71,4 @@ earlier Linux measurement kit ([README](../../tools/m0/README.md)).
 
 Every port change has an environment switch, and the `short-m6` arm turns
 them all off at once. To go back to an earlier driver, stage that package and
-repeat the reinstall in [use](../use.md).
+repeat the reinstall in [manual install](manual-install.md).

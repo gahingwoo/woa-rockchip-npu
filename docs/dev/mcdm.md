@@ -440,7 +440,7 @@ shutdown /r /t 0
 `oemMM.inf` is the one whose original name is `rknpumcdm.inf`. The device goes
 back to `rknpu.inf`, which is still in the store. If it comes back without a
 driver, run `pnputil /add-driver C:\rknpu\rknpu\rknpu.inf /install`, or
-`rknpu-reinstall.ps1` as in [use.md](use.md).
+`rknpu-reinstall.ps1` as in [manual-install.md](manual-install.md).
 
 If Windows does not reach the desktop, boot into WinRE (Troubleshoot, then
 Command Prompt). Load the offline SYSTEM hive and disable the service, then

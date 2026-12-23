@@ -215,8 +215,8 @@ jobs:
           mkdir -p "$out"
           chmod +x "$out"/linux/*
           cp port/build/win/*.exe "$out/"
-          cp docs/use.md docs/dev/testing.md docs/dev/performance.md tools/m4/*.ps1 tools/m4/*.sh tools/m6/*.ps1 external/charsiu/tests/corpus/long.txt "$out/"
-          cp tools/m7/m7-bench.ps1 tools/charsiu-perf/cp-bench.ps1 tools/rk3588/day-one.ps1 tools/m3/mcdm-bench.ps1 tools/m3/npu-bench.ps1 tools/m3/npu-driver.ps1 docs/rk3588.md docs/mcdm.md "$out/"
+          cp docs/dev/manual-install.md docs/dev/testing.md docs/dev/performance.md tools/m4/*.ps1 tools/m4/*.sh tools/m6/*.ps1 external/charsiu/tests/corpus/long.txt "$out/"
+          cp tools/m7/m7-bench.ps1 tools/charsiu-perf/cp-bench.ps1 tools/rk3588/day-one.ps1 tools/m3/mcdm-bench.ps1 tools/m3/npu-bench.ps1 tools/m3/npu-driver.ps1 docs/dev/rk3588.md docs/dev/mcdm.md "$out/"
           cp LICENSE "$out/LICENSE.txt"
           cp port/libm/LICENSE.optimized-routines "$out/"
           git -C external/charsiu rev-parse HEAD > "$out/charsiu-commit.txt"
@@ -453,7 +453,7 @@ jobs:
           if (-not $mwtxt.Contains('\Device\DxgKrnl')) { Write-Host '::warning::no \Device\DxgKrnl string in rknpumcdm.sys (displib)' }
           if ($mtxt.Contains('WDFLDR.SYS') -or $mtxt.Contains('Wdf01000')) { throw 'rknpumcdm.sys links KMDF' }
           Export-Certificate -Cert $cert -FilePath (Join-Path $mout 'signer.cer') | Out-Null
-          Copy-Item docs\mcdm.md $mout -Force
+          Copy-Item docs\dev\mcdm.md $mout -Force
           $mdv = Select-String -Path (Join-Path $mdrv 'rknpumcdm.inf') -Pattern '^DriverVer' | Select-Object -First 1
           Write-Host "::notice::rknpumcdm $($mdv.Line)"
           "MSTAGE=$mout" >> $env:GITHUB_ENV
@@ -469,7 +469,7 @@ jobs:
             if ($sig.Status -eq 'NotSigned') { throw "$($sig.Path) came out unsigned" }
           }
           Export-Certificate -Cert $cert -FilePath (Join-Path $out 'signer.cer') | Out-Null
-          Copy-Item docs\use.md, docs\dev\testing.md, docs\dev\perfcounters.md, tools\rknpu-reinstall.ps1, tools\rknpu-perfcounters.ps1 $out -Force
+          Copy-Item docs\dev\manual-install.md, docs\dev\testing.md, docs\dev\perfcounters.md, tools\rknpu-reinstall.ps1, tools\rknpu-perfcounters.ps1 $out -Force
           # the counter names went into rknpu.sys, and the package's version
           $sys = [System.IO.File]::ReadAllBytes((Join-Path $drv 'rknpu.sys'))
           $txt = [System.Text.Encoding]::Unicode.GetString($sys)

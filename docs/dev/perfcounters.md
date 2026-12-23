@@ -61,7 +61,7 @@ twice for the report view.
 
 ## Board check
 
-With the driver installed ([use](../use.md)):
+With the driver installed ([use](manual-install.md)):
 
 1. `rknpu-perfcounters.ps1` ends with `RK3576 NPU: 12 counters, instances
    core0, core1` and `RK3576 NPU Memory: 4 counters`.

@@ -5,7 +5,7 @@
 # The same commands, inputs and gates as charsiu's tools/rk3588_day_one.sh
 # (external/charsiu), with charsiu's own programs built for Windows
 # (rk3588_gemm_test.exe, charsiu_ppl.exe from the charsiu-m7-arm64 artifact)
-# running through rknpu.sys. Step 0 is `rknputest info` (docs/rk3588.md).
+# running through rknpu.sys. Step 0 is `rknputest info` (docs/dev/rk3588.md).
 # Stops at the first failure; every output goes to a log folder beside it.
 #
 #   1  rk3588_gemm_test: Mesa's int8 program, the control must PASS

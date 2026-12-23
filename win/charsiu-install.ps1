@@ -255,7 +255,7 @@ function Install-Charsiu {
         if (-not $o.Driver) {
             Note 'From an administrator PowerShell, the same command with --driver stages it for the next restart:'
             Note "  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/$Repo/main/win/charsiu-install.ps1))) --driver"
-            Note 'or by hand: docs/use.md, steps 3 to 6.'
+            Note 'or by hand: docs/dev/manual-install.md, steps 3 to 6.'
         }
     }
 

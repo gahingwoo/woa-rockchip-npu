@@ -1,8 +1,8 @@
-# Windows 上的 charsiu
+# Windows 上的 charsiu：安装脚本和权限
 
-和 Linux 上同一个 charsiu，命令也相同：`charsiu`（对话）、`charsiu run`、`charsiu pull`、`charsiu serve` 等。[English](../charsiu.md)
+和 Linux 上同一个 charsiu，命令也相同：`charsiu`（对话）、`charsiu run`、`charsiu pull`、`charsiu serve` 等。[English](charsiu.md)
 
-状态：已在 main 上，只经过 CI 检查（Windows 构建；前门脚本和安装脚本在 Linux 上用 pwsh 跑）。还没有在开发板上跑过。NPU 本身已经通过 `charsiu_run` 板测（[use.md](use.md)）。
+状态：已在 main 上，只经过 CI 检查（Windows 构建；前门脚本和安装脚本在 Linux 上用 pwsh 跑）。还没有在开发板上跑过。NPU 本身已经通过 `charsiu_run` 板测（[manual-install.md](manual-install.zh-CN.md)）。
 
 ## 安装
 
@@ -18,12 +18,12 @@ irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsi
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 ```
 
-还没有正式版，所以要给它 CI 产物：`--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`。
+本仓库没有自己的正式版，用户从 woa-rockchip 的工具包得到 charsiu（见[使用](../zh-CN/use.md)）。这个安装脚本要给它 CI 产物：`--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`。
 
 | 参数 | 作用 |
 |---|---|
 | `--dry-run` | 列出每个动作（`would ...`），不改任何东西；检查照常运行 |
-| `--driver [ZIP 或文件夹]` | （管理员）暂存 rknpu.sys，并标记设备在下次重启时重装，即 [use.md](use.md) 第 4、5 步。绝不在运行中的设备上安装 |
+| `--driver [ZIP 或文件夹]` | （管理员）暂存 rknpu.sys，并标记设备在下次重启时重装，即 [manual-install.md](manual-install.zh-CN.md) 第 4、5 步。绝不在运行中的设备上安装 |
 | `--zip FILE` | 用这个 charsiu 包代替正式版的 |
 | `--model NAME` | 要下载的模型；磁盘放得下它和权重缓存（2.6 GB）时默认 Llama-3.2-1B Q8_0，否则 Qwen3-0.6B |
 | `--no-model` | 不下载模型 |
@@ -51,7 +51,7 @@ irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsi
 
 ## 谁能用 NPU
 
-rknpu.sys 默认只允许管理员和 SYSTEM 打开 `\\.\RKNPU`。设了 `Device Parameters\UserAccess = 1`（安装脚本默认会设，除非 `--admin-only`）后，驱动在 IOMMU 模式下也允许交互式用户；旁路模式下，或者 IOMMU 没能启动时，仍然只限管理员。
+rknpu.sys 默认只允许管理员和 SYSTEM 打开 `\\.\RKNPU`。设了 `Device Parameters\UserAccess = 1`（安装脚本默认会设，除非 `--admin-only`；woa-rockchip 的工具包在没有设过时也会设。要撤销，以 SYSTEM 身份设为 0 再重启）后，驱动在 IOMMU 模式下也允许交互式用户；旁路模式下，或者 IOMMU 没能启动时，仍然只限管理员。
 
 多用户机器要注意：所有句柄共用一个 IOMMU 地址空间，一个用户的任务可能读写另一个用户的 NPU 缓冲区。多人共用的机器请用 `--admin-only`。
 

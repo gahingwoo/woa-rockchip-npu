@@ -1,12 +1,12 @@
-# charsiu on Windows
+# charsiu on Windows: installer, access, board test
 
 The same charsiu as on Linux, with the same commands: `charsiu` for a
 conversation, `charsiu run`, `charsiu pull`, `charsiu serve` and the rest.
-[简体中文](zh-CN/charsiu.md)
+[简体中文](charsiu.zh-CN.md)
 
 Status: on main, checked in CI only (the Windows build, and the front door
 and installer under pwsh on Linux). Not run on a board yet. The NPU itself
-is board-tested through `charsiu_run` ([use.md](use.md)).
+is board-tested through `charsiu_run` ([manual-install.md](manual-install.md)).
 
 ## Install
 
@@ -22,13 +22,14 @@ With options:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 ```
 
-There is no release yet, so give it the CI artifacts:
+This repository has no release of its own; users get charsiu from woa-rockchip's
+tools package ([use](../use.md)). This installer needs the CI artifacts:
 `--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`.
 
 | Option | What it does |
 |---|---|
 | `--dry-run` | prints every action as `would ...`, changes nothing; the checks still run |
-| `--driver [ZIP or folder]` | (administrator) stages rknpu.sys and marks the device for reinstall at the next restart, as [use.md](use.md) steps 4 and 5. Never installs on the running device |
+| `--driver [ZIP or folder]` | (administrator) stages rknpu.sys and marks the device for reinstall at the next restart, as [manual-install.md](manual-install.md) steps 4 and 5. Never installs on the running device |
 | `--zip FILE` | the charsiu package to install instead of the release's |
 | `--model NAME` | the model to pull; default Llama-3.2-1B Q8_0 when the disk has room for it and its weight cache (2.6 GB), else Qwen3-0.6B |
 | `--no-model` | pull no model |
@@ -88,7 +89,8 @@ staging progress is heartbeat lines.
 By default rknpu.sys lets only administrators and SYSTEM open `\\.\RKNPU`,
 so charsiu uses the NPU only from an administrator terminal. With
 `Device Parameters\UserAccess = 1` (the installer sets it unless
-`--admin-only`) the driver also admits interactive users, which the desktop
+`--admin-only`, and woa-rockchip's tools package where no value is set; set 0
+as SYSTEM to undo it, then restart) the driver also admits interactive users, which the desktop
 app needs.
 
 The driver grants this only in IOMMU mode, where every address a job can
