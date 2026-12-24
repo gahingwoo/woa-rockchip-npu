@@ -1763,16 +1763,17 @@ NpuRecordLocked(
     } while (0)
 
 static NTSTATUS
-NpuSubmit(
+NpuSubmitBuf(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ NPU_REQUEST Request,
+    _In_ NPU_OWNER fo,
+    _In_ rknpu_submit_in *pin,
+    _In_ size_t inLen,
+    _Out_ rknpu_submit_out *out,
+    _In_ size_t outLen,
     _Out_ ULONG_PTR *Info
     )
 {
-    rknpu_submit_in *pin;
-    rknpu_submit_out *out;
     rknpu_submit_in in;     /* METHOD_BUFFERED: in and out share one buffer */
-    NPU_OWNER fo = NpuReqOwner(Request);
     CORE_STATE *core;
     CORE_JOB *j;
     ULONG n, i, base, key = RKNPU_RC_CBUF_ANY, k;
@@ -1783,16 +1784,12 @@ NpuSubmit(
     /* M7: the buffers to FINI_BO first, and the driver's own time */
     ULONG clean[RKNPU_M7_MAX_CLEAN], nclean = 0;
     LARGE_INTEGER tIn = KeQueryPerformanceCounter(NULL), tOut;
-    size_t inLen = 0, outLen = 0;
     /* M8: the phases (rknpu_ioctl.h, RKNPU_SP_*), in QPC ticks */
     ULONGLONG ph[RKNPU_SUBMIT_PHASES];
     LONGLONG last = tIn.QuadPart;
     BOOLEAN m7path;
 
     *Info = 0;
-    status = NpuReqIn(Request, sizeof(in), (PVOID *)&pin, &inLen);
-    if (!NT_SUCCESS(status))
-        return status;
     RtlCopyMemory(&in, pin, sizeof(in));
     if (in.flags & RKNPU_SUBMIT_CLEAN) {
         const rknpu_submit_m7_in *m7 = (const rknpu_submit_m7_in *)pin;
@@ -1802,9 +1799,6 @@ NpuSubmit(
         nclean = m7->clean_count;
         RtlCopyMemory(clean, m7->clean, nclean * sizeof(clean[0]));
     }
-    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, &outLen);
-    if (!NT_SUCCESS(status))
-        return status;
     if (in.core >= NpuCores(Ctx) || in.task_count == 0 || in.task_count > RKNPU_MAX_TASKS ||
         (in.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
         return STATUS_INVALID_PARAMETER;
@@ -2057,26 +2051,21 @@ NpuSubmitStats(
 }
 
 static NTSTATUS
-NpuWait(
+NpuWaitBuf(
     _In_ PDEVICE_CONTEXT Ctx,
-    _In_ NPU_REQUEST Request,
+    _In_ NPU_OWNER fo,
+    _In_ rknpu_wait_in *pin,
+    _In_ size_t inLen,
+    _Out_ rknpu_wait_out *out,
     _Out_ ULONG_PTR *Info
     )
 {
-    rknpu_wait_in *pin, in;
-    rknpu_wait_out *out;
-    NPU_OWNER fo = NpuReqOwner(Request);
+    rknpu_wait_in in;
     ULONG n, ms, prepHandle = 0;
     LARGE_INTEGER woke;
     BOOLEAN slept = FALSE, spun = FALSE, spunEnd = FALSE;
-    size_t inLen = 0;
-    NTSTATUS status;
-
     *Info = 0;
     woke.QuadPart = 0;
-    status = NpuReqIn(Request, sizeof(in), (PVOID *)&pin, &inLen);
-    if (!NT_SUCCESS(status))
-        return status;
     in = *pin;
     if (in.flags & ~(RKNPU_WAIT_POLL | RKNPU_WAIT_PREP | RKNPU_WAIT_LEAN))
         return STATUS_INVALID_PARAMETER;
@@ -2086,9 +2075,6 @@ NpuWait(
             return STATUS_INVALID_PARAMETER;
         prepHandle = ((const rknpu_wait_m7_in *)pin)->prep_handle;
     }
-    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, NULL);
-    if (!NT_SUCCESS(status))
-        return status;
     ms = in.timeout_ms ? in.timeout_ms : RKNPU_WAIT_DEFAULT_MS;
     if (ms > RKNPU_WAIT_MAX_MS)
         ms = RKNPU_WAIT_MAX_MS;
@@ -2233,6 +2219,109 @@ NpuWait(
 }
 
 static NTSTATUS
+NpuSubmit(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ NPU_REQUEST Request,
+    _Out_ ULONG_PTR *Info
+    )
+{
+    rknpu_submit_in *pin;
+    rknpu_submit_out *out;
+    size_t inLen = 0, outLen = 0;
+    NTSTATUS status;
+
+    *Info = 0;
+    status = NpuReqIn(Request, sizeof(*pin), (PVOID *)&pin, &inLen);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, &outLen);
+    if (!NT_SUCCESS(status))
+        return status;
+    return NpuSubmitBuf(Ctx, NpuReqOwner(Request), pin, inLen, out, outLen, Info);
+}
+
+static NTSTATUS
+NpuWait(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ NPU_REQUEST Request,
+    _Out_ ULONG_PTR *Info
+    )
+{
+    rknpu_wait_in *pin;
+    rknpu_wait_out *out;
+    size_t inLen = 0;
+    NTSTATUS status;
+
+    *Info = 0;
+    status = NpuReqIn(Request, sizeof(*pin), (PVOID *)&pin, &inLen);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    return NpuWaitBuf(Ctx, NpuReqOwner(Request), pin, inLen, out, Info);
+}
+
+/*
+ * ROUND: the jobs of one round (one a core) in one request, and with
+ * RKNPU_ROUND_WAIT their WAITs too. Each job goes through SUBMIT's own code
+ * and checks, in order; the first one refused ends the list, and the jobs
+ * before it run and are waited for as if it had not been there. The results
+ * are kept here and copied out last: METHOD_BUFFERED, the output lies over
+ * the input. Nothing calls this unless a program asks for it.
+ */
+static NTSTATUS
+NpuRound(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ NPU_REQUEST Request,
+    _Out_ ULONG_PTR *Info
+    )
+{
+    rknpu_round_in *pin;
+    rknpu_round_out *out;
+    rknpu_round_job *job;
+    rknpu_round_res res[RKNPU_ROUND_MAX];
+    NPU_OWNER fo = NpuReqOwner(Request);
+    size_t inLen = 0;
+    ULONG i, n, flags, sent = 0;
+    ULONG_PTR info;
+    NTSTATUS status;
+
+    *Info = 0;
+    status = NpuReqIn(Request, sizeof(*pin), (PVOID *)&pin, &inLen);
+    if (!NT_SUCCESS(status))
+        return status;
+    n = pin->count;
+    flags = pin->flags;
+    if (n == 0 || n > RKNPU_ROUND_MAX || (flags & ~RKNPU_ROUND_WAIT) ||
+        inLen < sizeof(*pin) + (size_t)n * sizeof(*job))
+        return STATUS_INVALID_PARAMETER;
+    status = NpuReqOut(Request, sizeof(*out), (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    RtlZeroMemory(res, sizeof(res));
+    job = (rknpu_round_job *)(pin + 1);
+    for (i = 0; i < n; i++) {
+        res[i].submit_status = (unsigned int)NpuSubmitBuf(Ctx, fo, &job[i].submit.base, sizeof(job[i].submit),
+                                                          &res[i].submit, sizeof(res[i].submit), &info);
+        if (!NT_SUCCESS((NTSTATUS)res[i].submit_status))
+            break;
+        sent++;
+    }
+    for (i = 0; i < sent && (flags & RKNPU_ROUND_WAIT); i++) {
+        rknpu_wait_m7_in w = job[i].wait;
+
+        w.base.seqno = res[i].submit.seqno;
+        res[i].wait_status = (unsigned int)NpuWaitBuf(Ctx, fo, &w.base, sizeof(w), &res[i].wait, &info);
+    }
+    out->count = sent;
+    out->reserved = 0;
+    RtlCopyMemory(out->res, res, sizeof(res));
+    *Info = sizeof(*out);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 NpuReset(
     _In_ PDEVICE_CONTEXT Ctx,
     _In_ NPU_REQUEST Request,
@@ -2348,6 +2437,9 @@ NpuM3DeviceControl(
         return TRUE;
     case IOCTL_RKNPU_WAIT:
         *Status = NpuWait(Ctx, Request, Info);
+        return TRUE;
+    case IOCTL_RKNPU_ROUND:
+        *Status = NpuRound(Ctx, Request, Info);
         return TRUE;
     case IOCTL_RKNPU_SUBMIT_STATS:
         *Status = NpuSubmitStats(Ctx, Request, Info);

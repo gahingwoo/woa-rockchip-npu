@@ -96,7 +96,8 @@
 #define RKNPU_FN_WRITE_BO       0x819   /* copy into a buffer */
 #define RKNPU_FN_READ_BO        0x81A   /* copy out of a buffer */
 #define RKNPU_FN_SUBMIT_STATS   0x81B   /* M8: where SUBMIT's time goes, per core */
-#define RKNPU_FN_RESERVED_LAST  0x81F   /* 0x81C..0x81F: RESERVED */
+#define RKNPU_FN_ROUND          0x81C   /* the SUBMITs of one round, and their WAITs, in one request */
+#define RKNPU_FN_RESERVED_LAST  0x81F   /* 0x81D..0x81F: RESERVED */
 
 /* ---- M4: what charsiu needs ---------------------------------------------- */
 /*
@@ -751,5 +752,44 @@ RKNPU_ASSERT_SIZE(rknpu_wait_m7_in, 24);
 RKNPU_ASSERT_SIZE(rknpu_submit_m8_out, 64);
 RKNPU_ASSERT_SIZE(rknpu_submit_stats_in, 8);
 RKNPU_ASSERT_SIZE(rknpu_submit_stats, 320);
+
+/* ---- ROUND: one request for the jobs of a round --------------------------- */
+/*
+ * In: rknpu_round_in, then count rknpu_round_job. Out: rknpu_round_out. Each
+ * job is a SUBMIT as IOCTL_RKNPU_SUBMIT takes it (flags, clean list and all)
+ * and, with RKNPU_ROUND_WAIT, a WAIT whose seqno the driver fills in. The
+ * jobs are submitted in order. The first refused one ends the list:
+ * out.count says how many were submitted, res[count].submit_status why the
+ * next was not. The request itself fails only when the list is malformed. A
+ * driver without it answers STATUS_INVALID_DEVICE_REQUEST and the caller
+ * goes on with SUBMIT and WAIT.
+ */
+#define RKNPU_ROUND_MAX         4
+#define RKNPU_ROUND_WAIT        0x00000001u /* wait for every submitted job before returning */
+
+typedef struct rknpu_round_job {
+    rknpu_submit_m7_in submit;
+    rknpu_wait_m7_in wait;              /* base.seqno is ignored */
+} rknpu_round_job;
+
+typedef struct rknpu_round_in {
+    unsigned int count;                 /* 1..RKNPU_ROUND_MAX */
+    unsigned int flags;                 /* RKNPU_ROUND_* */
+} rknpu_round_in;
+
+typedef struct rknpu_round_res {
+    unsigned int submit_status;         /* NTSTATUS of this job's SUBMIT */
+    unsigned int wait_status;           /* NTSTATUS of its WAIT; 0 without RKNPU_ROUND_WAIT */
+    rknpu_submit_out submit;
+    rknpu_wait_out wait;
+} rknpu_round_res;
+
+typedef struct rknpu_round_out {
+    unsigned int count;                 /* jobs submitted */
+    unsigned int reserved;
+    rknpu_round_res res[RKNPU_ROUND_MAX];
+} rknpu_round_out;
+
+#define IOCTL_RKNPU_ROUND       CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_ROUND, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 #endif /* RKNPU_IOCTL_H */

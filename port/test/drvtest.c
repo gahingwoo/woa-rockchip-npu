@@ -1196,6 +1196,65 @@ static void c_late_dpc_killed(void)
 }
 
 /* asleep with a job on the core, and with nothing on it */
+/* ROUND: every core's job in one request, with the WAITs; then a list whose
+ * second job is refused, and SUBMIT and WAIT as before after both. */
+static void c_round(void)
+{
+    static union {
+        struct { rknpu_round_in h; rknpu_round_job job[RKNPU_ROUND_MAX]; } in;
+        rknpu_round_out out;
+    } u;
+    PNPU_BO bo;
+    ULONG n, cores;
+
+    two_programs();
+    cores = ctx->Soc->Cores;
+    bo = NpuMmuOwnerLocked(ctx, ba.dma_address);
+    memset(&u, 0, sizeof(u));
+    u.in.h.count = cores;
+    u.in.h.flags = RKNPU_ROUND_WAIT;
+    for (n = 0; n < cores; n++) {
+        u.in.job[n].submit.base.core = n;
+        u.in.job[n].submit.base.flags = RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_NO_CRUMBS;
+        u.in.job[n].submit.base.task_count = 1;
+        u.in.job[n].submit.base.tasks[0].regcmd = ba.dma_address;
+        u.in.job[n].submit.base.tasks[0].regcmd_count = 2;
+        u.in.job[n].wait.base.timeout_ms = 1000;
+        hw[n].next = J_ENDS;
+        hw[n].next_buf = bo ? bo->Mdl->Pfn[0] << 12 : 0;
+    }
+    CHECK(NT_SUCCESS(call(fa, IOCTL_RKNPU_ROUND, &u, sizeof(u.in), &u, sizeof(u.out))), "ROUND");
+    CHECK(u.out.count == cores, "ROUND submitted %u of %u", u.out.count, cores);
+    for (n = 0; n < cores; n++)
+        CHECK(u.out.res[n].submit_status == 0 && u.out.res[n].wait_status == 0 && u.out.res[n].submit.core == n &&
+              u.out.res[n].wait.result == RKNPU_JOB_DONE && u.out.res[n].wait.seqno == u.out.res[n].submit.seqno,
+              "ROUND: core %u's job", n);
+
+    memset(&u, 0, sizeof(u));
+    u.in.h.count = 2;
+    u.in.h.flags = RKNPU_ROUND_WAIT;
+    u.in.job[0].submit.base.core = 0;
+    u.in.job[0].submit.base.flags = RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_NO_CRUMBS;
+    u.in.job[0].submit.base.task_count = 1;
+    u.in.job[0].submit.base.tasks[0].regcmd = ba.dma_address;
+    u.in.job[0].submit.base.tasks[0].regcmd_count = 2;
+    u.in.job[0].wait.base.timeout_ms = 1000;
+    u.in.job[1].submit.base.core = 1;
+    u.in.job[1].submit.base.flags = RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_NO_CRUMBS;
+    u.in.job[1].submit.base.task_count = 0;     /* refused */
+    CHECK(NT_SUCCESS(call(fa, IOCTL_RKNPU_ROUND, &u, sizeof(u.in), &u, sizeof(u.out))), "ROUND with a refused job");
+    CHECK(u.out.count == 1 && u.out.res[0].wait.result == RKNPU_JOB_DONE && !NT_SUCCESS((NTSTATUS)u.out.res[1].submit_status),
+          "ROUND: the job before a refused one runs, the refused one says why");
+
+    memset(&u, 0, sizeof(u));
+    u.in.h.count = RKNPU_ROUND_MAX + 1;
+    CHECK(!NT_SUCCESS(call(fa, IOCTL_RKNPU_ROUND, &u, sizeof(u.in), &u, sizeof(u.out))), "ROUND takes no longer list");
+    for (n = 0; n < cores; n++)
+        one_good(fa, n, &ba);
+    close_file(fa);
+    close_file(fb);
+}
+
 static void c_sleep(void)
 {
     unsigned long long seq;
@@ -1468,6 +1527,7 @@ int main(int argc, char **argv)
         { "a DPC that is late, then WAIT", c_late_dpc_wait },
         { "a DPC that is late, then killed", c_late_dpc_killed },
         { "sleep", c_sleep },
+        { "round", c_round },
         { "disabled and enabled in a job", c_disabled_in_a_job },
         { "a WAIT that looks before it sleeps", c_wait_spin },
 #ifdef RKNPU_MCDM
