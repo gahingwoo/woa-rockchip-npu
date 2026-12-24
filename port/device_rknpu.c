@@ -178,7 +178,7 @@ struct charsiu_device {
 	unsigned long deferred, defer_full, cleaned_by_submit, prepped_by_wait, uc_ops;
 	unsigned long long uc_us;
 	/* the IOCTLs' wall time and what the driver says of it */
-	unsigned long sub_n, wait_n, wait_slept, wait_timed;
+	unsigned long sub_n, wait_n, wait_slept, wait_timed, wait_spun;
 	unsigned long long sub_wall_us, sub_drv_us, wait_wall_us, irq_dpc_us, dpc_wake_us, late_us;
 	/* CHARSIU_RKNPU_ASYNC: the SUBMIT thread and its one request */
 	int async, a_stop, a_r, a_err;
@@ -291,6 +291,10 @@ static int wait_once(struct charsiu_device *dev, unsigned ms, unsigned flags,
 			} else {
 				dev->late_us += o->dpc_wake_us;
 			}
+			/* rknpu.sys with its WaitSpinUs device parameter: the job ended
+			 * while the driver looked for its end, with no sleep */
+			if (o->m7_flags & RKNPU_WAIT_OUT_SPUN)
+				dev->wait_spun++;
 		}
 	}
 	return r;
@@ -692,7 +696,7 @@ void charsiu_close(struct charsiu_device *dev)
 			"%lu WAITs %.1f us avg, irq to dpc %.1f us, dpc to waiter %.1f us over %lu "
 			"that slept, %lu came after the dpc by %.1f us avg; %lu FINIs deferred "
 			"(%lu by SUBMIT, %lu list full), %lu PREPs by WAIT, %lu done here in %.1f ms; "
-			"%lu asynchronous SUBMITs\n",
+			"%lu asynchronous SUBMITs; %lu WAITs ended in the driver's look (WaitSpinUs)\n",
 			dev->index, dev->sub_n, dev->sub_n ? (double)dev->sub_wall_us / dev->sub_n : 0.0,
 			dev->sub_n ? (double)dev->sub_drv_us / dev->sub_n : 0.0,
 			dev->wait_n, dev->wait_n ? (double)dev->wait_wall_us / dev->wait_n : 0.0,
@@ -702,7 +706,7 @@ void charsiu_close(struct charsiu_device *dev)
 			dev->wait_timed > dev->wait_slept ?
 				(double)dev->late_us / (dev->wait_timed - dev->wait_slept) : 0.0,
 			dev->deferred, dev->cleaned_by_submit, dev->defer_full, dev->prepped_by_wait,
-			dev->uc_ops, dev->uc_us / 1e3, dev->async_n);
+			dev->uc_ops, dev->uc_us / 1e3, dev->async_n, dev->wait_spun);
 	if (dev->index == 0 && env_long("CHARSIU_RKNPU_STATS", 0)) {
 		rknpu_info info;
 		unsigned got = 0;
