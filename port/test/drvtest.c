@@ -1346,6 +1346,74 @@ static void c_reset_asleep(void)
     close_file(fa);
     close_file(fb);
 }
+
+/* dxgkrnl's engine reset of one core: the job stopped where it is, then the
+ * core's reset, as command.c does it */
+static void dxg_cut(ULONG core)
+{
+    BOOLEAN was;
+
+    NpuIntLock(&ctx->Core[core]);
+    was = NpuMcdmJobStopLocked(ctx, core);
+    NpuIntUnlock(&ctx->Core[core]);
+    CHECK(was, "core %u had no job to stop", core);
+    CHECK(NT_SUCCESS(NpuMcdmResetCore(ctx, core)), "core %u: its reset failed", core);
+}
+
+static void dxg_all_done(const char *when)
+{
+    ULONG n;
+
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(!ctx->Core[n].Job.InFlight && ctx->Core[n].Job.Result == RKNPU_JOB_DONE,
+              "%s: core %u's job is %u", when, n, ctx->Core[n].Job.Result);
+}
+
+/*
+ * The jobs of a round, one a core, started as the cores' queues start them:
+ * a round in one D3DKMTRender (CHARSIU_MCDM_ROUND) leaves every core a
+ * submission of its own, so this is what the driver's core code sees of it.
+ * One job is cut off in the middle and its core reset while the other two
+ * end; the next round runs on all three; then all three are cut off at
+ * once, as when the device is reset in the middle of a round, and every
+ * core takes a job again. No job may start on what a stopped one left, with
+ * the IOMMU off, or reach a freed page: stop() counts those.
+ */
+static void c_round_cut(void)
+{
+    ULONG n;
+
+    two_programs();
+    /* paging on, on every core: the render does that before a job is queued */
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        one_good(fa, n, &ba);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job of the round", n);
+    run_us(40);
+    dxg_cut(1);
+    run_us(1000);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(!ctx->Core[n].Job.InFlight &&
+              ctx->Core[n].Job.Result == (n == 1 ? RKNPU_JOB_TIMEOUT : RKNPU_JOB_DONE),
+              "one job cut off: core %u's job is %u", n, ctx->Core[n].Job.Result);
+
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job of the next round", n);
+    run_us(1000);
+    dxg_all_done("the round after a cut");
+
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job", n);
+    run_us(40);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        dxg_cut(n);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job after the device's reset", n);
+    run_us(1000);
+    dxg_all_done("the round after the device's reset");
+    close_file(fa);
+    close_file(fb);
+}
 #endif
 
 /* ---- anything, in any order ------------------------------------------------ */
@@ -1472,6 +1540,7 @@ int main(int argc, char **argv)
         { "a WAIT that looks before it sleeps", c_wait_spin },
 #ifdef RKNPU_MCDM
         { "a reset while asleep", c_reset_asleep },
+        { "a round's jobs, one cut off, then all of them", c_round_cut },
 #endif
         { "random steps", c_random },
     };
