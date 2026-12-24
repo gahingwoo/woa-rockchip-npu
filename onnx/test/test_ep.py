@@ -147,6 +147,56 @@ def group_exact():
     check("no rows, shape", got.shape == (1, 0, 32))
 
 
+def conv_integer(x, w, zx, zw, attrs=None, free_dims=True):
+    """-> (model, feeds, expected) of a 1 x 1 ConvInteger; x is NCHW, w is M x C x 1 x 1"""
+    consts, names = {"W": w}, ["X", "W", "", ""]
+    dims = ["n", x.shape[1], "h", "w"] if free_dims else x.shape
+    if zx is not None:
+        names[2], consts["zx"] = "zx", zx
+    if zw is not None:
+        names[3], consts["zw"] = "zw", zw
+    while names[-1] == "":
+        names.pop()
+    out = helper.make_tensor_value_info("Y", TensorProto.INT32, None)
+    m = model([helper.make_node("ConvInteger", names, ["Y"], **(attrs or {}))],
+              [helper.make_tensor_value_info("X", onnx_type(x), dims)], [out], consts)
+    wide = x.astype(np.int64) - (0 if zx is None else zx.astype(np.int64))
+    b = w[:, :, 0, 0].astype(np.int64) - (0 if zw is None else zw.astype(np.int64).reshape(-1, 1))
+    want = np.einsum("nchw,mc->nmhw", wide, b)
+    return m, {"X": x}, want.astype(np.int32)
+
+
+def group_conv1x1():
+    n = 0
+    for tx in (np.uint8, np.int8):
+        for tw in (np.uint8, np.int8):
+            for shape, chans in (((1, 32, 1, 1), 32), ((1, 64, 7, 5), 48), ((3, 24, 9, 11), 130),
+                                 ((2, 1, 4, 4), 3), ((1, 300, 13, 13), 1)):
+                x, w = codes(tx, shape), codes(tw, (chans, shape[1], 1, 1))
+                for zx, zw in ((None, None), (codes(tx, ()), codes(tw, ())), (codes(tx, (1,)), None)):
+                    attrs = ({}, {"kernel_shape": [1, 1], "strides": [1, 1], "pads": [0, 0, 0, 0],
+                                  "dilations": [1, 1], "group": 1}, {"auto_pad": "VALID"})[n % 3]
+                    exact(f"conv {tx.__name__} {shape} x {tw.__name__} {chans}, zero points "
+                          f"{None if zx is None else zx.shape} {None if zw is None else zw.shape}",
+                          *conv_integer(x, w, zx, zw, attrs, free_dims=n % 2 == 0),
+                          cores=1 + n % 3, verify="off", min_weights=0)
+                    n += 1
+    s = stats()
+    check("every 1 x 1 convolution on the NPU", s["nodes"] == n and s["npu"] == n and not s["fallback"], s)
+    # the rest of ConvInteger stays with the CPU provider, and still answers
+    x = codes(np.uint8, (1, 8, 6, 6))
+    for name, w, attrs in (("3 x 3", codes(np.int8, (8, 8, 3, 3)), {}),
+                           ("stride 2", codes(np.int8, (8, 8, 1, 1)), {"strides": [2, 2]}),
+                           ("padded", codes(np.int8, (8, 8, 1, 1)), {"pads": [1, 1, 1, 1]}),
+                           ("group 2", codes(np.int8, (8, 4, 1, 1)), {"group": 2})):
+        m = model([helper.make_node("ConvInteger", ["X", "W"], ["Y"], **attrs)],
+                  [helper.make_tensor_value_info("X", TensorProto.UINT8, x.shape)],
+                  [helper.make_tensor_value_info("Y", TensorProto.INT32, None)], {"W": w})
+        got = session(m, True, min_weights=0, min_macs=0).run(None, {"X": x})[0]
+        check(f"conv {name} left alone", np.array_equal(got, session(m, False).run(None, {"X": x})[0]))
+    check("none of them taken", stats()["nodes"] == n, stats())
+
+
 def group_left_alone():
     a, b = codes(np.uint8, (6, 64)), codes(np.int8, (64, 96))
     # one zero point a row
@@ -330,6 +380,7 @@ def group_bench():
 SIM = {"RKNPU_FAKE_SOC": "3588", "RKNPU_FAKE_REPORT": "1"}
 GROUPS = {
     "exact": SIM,
+    "conv1x1": SIM,
     "left_alone": SIM,
     "network": SIM,
     "policy": SIM,
@@ -351,7 +402,7 @@ if __name__ == "__main__":
     if "--no-npu" in sys.argv:
         names = ["no_npu"]
     elif "--board" in sys.argv:
-        names = ["exact", "left_alone", "network", "policy"]
+        names = ["exact", "conv1x1", "left_alone", "network", "policy"]
     elif "--bench" in sys.argv:
         names = ["bench"]
     else:

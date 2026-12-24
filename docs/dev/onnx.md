@@ -62,6 +62,11 @@ writes and many Hugging Face repositories carry as `model_quantized.onnx` or
 
 ## What it does
 
+It also takes `ConvInteger` with a 1 x 1 kernel, stride 1, no padding,
+dilation 1, group 1 and constant int8 or uint8 weights (`onnx/conv1x1.h`):
+the same product, by the same size rule. Compiled only so far, not yet run in
+ONNX Runtime; any other convolution stays on the CPU.
+
 It takes one operator, `MatMulInteger`, with constant int8 or uint8 weights
 (K up to 65536; one zero point for A, one or one a column for B). Everything
 else stays with ONNX Runtime's CPU provider. The NPU returns its raw int32
