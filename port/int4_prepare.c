@@ -90,7 +90,7 @@ int __wrap_llama_load(struct llama_model *m, const char *path);
 #define CAL_FIXED       (600 * MB)
 #define SMALL_BOARD     (4608 * MB)     /* 4 GB and what firmware leaves of it */
 #define INT8_BYTES      1.2
-#define INT8_FIXED      (512 * MB)
+#define INT8_FIXED      (768 * MB)      /* KV at 2048 tokens, buffers, and its margin */
 
 static uint64_t mem_free(void)
 {
