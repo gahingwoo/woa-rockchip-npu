@@ -16,7 +16,8 @@
  * The grid covers what charsiu's RK3588 backend (src/npu3588.c) and its
  * board tools (tools/rk3588_gemm_test.c) ask the emitter for: Mesa's int8
  * control, the int32 accumulator with and without input slack, streamed
- * weights, data and weight reuse, int4 with int16 and int32 out, and fp16.
+ * weights, data and weight reuse, int4 with int16 and int32 out, int4 as a
+ * model's rounds run it (slack, streamed, reuse), and fp16.
  * A shape the emitter refuses (it returns 0) is skipped.
  *
  * Addresses are found, not assumed, as m3gen does for the RK3576: each of
@@ -62,9 +63,10 @@ static const unsigned int g_k[] = { 32, 64, 128, 256, 512, 1024 };
 static const unsigned int g_n[] = { 32, 64, 128, 256, 1024 };
 #define NA(a) (sizeof(a) / sizeof((a)[0]))
 
-enum { M_CTRL, M_I32, M_I32S, M_STREAM, M_REUSE, M_W4, M_W4O32, M_F16, M_NMODES };
+enum { M_CTRL, M_I32, M_I32S, M_STREAM, M_REUSE, M_W4, M_W4O32, M_F16, M_W4S, M_W4R, M_NMODES };
 static const char *const mode_name[M_NMODES] = {
     "int8 control", "int32", "int32 slack", "int32 streamed", "int32 reuse", "int4", "int4 int32 out", "fp16",
+    "int4 streamed", "int4 streamed reuse",
 };
 
 /* the n-th job of the grid into *mm; 0 past the end */
@@ -95,6 +97,11 @@ static int grid(unsigned int at, struct rk3588_mm *mm, unsigned int *mode)
     case M_W4:      mm->out_i32 = 1; mm->w4 = 1; break;
     case M_W4O32:   mm->out_i32 = 1; mm->w4 = 1; mm->w4_out32 = 1; break;
     case M_F16:     mm->f16 = 1; break;
+    /* int4 as the backend asks for it in a model (npu3588.c: slack and
+     * stream with every int4 round, the reuse bits on a task after the first) */
+    case M_W4S:     mm->out_i32 = 1; mm->in_slack = 1; mm->stream = 1; mm->w4 = 1; break;
+    case M_W4R:     mm->out_i32 = 1; mm->in_slack = 1; mm->stream = 1; mm->w4 = 1;
+                    mm->data_reuse = 1; mm->weight_reuse = 1; break;
     }
     *mode = m;
     return 1;
