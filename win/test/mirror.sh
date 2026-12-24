@@ -79,6 +79,12 @@ get "$NO" "$NO" smollm2-135m-q4 && fail "no source succeeded"
 has "no model source can be reached" "no source"
 echo "ok  Hugging Face first, ModelScope when it does not answer, not on a 404, both gone said at once"
 
+# another file under the list's name is not taken for the list's
+KEEP=1; head -c 2000000 "$T/www/$F" > "$M/$F"
+get "$U/hf" "$U/ms" smollm2-135m-q4 && fail "another file with the list's name was taken for it"
+has "charsiu rm -f $F" "another file with the list's name"
+[ "$(wc -c < "$M/$F")" = 2000000 ] || fail "another file with the list's name was changed"
+rm -f "$M/$F"
 KEEP=1; rm -rf "$M"; mkdir -p "$M"; head -c 1200000 "$T/www/$F" > "$M/$F.part"
 get "$NO" "$U/ms" smollm2-135m-q4 || fail "resume from ModelScope"
 same "$F" || fail "resume from ModelScope: the bytes"
