@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      calibrate_url:
+        description: 'a gguf to calibrate and ask on Windows on Arm as well (its time and memory)'
+        default: ''
 
 permissions:
   contents: read
@@ -170,6 +174,21 @@ jobs:
           # from the same charsiu commit, with charsiu's own rocket device.c
           make -C port linux-ref CC=gcc
           file port/build/linux/*
+      - name: A step table made on Linux, for the Windows one to match
+        run: |
+          set -eux
+          # by the pinned charsiu, not the published table: that one is as old
+          # as the charsiu that made it
+          m=SmolLM2-135M-Instruct-Q4_0.gguf
+          curl -fsSL --retry 3 -o "$m" "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/$m"
+          echo "bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03  $m" | sha256sum -c -
+          make -C external/charsiu build/charsiu_calibrate
+          external/charsiu/build/charsiu_calibrate "$m" -o "$PWD/$m.aclip" 2>&1 | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: step-table-linux
+          path: SmolLM2-135M-Instruct-Q4_0.gguf.aclip
+          if-no-files-found: error
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
@@ -237,7 +256,8 @@ jobs:
           sh win/mkpkg.sh port/build/win "$RUNNER_TEMP/pkg"
           unzip -l "$RUNNER_TEMP/pkg/charsiu-windows-arm64.zip"
           # the package must be what the installer looks for
-          for f in charsiu.ps1 charsiu-install.ps1 charsiu_run.exe charsiu_serve.exe charsiu_check.exe zoo.txt aclip.txt bin/charsiu.cmd config.ini VERSION; do
+          # (mkpkg.sh has checked it for everything charsiu.ps1 uses)
+          for f in charsiu.ps1 charsiu-install.ps1 charsiu_run.exe charsiu_serve.exe charsiu_check.exe charsiu_calibrate.exe zoo.txt aclip.txt bin/charsiu.cmd config.ini VERSION; do
             unzip -l "$RUNNER_TEMP/pkg/charsiu-windows-arm64.zip" | grep -q " $f\$" || { echo "no $f in the package"; exit 1; }
           done
       - name: Upload the package
@@ -248,6 +268,43 @@ jobs:
             ${{ runner.temp }}/pkg/charsiu-windows-arm64.zip
             ${{ runner.temp }}/pkg/charsiu-windows-arm64.zip.sha256
           if-no-files-found: error
+
+  windows-arm:
+    name: The package on Windows on Arm (its own step table, int4, the CPU)
+    needs: charsiu
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    env:
+      MODEL_SHA256: 'bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03'
+      CALIBRATE_URL: ${{ inputs.calibrate_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: charsiu-windows-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: step-table-linux
+      - name: A small model
+        shell: pwsh
+        run: |
+          $m = 'SmolLM2-135M-Instruct-Q4_0.gguf'
+          curl.exe -fsSL --retry 3 -o $m "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/$m"
+          if ((Get-FileHash $m).Hash -ne $env:MODEL_SHA256) { throw "sha256 of $m" }
+          Expand-Archive charsiu-windows-arm64.zip -DestinationPath 'pkg dir'
+      - name: Table, int4, stop, CPU (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          & .\port\test\calibrate.ps1 -Package 'pkg dir' -Model SmolLM2-135M-Instruct-Q4_0.gguf -Table SmolLM2-135M-Instruct-Q4_0.gguf.aclip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: The model asked for
+        if: env.CALIBRATE_URL != ''
+        shell: powershell
+        run: |
+          $m = [IO.Path]::GetFileName(([Uri]$env:CALIBRATE_URL).AbsolutePath)
+          curl.exe -fsSL --retry 3 -o $m $env:CALIBRATE_URL
+          & .\port\test\calibrate.ps1 -Package 'pkg dir' -Model $m -Quick -Want Paris
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   frontdoor:
     name: charsiu's Windows front door and installer (pwsh on Linux)
@@ -299,6 +356,8 @@ jobs:
             curl -fsSL -o "$m.aclip" https://github.com/gahingwoo/charsiu/releases/download/aclip-1/SmolLM2-135M-Instruct-Q4_0.gguf.aclip
           fi
           [ "$(head -c 8 "$m.aclip")" = CSACLIP2 ]
+      - name: No int4 without a step table (int4_prepare.c, on Linux)
+        run: make -C port int4-check MODEL="$RUNNER_TEMP/model/SmolLM2-135M-Instruct-Q4_0.gguf"
       - name: The front door
         run: sh win/test/frontdoor.sh external/charsiu/build "$RUNNER_TEMP/model/SmolLM2-135M-Instruct-Q4_0.gguf"
       - name: The same logits through the device layer as from charsiu's own simulator, int8 and int4

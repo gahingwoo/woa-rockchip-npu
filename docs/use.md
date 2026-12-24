@@ -28,6 +28,14 @@ From the [latest woa-rockchip release](https://github.com/gahingwoo/woa-rockchip
 
 On the RK3588 a model with its step table runs with 4-bit weights, which is faster; without the table, or with `weights = int8` under `[npu]` in `config.ini`, with 8-bit weights. charsiu says which in one line.
 
+On the RK3576 a model without a step table runs with 8-bit weights, or on the
+CPU when they do not fit in memory; both are slower, and charsiu says which.
+Most models `charsiu pull` lists come with their table, so prefer one of
+those. For another model charsiu can make the table, once, in several minutes
+(about 9 for a 1.7B model): it does so by itself on a board with more than
+4 GB of memory, and with 4 GB when `aclip_selfcal = yes` is under `[npu]` in
+`config.ini`. Stop charsiu to cancel it.
+
 `charsiu --help` lists the rest. Models are in `%LOCALAPPDATA%\charsiu\models`.
 Beside each one charsiu keeps a second file that makes the next start fast:
 Llama 3.2 1B takes 2.6 GB in all.
@@ -57,6 +65,7 @@ the NPU; a second `charsiu` waits.
 | charsiu says there is no device | Firmware setup: set *NPU (experimental)* to Enabled |
 | no driver | Install the driver package and restart |
 | no model source can be reached | Check the network. A model file you already have works too: `charsiu run <file.gguf>` |
+| "this model runs on the CPU" | Not enough free memory for the NPU: close other programs and start again, or take a model `charsiu pull` lists |
 | no access | Restart once after installing the tools |
 | About 3 tokens a second | The CPU is doing the work: `charsiu doctor` says why |
 | Fast at first, then slower | Heat: fit a fan |

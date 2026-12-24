@@ -276,10 +276,11 @@ function Test-Admin {
 # "NPU (experimental)" is off in setup), present with a problem (no driver, or
 # the driver failed), or started.
 function Get-NpuDevice {
-    $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Id = ''; Sddl = ''; Mcdm = $false }
+    $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Known = $false; Id = ''; Sddl = ''; Mcdm = $false }
     try {
         $d = Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1
     } catch { return $r }
+    $r.Known = $true
     if (-not $d) { return $r }
     $r.Present = $true
     $r.Id = [string]$d.DeviceID
@@ -332,12 +333,39 @@ function Set-RunEnvironment([string]$Model = '') {
     $ks = Get-Ini 'npu' 'kslice'; if (-not $ks) { $ks = '1024' }
     $mx = Get-Ini 'npu' 'maxn'; if (-not $mx) { $mx = '262144' }
     $co = Get-Ini 'npu' 'coef_elems'; if (-not $co) { $co = '65536' }
+    # WITH THE NPU OFF, NONE OF ITS SETTINGS. charsiu honours the int4 ones on
+    # the CPU too and imitates the NPU there, at a fraction of the CPU's own
+    # speed: under 1 token a second for Qwen2.5-1.5B on a TaishanPi 3M, with
+    # CHARSIU_NPU=0 in the environment and the rest set here (2026-12-24).
+    # The same for a board whose NPU has no driver, as charsiu's front door
+    # does it on Linux.
+    $dev = $null
+    if ($env:CHARSIU_NPU -eq '0') { $npu = 'no' }
+    elseif (Test-Yes $npu) {
+        $dev = Get-NpuDevice
+        if (-not $env:CHARSIU_NPU -and $dev.Known -and -not $dev.Started) { $npu = 'no'; Set-EnvDefault CHARSIU_NPU 0 }
+    }
     if (Test-Yes $npu) {
         Set-EnvDefault CHARSIU_NPU 1
         Set-EnvDefault CHARSIU_NPU_QUANT 1
-        $is3588 = (Get-NpuDevice).Id -like 'ACPI\RKCP3588\*'
+        # the int4 step tables charsiu makes itself (int4_prepare.c): for this
+        # user, beside the models folder
+        Set-EnvDefault CHARSIU_ACLIP_DIR (Get-AclipDir)
+        $cal = Get-Ini 'npu' 'aclip_selfcal'
+        if ($cal) { Set-EnvDefault CHARSIU_ACLIP_SELFCAL $(if (Test-Yes $cal) { '1' } else { '0' }) }
+        if (Test-Yes (Get-Ini 'npu' 'plain_int4')) { Set-EnvDefault CHARSIU_NPU_W4_ACLIP 0 }
+        $is3588 = $dev.Id -like 'ACPI\RKCP3588\*'
         if (-not $is3588) {
-            Set-EnvDefault CHARSIU_NPU_W4V 1
+            $w = "$(Get-Ini 'npu' 'weights')".Trim().ToLowerInvariant()
+            if ($w -eq 'int8') {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Say 'rk3576: int8 weights, because [npu] weights = int8'
+            } else {
+                Set-EnvDefault CHARSIU_NPU_W4V 1
+                # int4 needs the model's step table: the published one, if
+                # there is one, before charsiu makes its own in minutes
+                if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
+            }
         } elseif (-not ((Test-Path Env:CHARSIU_NPU3588_W4) -or (Test-Path Env:CHARSIU_NPU_W4V))) {
             # RK3588: charsiu chooses the weights as it does on Linux when the
             # model's step table (MODEL.gguf.aclip, which `charsiu pull`
@@ -757,31 +785,99 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
 #   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
 $AclipUrl = if ($env:CHARSIU_ACLIP_URL) { $env:CHARSIU_ACLIP_URL.TrimEnd('/') } else { 'https://github.com/gahingwoo/charsiu/releases/download/aclip-1' }
 
-function Get-Aclip([string]$Base) {
+# The sha256 of each table of release aclip-1, so that a copy from anywhere
+# is that table or is not used. CHARSIU_ACLIP_URL may name several places, with
+# a space between them; they are tried in order.
+$AclipSha = @'
+gemma-3-1b-it-Q4_0.gguf.aclip|d65e0379ac72fdbd8fbc1291a8853ce89ebba6a667e8590b5994c7744d0092a2
+gemma-3-270m-it-Q8_0.gguf.aclip|2b2eacb7443bcba2b705ff54812e43049c1ece5d33aa06bb1e7a655a32c83d60
+gemma-3-4b-it-Q4_0.gguf.aclip|6858e603f12520c934ce633aa3cdf7c98b3848b025693b45fd7f9f915c7370c6
+gemma-4-E2B-it-Q4_0.gguf.aclip|4bf3e7f0ae2256ddb0d88e4f133d794570a9e9c088098e3776b5d545a323573c
+Llama-3.2-1B-Instruct-Q4_0.gguf.aclip|47cbe36f27b95d82fb74af75cbb2bd190f204497e90da78fdf68dc06f1b86509
+Llama-3.2-1B-Instruct-Q4_1.gguf.aclip|782f2a88051a69bf1dbdb9bb330ef75dd03cc3d92a1b2b1ed91f800e7fe335aa
+Llama-3.2-1B-Instruct-Q8_0.gguf.aclip|9e4bc5d7e0581609b3b27039f1604bad7d5221eff77ab9b8ce1f395b06b4a88e
+Llama-3.2-3B-Instruct-Q4_0.gguf.aclip|c58d01a18075a2f8b38cb80e3ef18dcfa169d6f07e887b0dde8403a232a85312
+Phi-3.5-mini-instruct-Q4_0.gguf.aclip|cdf3566e001b5cc3b24c2c233650f5625c3fb5bd07d1c65841b817375f2e9e0b
+Qwen2.5-1.5B-Instruct-Q4_0.gguf.aclip|aeb56f45543bb70a1858e61f56f1f27bd5752f8d7571eb4d71615287bb23baa9
+Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf.aclip|fa2dc74db0f57d0d1984161dbdd31a192659d5a26df17d1872d89b7be454075e
+Qwen3-0.6B-Q4_0.gguf.aclip|e8b77ec430a4ef9b691d86f0a123f2d4be187909a17915dd069dce403879b353
+Qwen3-0.6B-Q8_0.gguf.aclip|4b7ef7c9abcf109459ae4b971f2c05160811feee41e17ab58ca8d9fd7bedf0ee
+Qwen3-1.7B-Q4_0.gguf.aclip|1e25b1648d22ebca497b1eab4d65109da3a18e59f939e45ce0e8b9e95135dcdb
+Qwen3-1.7B-Q8_0.gguf.aclip|23787be0ef9cd08255ca787729f1e26761e3466bb936bea59652784af91a28a2
+Qwen3-4B-Instruct-2507-Q4_0.gguf.aclip|8f1a95a0225ce969df89ca251f379dde14ecd71789b37febbf3f4d946b5bb26a
+SmolLM2-1.7B-Instruct-Q4_0.gguf.aclip|80eb41c37a8b2d18d94ddfe47ab2041cf07943dde71a6adc5e6361be5485490f
+SmolLM2-135M-Instruct-Q4_0.gguf.aclip|52a055ab73d91cda06cf5a12360390e9d916836f6dee9e903d69b640bd38296a
+SmolLM2-135M-Instruct-Q8_0.gguf.aclip|fcdfcc6e26d99dc5befca693c52fd69e4bfdca24f453e658f79db5df9c9177c5
+SmolLM2-360M-Instruct-Q4_0.gguf.aclip|bfd3b69590d5bb4d71a77bf15caa4405ce757c8b4e23188ec8fb84b7c225a8dc
+SmolLM3-3B-Q4_0.gguf.aclip|094a40e829b918a837199a22cfefe23bf034fff009c00e06ba894c85c8b6d6e4
+SmolVLM-256M-Instruct-Q8_0.gguf.aclip|3cb0de69ee6eb750f710d31755eacbdfbd159b3825f52468174fd3a1821d8ef9
+SmolVLM-500M-Instruct-Q8_0.gguf.aclip|c30875b03b925f8641ade2229c76f0d559b8210404a3b52fd5108abf4198f798
+tinyllama-1.1b-chat-v1.0.Q4_0.gguf.aclip|6fd58055155b48ea6d7a1c8b43678dad1d0fbd6102c1d4f8c5661cc896eb92f1
+'@
+
+function Get-AclipSha([string]$Base) {
+    foreach ($l in $AclipSha -split "`r?`n") {
+        $c = $l.Split('|')
+        if ($c.Count -eq 2 -and $c[0] -eq "$Base.aclip") { return $c[1] }
+    }
+    return ''
+}
+
+function Test-Published([string]$Base) {
     $list = Join-Path $Here 'aclip.txt'
-    if (-not (Test-Path -LiteralPath $list)) { return }
+    if (-not (Test-Path -LiteralPath $list)) { return $false }
     $names = @([IO.File]::ReadAllLines($list) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
-    if ($names -notcontains $Base) { return }
-    $a = Join-Path $Models "$Base.aclip"
-    if (-not (Test-Path -LiteralPath (Join-Path $Models $Base))) { return }
+    return ($names -contains $Base)
+}
+
+function Get-AclipDir { return (Join-Path $CharsiuHome 'aclip') }
+
+# Before a run on the RK3576: the published table for a model that has none
+# beside it and none of its own, wherever the model file came from.
+function Get-RunTable([string]$Model) {
+    $base = [IO.Path]::GetFileName($Model)
+    if (Test-Path -LiteralPath "$Model.aclip") { return }
+    if (@(Get-ChildItem -Path (Join-Path $env:CHARSIU_ACLIP_DIR '*') -Filter "$base.*.aclip" -File -ErrorAction SilentlyContinue).Count) { return }
+    $dir = Split-Path -Parent ([IO.Path]::GetFullPath($Model))
+    if (-not (Test-Published $base) -or -not (Test-DirWritable $dir)) { return }
+    Get-Aclip $base $dir 60
+}
+
+function Get-Aclip([string]$Base, [string]$Dir = $Models, [int]$Seconds = 300) {
+    if (-not (Test-Published $Base)) { return }
+    $a = Join-Path $Dir "$Base.aclip"
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir $Base))) { return }
     if (Test-Path -LiteralPath $a) { return }
     $curl = Get-Curl
     if (-not $curl) { return }
     $part = "$a.part"
-    $rc = (Invoke-Captured $curl @('-fsSL', '--connect-timeout', '15', '--max-time', '300', '-o', $part, "$AclipUrl/$Base.aclip")).Code
+    $want = Get-AclipSha $Base
     $ok = $false
-    if ($rc -eq 0 -and (Test-Path -LiteralPath $part)) {
-        $head = New-Object byte[] 8
-        $fs = [IO.File]::OpenRead($part)
-        try { $n = $fs.Read($head, 0, 8) } finally { $fs.Close() }
-        $ok = ($n -eq 8 -and [Text.Encoding]::ASCII.GetString($head) -eq 'CSACLIP2')
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    foreach ($from in @("$AclipUrl".Split(' ') | Where-Object { $_ })) {
+        for ($try = 1; $try -le 3 -and -not $ok; $try++) {
+            $left = [int]($until - [DateTime]::UtcNow).TotalSeconds
+            if ($left -lt 5) { break }
+            $rc = (Invoke-Captured $curl @('-fsSL', '--connect-timeout', '10', '--speed-limit', '1024', '--speed-time', '15', '--max-time', "$left", '-o', $part, "$($from.TrimEnd('/'))/$Base.aclip")).Code
+            if ($rc -eq 22) { break }                       # it answers, and has no such file
+            if ($rc -ne 0 -or -not (Test-Path -LiteralPath $part)) { continue }
+            $head = New-Object byte[] 8
+            $fs = [IO.File]::OpenRead($part)
+            try { $n = $fs.Read($head, 0, 8) } finally { $fs.Close() }
+            $ok = ($n -eq 8 -and [Text.Encoding]::ASCII.GetString($head) -eq 'CSACLIP2')
+            if ($ok -and $want -and (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant() -ne $want) {
+                Warn "$Base.aclip from $from is not the published step table (sha256); not used"
+                $ok = $false; break
+            }
+        }
+        if ($ok) { break }
     }
     if ($ok) {
         Move-Item -LiteralPath $part -Destination $a -Force
         Say "and its int4 step table: $a"
     } else {
         if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
-        Warn "no int4 step table came down for $Base; it runs without one (int8 weights on the RK3588)"
+        Warn "no int4 step table came down for $Base; charsiu tries again when the model starts"
     }
 }
 
@@ -1062,6 +1158,9 @@ function Invoke-Rm([string[]]$A) {
         if (Test-Path -LiteralPath "$t.wcache") { Remove-Item -LiteralPath "$t.wcache" -Force; Write-Output "removed $t.wcache" }
         # its int4 step table (charsiu pull) belongs to that file and no other
         if (Test-Path -LiteralPath "$t.aclip") { Remove-Item -LiteralPath "$t.aclip" -Force; Write-Output "removed $t.aclip" }
+        foreach ($own in @(Get-ChildItem -Path (Join-Path (Get-AclipDir) '*') -Filter "$([IO.Path]::GetFileName($t)).*.aclip" -File -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $own.FullName -Force; Write-Output "removed $($own.FullName)"
+        }
         $uc = Get-UserCachePath $t
         if (Test-Path -LiteralPath $uc) { Remove-Item -LiteralPath $uc -Force; Write-Output "removed $uc" }
     }
@@ -1146,7 +1245,7 @@ function Invoke-Doctor {
         if (Get-NpuCounters) { Row $true 'counters' 'NPU performance counters (rknpu, or the MCDM engines) are there' }
         else { Row $null 'counters' 'not registered; tools\rknpu-perfcounters.ps1 registers them (charsiu ps, the desktop app)' }
     }
-    foreach ($e in 'charsiu_run', 'charsiu_serve', 'charsiu_check') {
+    foreach ($e in 'charsiu_run', 'charsiu_serve', 'charsiu_check', 'charsiu_calibrate') {
         $p = Find-Exe $e
         if (-not $p) { Row $false $e 'missing'; continue }
         $v = (Invoke-Captured $p @('--version')).Out.Trim()

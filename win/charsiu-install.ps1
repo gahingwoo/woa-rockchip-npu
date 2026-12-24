@@ -376,7 +376,7 @@ function Install-Charsiu {
     $pkg = $o.Zip
     if ($o.DryRun) {
         if ($pkg) { Would "unpack $pkg" } else { Would "download $(ReleaseUrl $PkgName) and check it against $PkgName.sha256" }
-        Would "copy charsiu.ps1, charsiu_run.exe, charsiu_serve.exe, charsiu_check.exe, zoo.txt and bin\charsiu.cmd into $Dir"
+        Would "copy charsiu.ps1, charsiu_run.exe, charsiu_serve.exe, charsiu_check.exe, charsiu_calibrate.exe, zoo.txt, aclip.txt and bin\charsiu.cmd into $Dir"
     } else {
         $tmp = Join-Path $env:TEMP ("charsiu-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
         New-Item -ItemType Directory -Force -Path $tmp | Out-Null

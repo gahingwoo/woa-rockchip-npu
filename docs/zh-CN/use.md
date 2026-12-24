@@ -26,6 +26,8 @@
 
 在 RK3588 上，带步长表的模型用 4 位权重运行，更快；没有表，或者在 `config.ini` 的 `[npu]` 下写了 `weights = int8`，就用 8 位权重。charsiu 会用一行说明用的是哪种。
 
+在 RK3576 上，没有步长表的模型用 8 位权重运行，内存放不下时用 CPU，两种都更慢，charsiu 会说明用的是哪种。`charsiu pull` 列出的模型大多自带步长表，建议优先用这些。其他模型可以由 charsiu 制作一份，只做一次，需要几分钟（1.7B 的模型约 9 分钟）：内存大于 4 GB 的板子会自动做；4 GB 的板子要在 `config.ini` 的 `[npu]` 下写 `aclip_selfcal = yes`。停止 charsiu 就会取消。
+
 其余命令见 `charsiu --help`。模型在 `%LOCALAPPDATA%\charsiu\models`。每个模型旁边还有第二个文件，让下次启动更快：Llama 3.2 1B 一共占 2.6 GB。
 
 模型从 Hugging Face 下载。中国大陆连不上 Hugging Face 时，`charsiu pull` 会自动改从魔搭（ModelScope）下载同一个文件，并提示来源。想一直用魔搭，在 `%LOCALAPPDATA%\charsiu\config.ini` 的 `[pull]` 下写 `source = modelscope`。
@@ -45,6 +47,7 @@
 | 提示没有设备 | 固件设置：把 *NPU (experimental)* 设为 Enabled |
 | 提示没有驱动 | 安装驱动包，重启 |
 | no model source can be reached（连不上任何模型来源） | 检查网络。已有的模型文件也能用：`charsiu run <文件.gguf>` |
+| 提示 “this model runs on the CPU” | 空闲内存不够用 NPU：关闭其他程序后重新启动，或换 `charsiu pull` 列出的模型 |
 | 提示没有权限 | 装完工具后重启一次 |
 | 每秒 3 个 token 左右 | 是 CPU 在算，`charsiu doctor` 会说明原因 |
 | 开始快，后来变慢 | 太热：装风扇 |

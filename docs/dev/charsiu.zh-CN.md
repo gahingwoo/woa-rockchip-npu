@@ -49,6 +49,8 @@ irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsi
 
 默认走 NPU：`charsiu`、`charsiu serve` 和桌面应用按配置的 `[npu]` 设好 NPU 变量。用不了 NPU 时先说明原因，再用 CPU。
 
+RK3576 上的 int4 需要模型的步长表。依次尝试：模型旁边已发布的 `MODEL.gguf.aclip`；本用户自己的 `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`；内存够时在加载模型之前用 `charsiu_calibrate.exe` 制作（4 GB 的板子只在 `[npu] aclip_selfcal = yes` 时做）；内存放得下的 int8；最后是 CPU。每一步都会在 stderr 说明。`[npu] aclip_selfcal = no` 不制作，`weights = int8` 直接用 int8，`plain_int4 = yes` 不带表运行 int4。关掉 NPU（`CHARSIU_NPU=0` 或 `enable = no`）时 `charsiu.ps1` 不再设置 NPU 变量，否则 CPU 会模拟 NPU，慢好几倍。
+
 ## 谁能用 NPU
 
 rknpu.sys 默认只允许管理员和 SYSTEM 打开 `\\.\RKNPU`。设了 `Device Parameters\UserAccess = 1`（安装脚本默认会设，除非 `--admin-only`；woa-rockchip 的工具包在没有设过时也会设。要撤销，以 SYSTEM 身份设为 0 再重启）后，驱动在 IOMMU 模式下也允许交互式用户；旁路模式下，或者 IOMMU 没能启动时，仍然只限管理员。

@@ -1147,3 +1147,72 @@ int charsiu_compat_shutdown(int fd, int how)
 	}
 	return 0;
 }
+
+/* ------------------------- charsiu_calibrate: flock, dprintf, rename, peak */
+
+#include <sys/file.h>
+#include <psapi.h>
+
+/* the lock goes with the descriptor, as on Linux */
+int flock(int fd, int op)
+{
+	HANDLE h = (HANDLE)_get_osfhandle(fd);
+	OVERLAPPED o;
+
+	memset(&o, 0, sizeof(o));
+	if (h == INVALID_HANDLE_VALUE) {
+		errno = EBADF;
+		return -1;
+	}
+	if (op & LOCK_UN)
+		return UnlockFileEx(h, 0, 1, 0, &o) ? 0 : -1;
+	if (LockFileEx(h, (op & LOCK_EX ? LOCKFILE_EXCLUSIVE_LOCK : 0) |
+			  (op & LOCK_NB ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, 1, 0, &o))
+		return 0;
+	errno = EWOULDBLOCK;
+	return -1;
+}
+
+int dprintf(int fd, const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return n;
+	if (n > (int)sizeof(buf) - 1)
+		n = (int)sizeof(buf) - 1;
+	return _write(fd, buf, (unsigned)n);
+}
+
+/* rename(2): the target may exist */
+int charsiu_compat_replace(const char *from, const char *to)
+{
+	if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING))
+		return 0;
+	errno = EACCES;
+	return -1;
+}
+
+/* CALIBRATE_PEAK=FILE: what a pass of the calibrator held at most,
+ * a line a pass; int4_prepare.c's numbers come from it */
+void charsiu_compat_peak_memory(const char *model, int pass)
+{
+	const char *out = getenv("CALIBRATE_PEAK");
+	PROCESS_MEMORY_COUNTERS pc;
+	FILE *f;
+
+	if (!out || !*out || !K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof(pc)))
+		return;
+	f = fopen(out, "ab");
+	if (!f)
+		return;
+	fprintf(f, "pass %d: commit %llu MB, working set %llu MB at most (%s)\n", pass,
+		(unsigned long long)pc.PeakPagefileUsage >> 20,
+		(unsigned long long)pc.PeakWorkingSetSize >> 20, model);
+	fclose(f);
+}

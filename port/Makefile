@@ -8,6 +8,8 @@
 #                    glibc, every float input; aarch64 Linux only (CI)
 #   make sdot-check charsiu's SDOT kernels against its scalar ones, with the
 #                    Windows build's flags; aarch64 Linux with SDOT (CI)
+#   make int4-check MODEL=FILE  int4_prepare.c on Linux: a table found, made,
+#                    refused, int8, the CPU (CI; FILE.aclip beside it)
 #   make linux-ref   build/linux/: charsiu_run and charsiu_matmul for the
 #                    board's Linux, static, from the same charsiu commit and
 #                    with charsiu's own device.c (rocket): the reference side
@@ -55,11 +57,14 @@ LLM := $(CHARSIU)/src/gguf.c $(CHARSIU)/src/tokenizer.c $(CHARSIU)/src/llama.c \
 # on Windows, two of them through a wrapper that lets their SDOT code in
 LLM_WIN  := win/gguf_win.c win/npu3588_win.c \
             $(filter-out $(CHARSIU)/src/gguf.c $(CHARSIU)/src/npu3588.c,$(LLM))
+INT4_WIN := int4_prepare.c win/spawn_win.c
+WRAP     := -Wl,--wrap,llama_load
 DEV_WIN  := device_rknpu.c xport_win.c xport_d3dkmt.c compat/compat_win.c
 DEV_FAKE := device_rknpu.c test/xport_fake.c
 
 WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gemm_test.exe \
            $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
+           $(B)/win/charsiu_calibrate.exe \
            $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe \
            $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe
 
@@ -75,7 +80,8 @@ $(B)/win/libm/%.o: libm/%.c | $(B)/win
 
 # 16 MiB of stack for every thread, as near Linux's 8 MiB default as matters
 WLDFLAGS := -static -Wl,--stack,16777216 -lpthread -lpowrprof -lsynchronization -lws2_32
-WDEFS    = -Icompat -I$(CHARSIU)/tools $(CPPFLAGS_C) -DCHARSIU_BUILD=\"$(COMMIT)-win-$(PORTREV)\"
+# 64-bit file sizes: without it a model of 2 GiB or more cannot be opened
+WDEFS    = -D_FILE_OFFSET_BITS=64 -Icompat -I$(CHARSIU)/tools $(CPPFLAGS_C) -DCHARSIU_BUILD=\"$(COMMIT)-win-$(PORTREV)\"
 WRC      := $(if $(LLVM_MINGW),$(LLVM_MINGW)/bin/)aarch64-w64-mingw32-windres
 
 # Every exe carries win/utf8.manifest: the process code page is UTF-8, so a
@@ -88,8 +94,8 @@ $(B)/win/utf8.o: win/utf8.rc win/utf8.manifest | $(B)/win
 # stands in for it with plain lines
 $(B)/win/charsiu_run.exe: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c win/lineedit_win.c \
                           $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
-                          $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
-	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+                          $(LLM_WIN) $(INT4_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | spawn.h $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) $(WRAP)
 
 $(B)/win/charsiu_matmul.exe: $(CHARSIU)/tools/charsiu_matmul.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c \
                              $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
@@ -99,8 +105,19 @@ $(B)/win/npu_gemm_test.exe: $(CHARSIU)/tools/npu_gemm_test.c $(LLM_WIN) $(DEV_WI
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # charsiu serve: the same OpenAI endpoint as on Linux, over Winsock
-$(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
-	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) -lws2_32
+$(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM_WIN) $(INT4_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | spawn.h $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) -lws2_32 $(WRAP)
+
+# the int4 step table of a model that has none, started by int4_prepare.c in
+# front of llama_load (--wrap, charsiu_run and charsiu_serve); the calibration
+# text is compiled in, as charsiu's Makefile does it
+$(B)/calib_text.h: $(CHARSIU)/tests/corpus/calib.txt
+	mkdir -p $(B)
+	od -An -v -tx1 $< | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g' > $@
+
+$(B)/win/charsiu_calibrate.exe: win/calibrate_win.c win/spawn_win.c $(LLM_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o \
+                                | $(CHARSIU)/tools/charsiu_calibrate.c $(B)/calib_text.h spawn.h $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -I$(B) -o $@ $^ $(WLDFLAGS)
 
 # the gate charsiu pull runs on every download: the gguf parser (the device
 # layer only because compat_win.c reports through it)
@@ -171,6 +188,13 @@ $(B)/host/charsiu_run-fake: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chat
                             $(CHARSIU)/tools/lineedit.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
                             $(LLM) $(DEV_FAKE) | $(B)/host
 	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-fake\" -o $@ $^ -lm -lpthread
+
+# int4_prepare.c on Linux, in front of charsiu's own charsiu_run on the
+# in-memory driver as an RK3576: test/int4test.sh
+$(B)/host/charsiu_run-int4: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c \
+                            $(CHARSIU)/tools/lineedit.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
+                            $(LLM) $(DEV_FAKE) int4_prepare.c test/spawn_posix.c | spawn.h $(B)/host
+	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-int4\" -DPOOR_QWEN_SIZE=91893088ull -o $@ $^ -lm -lpthread $(WRAP)
 
 # charsiu's perplexity tool through the device layer on an NPU that computes
 # (xport_fake.c with RKNPU_FAKE_SIM, charsiu's RK3588 simulator behind it).
@@ -303,4 +327,8 @@ $(B)/win $(B)/host $(B)/linux:
 clean:
 	rm -rf $(B)
 
-.PHONY: all win host check libm-check sdot-check linux-ref clean
+# the way to a step table, to int8 and to the CPU, with a real small model
+int4-check: $(B)/host/charsiu_run-int4
+	sh test/int4test.sh $(B)/host/charsiu_run-int4 $(MODEL)
+
+.PHONY: all win host check int4-check libm-check sdot-check linux-ref clean

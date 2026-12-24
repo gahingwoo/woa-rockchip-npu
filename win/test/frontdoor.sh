@@ -76,23 +76,23 @@ PORT=$((20000 + $$ % 20000))
 SRV=$!
 sleep 1
 export HF_ENDPOINT="http://127.0.0.1:$PORT" CHARSIU_NO_PROGRESS=1
-# the model's int4 step table, as charsiu-get's fetch_aclip: the real one
-# when it is beside the test model, else a stand-in with the right header
-mkdir -p "$T/mirror/aclip"
-STANDIN=0
-if [ -f "$MODEL.aclip" ]; then cp "$MODEL.aclip" "$T/mirror/aclip/$F.aclip"
-else printf 'CSACLIP2 a stand-in, not a table\n' > "$T/mirror/aclip/$F.aclip"; STANDIN=1; fi
-export CHARSIU_ACLIP_URL="http://127.0.0.1:$PORT/aclip"
+# the model's int4 step table, as charsiu-get's fetch_aclip: the published
+# one, beside the test model. The first place does not answer, the second has
+# a file with the right header and other bytes, the third has the table.
+[ -f "$MODEL.aclip" ] || fail "no $MODEL.aclip (charsiu's release aclip-1)"
+mkdir -p "$T/mirror/aclip" "$T/mirror/badaclip"
+cp "$MODEL.aclip" "$T/mirror/aclip/$F.aclip"
+printf 'CSACLIP2 not that table\n' > "$T/mirror/badaclip/$F.aclip"
+export CHARSIU_ACLIP_URL="http://127.0.0.1:1 http://127.0.0.1:$PORT/badaclip http://127.0.0.1:$PORT/aclip"
 
 cs pull smollm2-135m-q4 > "$T/pull.out" 2>&1 || { cat "$T/pull.out"; fail "pull"; }
 grep -q 'sha256 matches' "$T/pull.out" || { cat "$T/pull.out"; fail "pull did not check the sha256"; }
 [ -f "$T/home/models/$F" ] || fail "pull kept nothing"
 grep -q 'and its int4 step table' "$T/pull.out" || { cat "$T/pull.out"; fail "pull did not say it fetched the step table"; }
+grep -q 'is not the published step table (sha256); not used' "$T/pull.out" || { cat "$T/pull.out"; fail "a wrong step table was not refused"; }
 cmp -s "$T/mirror/aclip/$F.aclip" "$T/home/models/$F.aclip" || fail "pull did not keep the step table beside the model"
 grep -q "^path = $T/home/models/$F$" "$T/home/config.ini" || fail "pull did not record the model in the config"
 cs pull smollm2-135m-q4 2>&1 | grep -q 'already here' || fail "a second pull fetched again"
-# a stand-in is not a table charsiu could read: it does not stay for the runs below
-[ "$STANDIN" = 0 ] || rm -f "$T/home/models/$F.aclip"
 cs list | grep -q "$F .* yes " || fail "list"
 
 # ---- a connection that stops delivering is resumed, not waited on: the

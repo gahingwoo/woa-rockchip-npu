@@ -84,6 +84,40 @@ the NPU variables from `[npu]` in the config. When the NPU cannot be used,
 charsiu says why (no device: the firmware option; no driver: `--driver`; no
 access: see below) and runs on the CPU.
 
+With the NPU off (`CHARSIU_NPU=0`, `[npu] enable = no`) or without a started
+driver, `charsiu.ps1` sets none of the NPU variables: with
+`CHARSIU_NPU_QUANT` and `CHARSIU_NPU_W4V` left on, the CPU imitates the NPU
+and is several times slower than the CPU itself. Set them by hand only to
+compare.
+
+## int4 and the step tables (RK3576)
+
+int4 weights with plain steps can loop or answer nonsense, so
+`port/int4_prepare.c` runs in front of `llama_load` in `charsiu_run.exe` and
+`charsiu_serve.exe` and takes the first of these that works:
+
+1. the published table, `MODEL.gguf.aclip` beside the model (`charsiu pull`
+   fetches it and checks its sha256, `$AclipSha` in `charsiu.ps1`, which
+   also tries again before a run; `CHARSIU_ACLIP_URL` may name several places);
+2. this user's own table, `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`;
+3. making that table: `charsiu_calibrate.exe`, before the model is loaded, if
+   there is memory for it (about 2.3 GB free for a 1.5B model), and with 4 GB
+   of memory only when `[npu] aclip_selfcal = yes`;
+4. int8 weights on the NPU, if they fit in the free memory;
+5. the CPU.
+
+A file known to answer poorly at int4 even with a table (the `poor` list) goes
+to 4 at once, and the better file is named. charsiu is to get a default of its
+own for int4 without a table: with that charsiu pinned, set
+`INT4_NO_TABLE_IS_CHARSIUS` in `int4_prepare.c`, which leaves 4 and 5 to it.
+
+Each says what it does on stderr. `[npu] aclip_selfcal = no` leaves out 3,
+`[npu] weights = int8` goes straight to int8, and `[npu] plain_int4 = yes`
+runs int4 without a table. `charsiu_calibrate.exe` is charsiu's own program
+(`port/win/calibrate_win.c` starts its two passes, which are forked children
+on Linux). It ends with charsiu, however charsiu ends. On the RK3588 a model
+without a published table runs int8.
+
 Not the same as Linux: no full-screen setup (a numbered list instead), and
 staging progress is heartbeat lines.
 
@@ -131,6 +165,13 @@ JLCLab (LCKFB) TaishanPi 3M, Windows 11 23H2, "NPU (experimental)" on, the
    `curl.exe -N http://127.0.0.1:11434/v1/chat/completions -d "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"`.
 9. With `--admin-only`: `charsiu` from an ordinary terminal warns and runs on
    the CPU.
+
+10. A model with no table: remove `MODEL.gguf.aclip` and
+    `%LOCALAPPDATA%\charsiu\aclip`, set `CHARSIU_ACLIP_URL=http://127.0.0.1:1`
+    and `CHARSIU_ACLIP_SELFCAL=1`, and ask it something. It says `making one now, once`, counts tokens, ends
+    with `int4 steps calibrated in N s`, and answers sensibly. Ask again: no
+    calibration. Then close the window during another first run: no
+    `charsiu_calibrate` is left in Task Manager.
 
 Report the doctor output, the bench line, the staging lines of the first and
 second run, and anything unexpected.
