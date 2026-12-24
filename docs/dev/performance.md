@@ -174,6 +174,8 @@ which the submit path does not explain: whether the NPU really runs at
 1 GHz here is the next thing to measure (the same bench with `NpuClock` 0).
 `tools/m3/npu-bench.ps1 -Weights int4` runs the int4 arm; without it the
 benches measure int8, as before.
+`tools/m3/npu-split.ps1` is the script that took these numbers (about 8
+minutes; it puts back the two settings it changes).
 
 ## Firmware settings that move the numbers
 
