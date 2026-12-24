@@ -27,6 +27,9 @@
  *                            %LOCALAPPDATA%\charsiu\aclip
  *   CHARSIU_MEM_AVAIL_MB     stands in for the free memory (charsiu's own)
  *
+ * What fits beside that is charsiu's memory plan, on every way out of here:
+ * compat_win.c answers /proc/meminfo, which it reads.
+ *
  * Plain C, so that port/test/int4test.sh runs it on Linux.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
@@ -212,8 +215,6 @@ static void undo(void)
 	}
 	if (!strcmp(was, "table"))
 		unsetenv("CHARSIU_NPU_W4_ACLIP");
-	if (!strcmp(was, "int8"))
-		unsetenv("CHARSIU_MEM_AVAIL_MB");
 	setenv("CHARSIU_NPU_W4V", "1", 1);
 	unsetenv("CHARSIU_PORT_INT4");
 }
@@ -310,15 +311,7 @@ static void prepare(const char *path)
 	setenv("CHARSIU_NPU_W4V", "0", 1);
 	unsetenv("CHARSIU_NPU_W4");
 	if (!avail || avail >= need) {
-		char mb[32];
-
 		fprintf(stderr, "charsiu: no int4 step table: int8 weights on the NPU for this model\n");
-		if (avail && !getenv("CHARSIU_MEM_AVAIL_MB")) {
-			/* charsiu's memory plan reads /proc/meminfo; tell it, so
-			 * that it gives the host's copy of the weights back */
-			snprintf(mb, sizeof(mb), "%llu", (unsigned long long)(avail / MB));
-			setenv("CHARSIU_MEM_AVAIL_MB", mb, 1);
-		}
 		setenv("CHARSIU_PORT_INT4", "int8", 1);
 	} else {
 		fprintf(stderr, "charsiu: no int4 step table, and int8 weights take about %llu MB; "

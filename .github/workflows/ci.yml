@@ -297,12 +297,22 @@ jobs:
         run: |
           & .\port\test\calibrate.ps1 -Package 'pkg dir' -Model SmolLM2-135M-Instruct-Q4_0.gguf -Table SmolLM2-135M-Instruct-Q4_0.gguf.aclip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: The memory plan is on, whatever the weights
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          & .\port\test\memplan.ps1 -Package 'pkg dir' -Model SmolLM2-135M-Instruct-Q4_0.gguf -Table SmolLM2-135M-Instruct-Q4_0.gguf.aclip -At 300, 6144
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: The model asked for
         if: env.CALIBRATE_URL != ''
         shell: powershell
         run: |
           $m = [IO.Path]::GetFileName(([Uri]$env:CALIBRATE_URL).AbsolutePath)
           curl.exe -fsSL --retry 3 -o $m $env:CALIBRATE_URL
+          curl.exe -fsSL --retry 3 -o "$m.aclip" "https://github.com/gahingwoo/charsiu/releases/download/aclip-1/$m.aclip"
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          & .\port\test\memplan.ps1 -Package 'pkg dir' -Model $m -Table "$m.aclip" -At 1536, 2048, 6144 -Answers
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & .\port\test\calibrate.ps1 -Package 'pkg dir' -Model $m -Quick -Want Paris
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
