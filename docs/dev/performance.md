@@ -185,3 +185,23 @@ edk2-rk3576: "CPU Maximum Frequency" (1608 MHz by default), "CPU Idle
 States" (off by default). The MADT gives every core EfficiencyClass 0, so
 Windows' scheduler does not tell the clusters apart; the port's pinning
 works around it for charsiu.
+
+## RK3576: open questions (2026-12-24)
+
+Read from the sources, nothing here ran on a board.
+
+- The NPU clock is 594 MHz (GPLL / 2) at 800 mV on Windows and on mainline
+  Linux alike: the firmware sets it, `rknpu.sys` writes no clock register on
+  the RK3576 and only reads the mux and divider back (`rknputest info`). The
+  vendor OPP table allows 800 MHz at 800 mV, 900 at 850 and 950 at 875 on
+  its PVTPLL. 786 MHz computed wrong at 750 mV and right at 800 mV once. A
+  firmware option for 786 MHz at 800 mV is the candidate; measure it on
+  Linux first.
+- The CPU share that helped the RK3588 is refuted here: `CHARSIU_NPU_CPU_FRAC`
+  0, 0.10, 0.20, 0.30 gave 12.33, 7.20, 3.98, 2.76 tok/s on Linux. It stays 0.
+- A decode call is 4 IOCTLs (two SUBMITs, two WAITs). What an IOCTL costs
+  outside the driver has not been measured on the RK3576; a list SUBMIT and
+  a list WAIT would halve the count. Run the default arm with
+  `CHARSIU_RKNPU_STATS=1` and `WaitSpinUs` 0 and 200 before writing it.
+- The numbers at the top of this page are from the M7 driver. The M8 SUBMIT
+  and `WaitSpinUs` have not run a decode on a TaishanPi 3M.
