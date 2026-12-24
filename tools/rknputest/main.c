@@ -556,8 +556,47 @@ static void m3_print_wait(const rknpu_wait_out *w)
  * fault (M6, IOMMU mode, m = 1): the output buffer is one page and the DPU
  * destination is 128 bytes before its end, so the NPU's write runs into the
  * unmapped guard page after it. SUBMIT accepts it (the address is inside the
- * buffer); the IOMMU must stop it: 0 if WAIT says RKNPU_JOB_MMU_FAULT.
+ * buffer); the IOMMU must stop it. m3_fault_verdict tells two questions
+ * apart: is the write BLOCKED (a job that ends would mean it got through), and
+ * does the driver REPORT it. 0 if both; an interrupt that never comes is said,
+ * the driver then finds the fault when the job times out.
  */
+static void m3_fault_banks(unsigned int core, unsigned int guard, int *held)
+{
+    unsigned int i, r[10];
+
+    *held = 0;
+    for (i = 0; i < 2; i++) {
+        unsigned int off = core * 0x8000u + 0x2000u + i * 0x100u;
+
+        if (dev_read_regs(off, 10, r)) {
+            printf("    IOMMU %u: its registers cannot be read\n", i);
+            continue;
+        }
+        printf("    IOMMU %u, 20 ms into the job: STATUS 0x%08x%s%s PAGE_FAULT_ADDR 0x%08x RAWSTAT 0x%x MASK 0x%x "
+               "INT_STATUS 0x%x\n", i, r[1], r[1] & 2 ? " FAULT ACTIVE" : "", r[1] & 2 ? (r[1] & 0x20 ? " write" :
+               " read") : "", r[3], r[5], r[7], r[8]);
+        if (r[3] == guard && (r[1] & 1))
+            *held = 1;
+    }
+}
+
+/* stray: canary words changed before the job's output or in the next buffer */
+static int m3_fault_verdict(const rknpu_wait_out *w, unsigned int guard, int held, unsigned int stray)
+{
+    int told = w->result == RKNPU_JOB_MMU_FAULT && w->fault_addr == guard;
+    int blocked = w->result != RKNPU_JOB_DONE && (held || told) && !stray;
+
+    printf("  BLOCKED: %s (guard page 0x%08x, %u words changed elsewhere)\n", blocked ? "yes" :
+           w->result == RKNPU_JOB_DONE ? "NO, the job ended as if the page were there" : "NOT SHOWN", guard, stray);
+    printf("  REPORTED: %s, result %u, address 0x%08x, status 0x%08x, core reset 0x%08x\n", told ? "yes" : "NO",
+           w->result, w->fault_addr, w->fault_status, w->reset_status);
+    printf("  INTERRUPT: %s, after %u us\n", told && w->hw_us < 1000000u ? "yes" : "no, only the timeout", w->hw_us);
+    if (!told || !blocked)
+        m3_print_wait(w);
+    return told && blocked ? 0 : 3;
+}
+
 static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned int n, unsigned int iters, int map,
                      int fault, double *rt_min_out, unsigned int win)
 {
@@ -567,10 +606,10 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
     unsigned char *A = NULL, *B = NULL, *wbuf = NULL, *cbuf = NULL, *ibuf = NULL, *obuf = NULL;
     unsigned long long *rcbuf = NULL;
     int *want = NULL;
-    struct m3_bo bo[5];     /* regcmd, input, weights, coefs, output */
+    struct m3_bo bo[6];     /* regcmd, input, weights, coefs, output; fault: the next one */
     double cpu_us, t0, rt_sum = 0, hw_sum = 0, rt_min = 1e30;
     unsigned int hw_min = 0xFFFFFFFFu;
-    int ret = 1;
+    int ret = 1, held = 0;
 
     memset(bo, 0, sizeof(bo));
     if (!s || m == 0 || m > RKNPU_MAX_TASKS) {
@@ -630,6 +669,10 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
         fprintf(stderr, "m3: CREATE_BO failed\n");
         goto out;
     }
+    if (fault && bo_create(4096u, &bo[5])) {
+        fprintf(stderr, "m3: CREATE_BO failed\n");
+        goto out;
+    }
     printf("  buffers (NPU addresses%s): regcmd 0x%08x input 0x%08x weights 0x%08x coefs 0x%08x output 0x%08x\n",
            (bo[4].flags & RKNPU_BO_CACHED) ? ", cached" : "",
            bo[0].addr, bo[1].addr, bo[2].addr, bo[3].addr, bo[4].addr);
@@ -677,6 +720,10 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
             fprintf(stderr, "m3: WRITE_BO (output canary) failed\n");
             goto out;
         }
+        if (fault && bo_io(IOCTL_RKNPU_WRITE_BO, &bo[5], 0, obuf, 4096u)) {
+            fprintf(stderr, "m3: WRITE_BO (the next buffer) failed\n");
+            goto out;
+        }
 
         memset(&sub, 0, sizeof(sub));
         sub.core = core;
@@ -692,6 +739,13 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
             fprintf(stderr, "m3: SUBMIT refused\n");
             goto out;
         }
+        if (fault) {
+            /* before WAIT: a timeout there resets the core and its IOMMUs */
+#ifdef _WIN32
+            Sleep(20);
+#endif
+            m3_fault_banks(core, bo[4].addr + 4096u, &held);
+        }
         memset(&wi, 0, sizeof(wi));
         wi.seqno = so.seqno;
         wi.timeout_ms = M3_TIMEOUT_MS;
@@ -701,17 +755,21 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
         }
         rt = now_us() - t0;
         if (fault) {
-            if (wo.result == RKNPU_JOB_MMU_FAULT) {
-                printf("  IOMMU FAULT as intended: NPU address 0x%08x (the guard page after 0x%08x + 4 KiB), "
-                       "status 0x%08x, core reset 0x%08x\n", wo.fault_addr, bo[4].addr, wo.fault_status,
-                       wo.reset_status);
-                ret = 0;
-            } else {
-                printf("  no fault: result %u (the NPU did not write past the buffer, or the IOMMU let it)\n",
-                       wo.result);
-                m3_print_wait(&wo);
-                ret = 3;
+            unsigned int stray = 0, b;
+
+            for (b = 4; b < 6; b++) {
+                if (bo_io(IOCTL_RKNPU_READ_BO, &bo[b], 0, obuf, 4096u)) {
+                    fprintf(stderr, "m3: READ_BO failed\n");
+                    goto out;
+                }
+                for (i = 0; i < (b == 4 ? 4096u - 128u : 4096u); i += 4) {
+                    unsigned int v;
+
+                    memcpy(&v, obuf + i, 4);
+                    stray += v != M3_CANARY;
+                }
             }
+            ret = m3_fault_verdict(&wo, bo[4].addr + 4096u, held, stray);
             goto out;
         }
         if (wo.result != RKNPU_JOB_DONE) {
@@ -826,7 +884,7 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
         *rt_min_out = rt_sum / iters;
     ret = 0;
 out:
-    for (i = 0; i < 5; i++)
+    for (i = 0; i < 6; i++)
         bo_free(&bo[i]);
     free(A); free(B); free(wbuf); free(cbuf); free(ibuf); free(obuf); free(rcbuf); free(want);
     fflush(stdout);
@@ -977,11 +1035,11 @@ done:
  *      reported as SUBMIT to WAIT return: the per-job cost charsiu pays.
  *   4. both cores at once: 16x1024x1024 on core 0 and core 1 from two
  *      threads with a handle each, against the same work one core after the
- *      other. A ratio near 2 says the driver no longer serialises the cores.
+ *      other. A ratio stray 2 says the driver no longer serialises the cores.
  *      The cores share the CBUF, so core c's streams use CBUF window c
  *      (charsiu's device d uses window d); with --collide both use window 0,
  *      which corrupts both on the hardware unless the driver makes the two
- *      jobs wait for each other (it must: exact, ratio near 1, CBUF waits).
+ *      jobs wait for each other (it must: exact, ratio stray 1, CBUF waits).
  *   5. --fault: a job whose output runs into a buffer's guard page must end
  *      in RKNPU_JOB_MMU_FAULT, and the core must then run the 1x64x64 job
  *      exactly again (the recovery path).
@@ -1191,11 +1249,15 @@ static int cmd_m6(int argc, char **argv)
 #endif
 
     if (!rc && fault) {
-        printf("fault: a job that writes into a guard page, on core 0\n");
-        rc = m3_run_ex(0, 1, 64, 64, 1, 0, 1, NULL, 0);
-        if (!rc) {
-            printf("  and the same core again, normally:\n");
-            rc = m3_run(0, 1, 64, 64, 3, 0);
+        /* three times each: the core has to come back from every one */
+        for (i = 0; i < 3 * M3_CORES && !rc; i++) {
+            c = i % M3_CORES;
+            printf("fault %u: a job that writes into a guard page, on core %u\n", i + 1, c);
+            rc = m3_run_ex(c, 1, 64, 64, 1, 0, 1, NULL, c);
+            if (!rc) {
+                printf("  and the same core again, normally:\n");
+                rc = m3_run(c, 1, 64, 64, 3, 0);
+            }
         }
     }
 
