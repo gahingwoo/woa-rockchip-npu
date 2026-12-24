@@ -278,6 +278,10 @@ NpuM3DeviceInit(
         RtlInitUnicodeString(&name, L"NpuTaskGapUs");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->TaskGapUs = v > 50 ? 50 : v;
+        /* off unless asked for (NpuJobSpin) */
+        RtlInitUnicodeString(&name, L"WaitSpinUs");
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
+            Ctx->WaitSpinUs = v > RKNPU_WAIT_SPIN_MAX_US ? RKNPU_WAIT_SPIN_MAX_US : v;
     }
     if (Ctx->Mmu.On && !NT_SUCCESS(NpuMmuInit(Ctx))) {
         RKNPU_LOG("IOMMU mode: no memory for the page directory; running in bypass mode");
@@ -529,6 +533,50 @@ NpuJobWait(
             return FALSE;
         due.QuadPart = -left;
         (VOID)KeWaitForSingleObject(&Core->Done, Executive, KernelMode, FALSE, &due);
+    }
+}
+
+/*
+ * Device Parameters\WaitSpinUs (0, the default: none of this): before a WAIT
+ * sleeps for core N's job Seq, look for its end for at most Us microseconds.
+ * TRUE: the job looks over, and the caller's look under JobLock decides.
+ *
+ * Why: a WAIT that sleeps is woken by the DPC's KeSetEvent, and comes to run
+ * about 9 us after it (TaishanPi 3M, docs/dev/performance.md); its core may
+ * have gone idle meanwhile. A WAIT that is still looking when the DPC has run
+ * goes on at once. Expected: 5 to 15 us less on the critical path of a round
+ * of jobs; not confirmed on a board.
+ *
+ * "Over" is what JobActive says, so not before the DPC has run: an end seen
+ * between the interrupt and its DPC would leave that DPC's Done for the next
+ * job (NpuJobWait says what that costs).
+ *
+ * No lock is held, and the interrupt, the DPC and another handle's SUBMIT
+ * write these fields meanwhile. A stale or torn read is harmless: it only
+ * ends the spin early or late. TRUE sends the caller back to its look under
+ * JobLock, which sleeps as before if the job is still there; FALSE is the
+ * sleep the caller would have gone to anyway. PASSIVE_LEVEL, so the thread
+ * can be preempted; the time is the performance counter's, not a count.
+ */
+static BOOLEAN
+NpuJobSpin(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N,
+    _In_ ULONGLONG Seq,
+    _In_ ULONG Us
+    )
+{
+    const volatile CORE_JOB *j = &Ctx->Core[N].Job;
+    LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG ticks = Ctx->QpcFreq.QuadPart * Us / 1000000;
+
+    for (;;) {
+        KeMemoryBarrier();
+        if (j->Seq != Seq || !(j->InFlight || j->CompletePending))
+            return TRUE;
+        if (KeQueryPerformanceCounter(NULL).QuadPart - t0 >= ticks)
+            return FALSE;
+        YieldProcessor();
     }
 }
 
@@ -2020,7 +2068,7 @@ NpuWait(
     NPU_OWNER fo = NpuReqOwner(Request);
     ULONG n, ms, prepHandle = 0;
     LARGE_INTEGER woke;
-    BOOLEAN slept = FALSE;
+    BOOLEAN slept = FALSE, spun = FALSE, spunEnd = FALSE;
     size_t inLen = 0;
     NTSTATUS status;
 
@@ -2081,6 +2129,16 @@ NpuWait(
             left = (LONGLONG)ms * 1000 - (LONGLONG)QpcToUs(Ctx, now.QuadPart - t0.QuadPart);
             if (left <= 0)
                 break;
+            /* WaitSpinUs: once a WAIT, look before the sleep; the job found
+             * over goes back to the look above, which decides (NpuJobSpin) */
+            if (Ctx->WaitSpinUs && !spun) {
+                spun = TRUE;
+                if (NpuJobSpin(Ctx, n, in.seqno, left < (LONGLONG)Ctx->WaitSpinUs ? (ULONG)left : Ctx->WaitSpinUs)) {
+                    spunEnd = TRUE;
+                    continue;
+                }
+            }
+            spunEnd = FALSE;        /* it sleeps after all */
             to.QuadPart = -10 * left;
             if (KeWaitForSingleObject(&Ctx->Core[n].Done, Executive, KernelMode, FALSE, &to) == STATUS_TIMEOUT)
                 break;
@@ -2141,6 +2199,11 @@ NpuWait(
             out->dpc_wake_us = QpcToUs(Ctx, woke.QuadPart - j->T2.QuadPart);
             if (slept)
                 out->m7_flags |= RKNPU_WAIT_OUT_SLEPT;
+        }
+        /* the spin saw the end, and the job did end (not stopped at the timeout) */
+        if (spunEnd && !slept && out->result != RKNPU_JOB_TIMEOUT) {
+            out->m7_flags |= RKNPU_WAIT_OUT_SPUN;
+            InterlockedIncrement(&Ctx->Core[n].WaitsSpun);
         }
     }
     if (n < NpuCores(Ctx))

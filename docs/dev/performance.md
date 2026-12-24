@@ -114,6 +114,18 @@ twice) and reads only the six registers the power and clock check depends
 on. `CHARSIU_RKNPU_M7SUBMIT=1` (arm `short-m7submit`) asks an M8 driver for
 M7's way, as the before and after. Not on a board yet.
 
+## Interrupt placement and the wait
+
+Two switches, both off by default and neither run on a board yet:
+
+- `tools/npu-irq.ps1 -Cpu big` puts the NPU's interrupts (and so their DPCs)
+  on one fast core, for either driver, and shows where they land. On Linux
+  this gave 13 to 20 % decode on the RK3588 and cost about 1 % on the RK3576.
+- `Device Parameters\WaitSpinUs` (rknpu.sys): a WAIT looks for its job's end
+  for that long before it sleeps. A sleeping WAIT runs about 9 us after the
+  DPC; expect 5 to 15 us less a round. `rknpu_wait_out.m7_flags` says
+  `RKNPU_WAIT_OUT_SPUN` when the look was enough.
+
 ## Firmware settings that move the numbers
 
 edk2-rk3576: "CPU Maximum Frequency" (1608 MHz by default), "CPU Idle

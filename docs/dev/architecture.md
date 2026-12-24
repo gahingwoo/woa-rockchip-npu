@@ -130,6 +130,7 @@ windows 0 and 1 and never wait.
 | `Device Parameters` | `M6Iommu` | 1 | 0: bypass mode, buffers contiguous below 4 GiB and write-combined (M4's mode) |
 | `Device Parameters` | `M6CachedBos` | 1 | cached CPU mappings; 0 for write-combined |
 | `Device Parameters` | `M7WakeBoost` | 1 | the DPC wakes the waiter with a priority boost |
+| `Device Parameters` | `WaitSpinUs` | 0 | a WAIT looks for its job's end this many microseconds (1000 at most) before it sleeps; 0: it sleeps at once. Not run on a board ([performance.md](performance.md#interrupt-placement-and-the-wait)) |
 | `Device Parameters` | `M4AllowUnlisted` | 0 | 1 lets registers off the allow list through (back-out only) |
 | `Device Parameters` | `NpuPerProcess` | 0 | 1: one IOMMU directory for each process (IOMMU mode only) |
 | `Device Parameters` | `UserAccess` | 0 | 1: interactive users may open the device too (IOMMU mode only) |
