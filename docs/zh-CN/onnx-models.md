@@ -36,7 +36,7 @@ RK3576 暂不支持：插件能加载，模型由 CPU 运行。
 在任意装了 Python 的电脑上：
 
 ```
-pip install onnx onnxruntime optimum[exporters]
+pip install onnx onnxruntime optimum[onnx]
 optimum-cli export onnx --model sentence-transformers/all-MiniLM-L6-v2 minilm
 python -c "from onnxruntime.quantization import quantize_dynamic, QuantType; quantize_dynamic('minilm/model.onnx', 'minilm/model_int8.onnx', weight_type=QuantType.QInt8)"
 ```

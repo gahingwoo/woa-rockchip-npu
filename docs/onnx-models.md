@@ -38,7 +38,7 @@ The RK3576 is not supported yet: the plugin loads and the CPU runs the model.
 On any PC with Python:
 
 ```
-pip install onnx onnxruntime optimum[exporters]
+pip install onnx onnxruntime optimum[onnx]
 optimum-cli export onnx --model sentence-transformers/all-MiniLM-L6-v2 minilm
 python -c "from onnxruntime.quantization import quantize_dynamic, QuantType; quantize_dynamic('minilm/model.onnx', 'minilm/model_int8.onnx', weight_type=QuantType.QInt8)"
 ```
