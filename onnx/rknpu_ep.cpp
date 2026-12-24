@@ -104,6 +104,7 @@ struct Node {
 	unsigned n = 0, k = 0;
 	int64_t rows = -1;              // -1: not known before the run
 	std::vector<int32_t> zb;        // n of them, in the int8 view
+	bool conv = false;              // a 1 x 1 ConvInteger: conv1x1.h
 };
 
 struct Kernel : OrtNodeComputeInfo {
@@ -189,6 +190,8 @@ bool name_of(const OrtApi *api, const OrtValueInfo *v, std::string &out)
 	return true;
 }
 
+bool conv_read(const OrtApi *api, const OrtNode *on, const OrtValueInfo *const *in, size_t count, Node &r);
+
 // true if this provider computes the node; false leaves it to the CPU provider
 bool read_node(const OrtApi *api, const OrtNode *on, Node &r)
 {
@@ -199,13 +202,16 @@ bool read_node(const OrtApi *api, const OrtNode *on, Node &r)
 	size_t count = 0;
 	bool u;
 
-	if (!ok(api, api->Node_GetOperatorType(on, &op)) || !op || std::strcmp(op, "MatMulInteger") ||
+	if (!ok(api, api->Node_GetOperatorType(on, &op)) || !op ||
+	    (std::strcmp(op, "MatMulInteger") && std::strcmp(op, "ConvInteger")) ||
 	    !ok(api, api->Node_GetDomain(on, &domain)) ||
 	    (domain && *domain && std::strcmp(domain, "ai.onnx")))
 		return false;
 	if (!ok(api, api->Node_GetNumInputs(on, &count)) || count < 2 || count > 4 ||
 	    !ok(api, api->Node_GetInputs(on, in, count)))
 		return false;
+	if (!std::strcmp(op, "ConvInteger"))
+		return conv_read(api, on, in, count, r);
 
 	// B: a constant K x N matrix
 	if (!constant(api, in[1]) || !shape_of(api, in[1], t, d) || !int8_type(t, r.b_unsigned) ||
@@ -375,9 +381,14 @@ void product(Kernel *k, const uint8_t *a, uint8_t flip, size_t m, const gemm_zer
 		gemm_cpu(k->q.data(), r.n, r.k, a, flip, m, &zero, c, &par);
 }
 
+#include "conv1x1.h"
+
 OrtStatus *ORT_API_CALL k_compute(OrtNodeComputeInfo *, void *state, OrtKernelContext *ctx) noexcept
 try {
 	Kernel *k = static_cast<Kernel *>(state);
+
+	if (k->node.conv)
+		return conv_compute(k, ctx);
 	const OrtApi *api = k->ep->api;
 	const Node &r = k->node;
 	const OrtValue *av = nullptr;
@@ -505,7 +516,8 @@ bool build(Ep *ep, const OrtGraph *graph, const OrtNode *fused, Kernel *k)
 	k->colsum.assign(r.n, 0);
 	for (unsigned i = 0; i < r.k; i++)
 		for (unsigned o = 0; o < r.n; o++) {
-			int8_t v = view(b, static_cast<size_t>(i) * r.n + o, r.b_unsigned);
+			int8_t v = view(b, r.conv ? static_cast<size_t>(o) * r.k + i : static_cast<size_t>(i) * r.n + o,
+					r.b_unsigned);
 
 			k->q[static_cast<size_t>(o) * r.k + i] = v;
 			k->colsum[o] += v;
