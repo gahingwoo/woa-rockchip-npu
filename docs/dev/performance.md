@@ -148,10 +148,12 @@ prompt, 128 tokens, `-t 4 --spec 0` (the Linux protocol of r572). Medians of
 A decode token is 112 rounds, a round is one job on each core. In a round
 (int8 / int4, us): three `D3DKMTRender` calls one after the other 93 / 86,
 of them 18 / 15 a call inside the driver; the CPU's share of the rows 178 /
-58; then the wait 101 / 105. A job starts 36 to 42 us after its render
-returned (dxgkrnl's scheduler; 17 to 26 us when the CPU is otherwise idle)
-and its end is seen 3 to 13 us after the interrupt. One run each, same
-text in every arm:
+58; then the wait 101 / 105. The last job of a round starts 36 to 42 us
+after its render returned (dxgkrnl's scheduler; the first two 13 to 19 us,
+before the pool takes the fast cores for the CPU's share) and its end is
+seen 3 to 13 us after the interrupt. The NPU's own time for a decode job is
+121, 160 and 148 us on cores 0, 1 and 2 with int8 and 78, 93 and 88 us with
+int4. One run each, same text in every arm:
 
 | changed | int4 | int8 |
 |---|---|---|
