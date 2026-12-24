@@ -3,7 +3,7 @@
  *
  * Every (block, register) outside the PC block that charsiu's RK3588 emitter
  * (rk3588_emit_matmul, src/job_rk3588.c) writes, from charsiu c42e2f3112b8
- * (external/charsiu, GPL-2.0), over the 2558 jobs of r88gen's grid, and the
+ * (external/charsiu, GPL-2.0), over the 3030 jobs of r88gen's grid, and the
  * registers whose value moves with a buffer (the address registers).
  * Each list entry is the block (RKNPU_RC_TARGET) << 16 | the register
  * offset. SUBMIT on an RK3588 refuses any other register (rknpu_regcmd.h).
