@@ -297,6 +297,16 @@ jobs:
         run: |
           & .\port\test\calibrate.ps1 -Package 'pkg dir' -Model SmolLM2-135M-Instruct-Q4_0.gguf -Table SmolLM2-135M-Instruct-Q4_0.gguf.aclip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/download-artifact@v4
+        with:
+          name: charsiu-m7-arm64
+          path: tools
+      - name: What counts as available memory
+        shell: powershell
+        run: |
+          & fsutil file createnew big.bin 629145600 | Out-Null
+          & .\tools\memavail.exe big.bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: The memory plan is on, whatever the weights
         shell: powershell
         run: |
