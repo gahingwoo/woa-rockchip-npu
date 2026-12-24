@@ -410,7 +410,7 @@ jobs:
           $cert = New-SelfSignedCertificate -Type CodeSigningCert `
                     -Subject 'CN=woa-rockchip-npu test signing' `
                     -CertStoreLocation Cert:\CurrentUser\My `
-                    -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5)
+                    -HashAlgorithm SHA256 -NotBefore (Get-Date '2026-01-01') -NotAfter (Get-Date).AddYears(5)
           $pfx = Join-Path $env:RUNNER_TEMP 'rknpu-test.pfx'
           Export-PfxCertificate -Cert $cert -FilePath $pfx `
             -Password (ConvertTo-SecureString $pfxPw -Force -AsPlainText) | Out-Null

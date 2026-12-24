@@ -57,6 +57,7 @@ K="--known tools/checks/known.txt"
 run inf-files   both tools/checks/inf.py $K drivers
 run scripts     both tools/checks/scripts.py $K tools drivers win
 run interrupts  both tools/checks/isr.py $K --root NmInterruptRoutine drivers
+run cert-dates  both tools/checks/cert.py
 }
 run interface   tool rknputest -- selftest
 run jobs        tool "${FAKE[@]}" m3 --iters 2 --map
