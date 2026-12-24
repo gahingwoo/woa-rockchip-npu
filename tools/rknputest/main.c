@@ -1393,7 +1393,7 @@ static int cmd_cut(int argc, char **argv)
     for (busy = 0; busy < 2 && !rc; busy++)
         for (i = 0; i < times * M3_CORES && !rc; i++) {
 #ifdef _WIN32
-            struct m6_par p;
+            struct m6_par p = { 0 };
             HANDLE th = NULL;
 #endif
             c = i % M3_CORES;
@@ -1401,7 +1401,6 @@ static int cmd_cut(int argc, char **argv)
             fflush(stdout);
 #ifdef _WIN32
             if (busy) {
-                memset(&p, 0, sizeof(p));
                 p.core = p.win = 1 - c;
                 p.iters = 20;
                 p.rc = 1;
