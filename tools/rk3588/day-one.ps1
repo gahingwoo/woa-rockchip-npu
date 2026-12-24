@@ -25,6 +25,16 @@
 # columns) and broke the patterns below; and the script's folder is found
 # after param(), where 5.1 can leave $PSScriptRoot empty.
 #
+# -Weights picks step 3's weights. int8 is the default and the only mode
+# 9363d6e93c06e3ac belongs to. int4 (W4A8): the CPU arm is charsiu's CPU
+# reference of the same arithmetic (CHARSIU_NPU=0 with CHARSIU_NPU_W4V=1,
+# group and K slice 1024, and MODEL.gguf.aclip when it is beside the model),
+# the NPU arms add CHARSIU_NPU3588_W4=1, and all three must give one hash,
+# which is printed. auto sets neither variable for the NPU arms, so charsiu's
+# own rule decides; that rule runs only with the NPU on, so there is no CPU
+# arm and the two NPU arms must agree. -Want HASH asks for a value. Each NPU
+# line says which weights charsiu ran; int4 asked and int8 run is a failure.
+#
 # Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0-only
 
@@ -32,14 +42,18 @@ param(
     [Parameter(Mandatory = $true)][string]$Model,
     [string]$Corpus = '',
     [int]$Cores = 1,
-    [string]$Bin = ''
+    [string]$Bin = '',
+    [ValidateSet('int8', 'int4', 'auto')][string]$Weights = 'int8',
+    [string]$Want = ''
 )
 
 $ErrorActionPreference = 'Continue'
 $Here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $Bin) { $Bin = $Here }
 if (-not $Corpus) { $Corpus = Join-Path $Here 'long.txt' }
-$Want = '9363d6e93c06e3ac'       # the CPU reference, the same on the board under Linux and Windows
+# the CPU reference in int8, the same on the board under Linux and Windows
+if (-not $Want -and $Weights -eq 'int8') { $Want = '9363d6e93c06e3ac' }
+$Want = $Want.ToLower()
 $ModelMd5 = '45f23a28'
 $Log = Join-Path $Here ('log-rk3588-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Force -Path $Log | Out-Null
@@ -88,7 +102,9 @@ function Run([string]$exe, [string[]]$a, [string]$out) {
 
 if (-not (Test-Path $Model)) { Stop-At 0 "no model at $Model" }
 $m = (Get-FileHash -Algorithm MD5 $Model).Hash.ToLower().Substring(0, 8)
-if ($m -ne $ModelMd5) { Stop-At 0 "model md5 $m, not ${ModelMd5}: the reference hash belongs to another file" }
+# only the int8 reference is tied to one file; any other hash is this run's own
+if ($Want -eq '9363d6e93c06e3ac' -and $m -ne $ModelMd5) { Stop-At 0 "model md5 $m, not ${ModelMd5}: the reference hash belongs to another file" }
+Say "model: $(Split-Path -Leaf $Model), md5 $m"
 if (-not (Test-Path $Corpus)) { Stop-At 0 "no corpus at $Corpus" }
 
 Say '== 1. rk3588_gemm_test (Mesa''s int8 program)'
@@ -125,17 +141,43 @@ if (-not $line -or $line -notmatch '^(\d+) of (\d+) pass$' -or $Matches[1] -ne $
 if (Select-String -Path $out -Pattern 'VOID' -Quiet) { Stop-At 2 "--i32 --tiled 2048 2048: a VOID row ($out)" }
 Say "  --i32 --tiled 2048 2048: $line"
 
-Say "== 3. charsiu_ppl, CPU and NPU on $Cores core(s), logits fnv64 against $Want"
+Say "== 3. charsiu_ppl, $(if ($Weights -eq 'auto') { 'NPU' } else { 'CPU and NPU' }) on $Cores core(s), weights asked: $Weights, logits fnv64 $(if ($Want) { "against $Want" } else { 'one value for every arm' })"
+# the weights charsiu says it ran (npu-bench.ps1 has the same)
+function Weights-Ran([string]$t) {
+    if ($t -match 'charsiu: rk3588 int8 weights \(w8a8\)') { return 'int8' }
+    if ($t -notmatch 'charsiu: rk3588 int4 weights \(W4A8\)') { return '?' }
+    if ($t -match 'plain int4 steps|the int4 steps stay plain') { return 'int4 plain' }
+    if ($t -match "with the step table|int4 steps chosen by calibration|int4 steps from this model's own calibration") { return 'int4 table' }
+    if ($t -match 'without a step table for this file') { return 'int4 plain' }
+    return 'int4 ?'
+}
+$script:Ref = $Want     # without a fixed value, the first arm's hash
 function Arm([string]$tag, [string]$npu, [string[]]$extra) {
     $out = Join-Path $Log "3-$tag.txt"
-    $env:CHARSIU_NPU_QUANT = '1'; $env:CHARSIU_NPU_W4V = '0'; $env:CHARSIU_NPU3588_W4 = '0'
+    foreach ($v in 'CHARSIU_NPU_W4V', 'CHARSIU_NPU3588_W4', 'CHARSIU_NPU_W4_GROUP', 'CHARSIU_NPU_KMAX', 'CHARSIU_NPU_W4_ACLIP') {
+        Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+    }
+    $env:CHARSIU_NPU_QUANT = '1'
+    if ($Weights -eq 'int8') { $env:CHARSIU_NPU_W4V = '0'; $env:CHARSIU_NPU3588_W4 = '0' }
+    if ($Weights -eq 'int4') {
+        $env:CHARSIU_NPU_W4V = '1'; $env:CHARSIU_NPU_W4_GROUP = '1024'; $env:CHARSIU_NPU_KMAX = '1024'
+        if ($npu -ne '0') { $env:CHARSIU_NPU3588_W4 = '1' }
+        if (Test-Path -LiteralPath "$Model.aclip") { $env:CHARSIU_NPU_W4_ACLIP = "$Model.aclip" }
+    }
     $env:CHARSIU_NPU = $npu; $env:CHARSIU_NPU3588_CORES = "$Cores"
     $rc = Run 'charsiu_ppl.exe' (@($Model, $Corpus, '-n', '64') + $extra) $out
     if ($rc -ne 0) { Stop-At 3 "$tag exited $rc ($out)" }
     $h = (Select-String -Path $out -Pattern 'logits fnv64 ([0-9a-f]{16})' | Select-Object -Last 1)
     if (-not $h) { Stop-At 3 "$tag printed no logits fnv64 ($out)" }
     $hv = $h.Matches[0].Groups[1].Value
-    if ($hv -ne $Want) { Stop-At 3 "$tag logits fnv64 $hv, want $Want ($out)" }
+    # the weights first: other weights give another hash, and this says why
+    if ($npu -ne '0') {
+        $script:Ran = Weights-Ran ([IO.File]::ReadAllText($out))
+        if ($Weights -eq 'int4' -and $script:Ran -notlike 'int4*') { Stop-At 3 "${tag}: asked for int4 weights, charsiu ran $($script:Ran) ($out says why)" }
+        if ($Weights -eq 'int8' -and $script:Ran -ne 'int8') { Stop-At 3 "${tag}: asked for int8 weights, charsiu ran $($script:Ran) ($out)" }
+    }
+    if (-not $script:Ref) { $script:Ref = $hv }
+    if ($hv -ne $script:Ref) { Stop-At 3 "$tag logits fnv64 $hv, want $($script:Ref) ($out)" }
     return $out
 }
 function Npu-Counts([string]$tag, [string]$out) {
@@ -151,15 +193,18 @@ function Npu-Counts([string]$tag, [string]$out) {
     $refused = [int]$Matches[1]
     if ($calls -le 0) { Stop-At 3 "${tag}: 0 NPU calls ($out)" }
     if ($refused -ne 0) { Stop-At 3 "${tag}: $refused calls refused to the CPU ($out)" }
-    Say "  ${tag}: fnv64 $Want, $calls NPU calls, 0 refused"
+    Say "  ${tag}: fnv64 $($script:Ref), $calls NPU calls, 0 refused, weights $($script:Ran)"
 }
-$null = Arm 'cpu' '0' @()
-Say "  cpu: fnv64 $Want"
+if ($Weights -ne 'auto') {
+    $null = Arm 'cpu' '0' @()
+    Say "  cpu: fnv64 $($script:Ref)$(if ($Weights -eq 'int4') { ' (the CPU reference of the int4 arithmetic)' })"
+}
 $o = Arm 'npu' '1' @()
 Npu-Counts 'npu' $o
 $o = Arm 'npu-batch' '1' @('--batch')
 Npu-Counts 'npu-batch' $o
 
-Say "== steps 1 to 3 PASS on $Cores core(s). Next: -Cores 3, then speed"
+if (-not $Want) { Say "  logits fnv64 $($script:Ref) has no fixed value for these weights: compare it with the same charsiu_ppl command on Linux" }
+Say "== steps 1 to 3 PASS on $Cores core(s), weights $($script:Ran). Next: -Cores 3, then speed"
 Say "logs: $Log"
 exit 0
