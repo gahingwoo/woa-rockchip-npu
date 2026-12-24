@@ -178,7 +178,7 @@ cs rm -f "$F" | grep -q 'removed' || fail "rm -f"
 # ---- a sha256 that does not match deletes the download
 sed -i "s/$SHA/$(printf '%064d' 0)/" "$T/mirror/api/models/$REPO/tree/main"
 cs pull smollm2-135m-q4 > "$T/bad.out" 2>&1 && fail "a wrong sha256 was accepted"
-grep -q 'Hugging Face publishes 0000' "$T/bad.out" || { cat "$T/bad.out"; fail "the mismatch message"; }
+grep -qF "$HF_ENDPOINT publishes 0000" "$T/bad.out" || { cat "$T/bad.out"; fail "the mismatch message"; }
 ls "$T/home/models" | grep -q . && fail "a download with a wrong sha256 was kept"
 
 # ---- the installer's dry run, three ways in

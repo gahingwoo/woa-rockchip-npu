@@ -278,6 +278,8 @@ jobs:
           tar -C "$RUNNER_TEMP/pwsh" -xzf "$RUNNER_TEMP/$f"
           chmod +x "$RUNNER_TEMP/pwsh/pwsh"
           echo "PWSH=$RUNNER_TEMP/pwsh/pwsh" >> "$GITHUB_ENV"
+      - name: ModelScope when Hugging Face cannot be reached
+        run: sh win/test/mirror.sh
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/model

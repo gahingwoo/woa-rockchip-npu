@@ -469,7 +469,7 @@ function Install-Charsiu {
         if ($free -ge 0 -and $free -lt 900) {
             Bad "$free MB is not enough for a model and its weight cache. Free some space, or set CHARSIU_MODELS to a larger drive, then run charsiu pull."
         } elseif ($o.DryRun) {
-            Would "charsiu pull $pick   (sha256 against Hugging Face, then the gate)"
+            Would "charsiu pull $pick   (its sha256, then the gate)"
         } elseif ($o.Yes -or (Ask "Fetch $pick now?" $true)) {
             $rc = & $runCharsiu pull $pick
             if ($rc -ne 0) { Bad "charsiu pull $pick failed ($rc); running it again resumes the download" }

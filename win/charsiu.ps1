@@ -136,6 +136,12 @@ function Get-Curl {
     return ''
 }
 
+function Need-Curl {
+    $c = Get-Curl
+    if (-not $c) { Die 'curl.exe is missing (it ships with Windows 10 1803 and later)' }
+    return $c
+}
+
 # Run a program and hand back what it printed, both streams, as text. NOT
 # `& exe 2>&1`: Windows PowerShell turns every stderr line into an error
 # record, and under ErrorActionPreference Stop the first one ends the script.
@@ -436,6 +442,129 @@ function Get-HfSha256([string]$Repo, [string]$File) {
     return ''
 }
 
+# SOURCES, as in charsiu-get. huggingface.co cannot be reached from mainland
+# China, ModelScope can. With no choice made (auto) Hugging Face is asked first,
+# and when it does not answer (no DNS, no connection, a reset; NOT a 404)
+# ModelScope is used.
+#
+#   CHARSIU_MODEL_SOURCE=auto|huggingface|modelscope, or [pull] source in the
+#   config. HF_ENDPOINT wins over both: that server and no other.
+#
+# These are the zoo files ModelScope has with the same size and sha256
+# (compared with Hugging Face on 2026-12-24). One that is not in the list, or
+# any other repository, is used from ModelScope only if the same repository
+# there has the same file. The list is charsiu-get's (MIRRORS), kept in this
+# file so that a package without it cannot be made; win/test/frontdoor.sh
+# compares the two.
+#
+#   repo | file | bytes | sha256 | repo on ModelScope, when it has another name
+$ModelScope = 'https://modelscope.cn'
+$Mirrors = @'
+bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|91893088|bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03
+bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q8_0.gguf|144811360|5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
+bartowski/SmolLM2-360M-Instruct-GGUF|SmolLM2-360M-Instruct-Q4_0.gguf|229733280|c3608933eb6e5763b87f769bda40c204dc158333668c7af214644fe39da58627
+bartowski/SmolLM2-1.7B-Instruct-GGUF|SmolLM2-1.7B-Instruct-Q4_0.gguf|993874912|99b866e77adee858930244229afa833dbe3372a7bf122905ea506119c6911ae8
+TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF|tinyllama-1.1b-chat-v1.0.Q4_0.gguf|637699456|da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
+bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_0.gguf|773025920|fa0390e7c043f89ae1847bd6682d748041a99d4ef3de0e0b27d33b6af97a8be8
+bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q8_0.gguf|1321083008|432f310a77f4650a88d0fd59ecdd7cebed8d684bafea53cbff0473542964f0c3
+unsloth/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_1.gguf|831746080|a8bfc798acebfbadf78fb90f21ab5e6464f652dca08f32e188ef03c8b96003e9
+bartowski/Llama-3.2-3B-Instruct-GGUF|Llama-3.2-3B-Instruct-Q4_0.gguf|1921909280|4d491003bf6b470e4d04233824c5c939b76d6c81974ba17a3ff207343e1d8e85
+bartowski/Qwen2.5-1.5B-Instruct-GGUF|Qwen2.5-1.5B-Instruct-Q4_0.gguf|937535744|a5ab77ebbd1d6d70250ff415339935bebac619b7acc508f71545f08231369dc1
+bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf|937535776|1165e56fbe4751906354a065e0d1d84e7db0352750929d6fe508fd0565f650a4
+bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2182468896|6e0a4c93fe5db9408348cd2cbd15eee6f448efe6f91255a208c2d28701259b1d
+unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1811456544|7077558daebcbb2b598aef526e420f82517d766084aff0e03950c56b86429622
+ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|428970080|da2572f16c06133561ce56accaa822216f2391ef4d37fba427801cd6736417d4
+ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|804753632|361cc68159042c36ebff7715dc5a2e4612153e88f3e9c9c234820849d6dc9e1d
+unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1056782912|c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5
+unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1834426944|0becaa825564295d82e9af4d008bca5f8b7f5f73bf1c6a0b58f7c53ef26b47fd
+unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_0.gguf|2375773280|e0ba675d86ab277c61701c6793659b2ae801d95e3be791464c321e6fbf613be2
+unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|291546144|d156a5159f2f79c1b1d53c7c1cc20f1ff28ab8d00f17a292620aad13399b9698
+unsloth/gemma-3-1b-it-GGUF|gemma-3-1b-it-Q4_0.gguf|721918496|27ee88e03be02e9ba73def9a819d570d8ad73716e50769e87f374ae394b0276e
+unsloth/gemma-3-4b-it-GGUF|gemma-3-4b-it-Q4_0.gguf|2370065536|a3aa2db653fc95923d76e5d9039861d56f10dfb3c906afe6bcf8f72340ef2cbf
+ggml-org/gemma-4-E2B-it-GGUF|gemma-4-E2B-it-Q4_0.gguf|2841481184|8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
+ggml-org/SmolVLM-256M-Instruct-GGUF|SmolVLM-256M-Instruct-Q8_0.gguf|175054528|2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65
+ggml-org/SmolVLM-256M-Instruct-GGUF|mmproj-SmolVLM-256M-Instruct-Q8_0.gguf|103769856|7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd
+ggml-org/SmolVLM-500M-Instruct-GGUF|SmolVLM-500M-Instruct-Q8_0.gguf|436806912|9d4612de6a42214499e301494a3ecc2be0abdd9de44e663bda63f1152fad1bf4
+ggml-org/SmolVLM-500M-Instruct-GGUF|mmproj-SmolVLM-500M-Instruct-Q8_0.gguf|108783360|d1eb8b6b23979205fdf63703ed10f788131a3f812c7b1f72e0119d5d81295150
+ggerganov/whisper.cpp|ggml-tiny.en.bin|77704715|921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f|cjc1887415157/whisper.cpp
+ggerganov/whisper.cpp|ggml-base.en.bin|147964211|a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002|cjc1887415157/whisper.cpp
+'@
+
+function Get-SourceChoice {
+    if ($env:HF_ENDPOINT) { return 'endpoint' }
+    $s = $env:CHARSIU_MODEL_SOURCE
+    if (-not $s) { $s = Get-Ini 'pull' 'source' }
+    if (-not $s) { return 'auto' }
+    if (@('auto', 'huggingface', 'modelscope') -notcontains $s) {
+        Die "CHARSIU_MODEL_SOURCE (or [pull] source) is '$s'; it takes auto, huggingface or modelscope" 2
+    }
+    return $s.ToLowerInvariant()
+}
+
+# ModelScope's file list. Status: ok, absent (no such repository), down.
+function Get-ModelScopeFiles([string]$Repo) {
+    $r = Invoke-Captured (Need-Curl) @('-fsL', '--connect-timeout', '10', '--max-time', '60',
+        "$ModelScope/api/v1/models/$Repo/repo/files?Revision=master")
+    if ($r.Code -eq 22) { return [pscustomobject]@{ Status = 'absent'; Files = @() } }
+    if ($r.Code -ne 0) { return [pscustomobject]@{ Status = 'down'; Files = @() } }
+    try { $files = @((ConvertFrom-Json $r.Out).Data.Files | Where-Object { $_ }) }
+    catch { return [pscustomobject]@{ Status = 'down'; Files = @() } }
+    return [pscustomobject]@{ Status = 'ok'; Files = $files }
+}
+
+# Where ModelScope has a file: Status ok, absent or down. For a file in the
+# list above the sha256 has to be the one listed there.
+function Find-OnModelScope([string]$Repo, [string]$File) {
+    $at = $Repo; $pin = ''
+    foreach ($l in $Mirrors -split "`r?`n") {
+        $c = $l.Split('|')
+        if ($c.Count -ge 4 -and $c[0] -eq $Repo -and $c[1] -eq $File) {
+            $pin = $c[3]
+            if ($c.Count -ge 5) { $at = $c[4] }
+        }
+    }
+    $r = [pscustomobject]@{ Status = ''; Name = 'ModelScope'; Url = "$ModelScope/models/$at/resolve/master/$File"; Size = [int64]0; Sha = '' }
+    $list = Get-ModelScopeFiles $at
+    $r.Status = $list.Status
+    if ($r.Status -ne 'ok') { return $r }
+    $f = $list.Files | Where-Object { $_.Path -ceq $File } | Select-Object -First 1
+    if (-not $f -or -not $f.Sha256) { $r.Status = 'absent'; return $r }
+    $r.Sha = ([string]$f.Sha256).ToLowerInvariant(); $r.Size = [int64]$f.Size
+    if ($pin -and $r.Sha -ne $pin) {
+        Warn "ModelScope's $File is not the file charsiu lists (sha256 $($r.Sha)); not used"
+        $r.Status = 'absent'
+    }
+    return $r
+}
+
+function Stop-NoSource {
+    Die "no model source can be reached: neither huggingface.co nor modelscope.cn answers.`n  Check the network and run the same command again. A model file you already`n  have works too: charsiu run FILE.gguf"
+}
+
+# Where a file of a Hugging Face repository is fetched from: Name, Url, and the
+# Size and Sha it has there when they are known.
+function Select-Source([string]$Url, [string]$Repo, [string]$File) {
+    $face = [pscustomobject]@{ Status = 'ok'; Name = 'Hugging Face'; Url = $Url; Size = [int64]0; Sha = '' }
+    $choice = Get-SourceChoice
+    if ($choice -eq 'endpoint') { $face.Name = $HF }
+    $why = ''
+    if ($choice -eq 'auto') {
+        # HEAD, to the end of the redirects: the files are on another host
+        $h = Invoke-Captured (Need-Curl) @('-sIL', '--connect-timeout', '10', '--max-time', '30', $Url)
+        if ($h.Code -ne 0) { $why = ', because Hugging Face does not answer' }
+        elseif ($h.Out -match '(?im)^x-linked-etag:\s*"?([0-9a-f]{64})"?\s*$') { $face.Sha = $Matches[1] }
+    }
+    if ($choice -ne 'modelscope' -and -not $why) { Say "source: $($face.Name)"; return $face }
+    $ms = Find-OnModelScope $Repo $File
+    if ($ms.Status -eq 'down') {
+        if ($why) { Stop-NoSource }
+        Die 'modelscope.cn cannot be reached (CHARSIU_MODEL_SOURCE=auto tries Hugging Face too)'
+    }
+    if ($ms.Status -ne 'ok') { Die "ModelScope has no $Repo/$File that charsiu can use$why; there is no other source for this one" }
+    Say "source: ModelScope (modelscope.cn)$why"
+    return $ms
+}
+
 function Get-PartBytes([string]$Part) {
     if (Test-Path -LiteralPath $Part) { return [int64](Get-Item -LiteralPath $Part).Length }
     return [int64]0
@@ -456,13 +585,13 @@ function Get-PartBytes([string]$Part) {
 #
 # NOT curl --retry: it throws away what the failed attempt wrote and starts
 # that attempt over. Only options curl 7.55 has: Windows 10 ships that one.
-function Save-Url([string]$Url, [string]$Part) {
-    $curl = Get-Curl
-    if (-not $curl) { Die 'curl.exe is missing (it ships with Windows 10 1803 and later)' }
+function Save-Url([string]$Url, [string]$Part, [int]$AtMost = 0) {
+    $curl = Need-Curl
     $quiet = $env:CHARSIU_NO_PROGRESS -or [Console]::IsErrorRedirected
     $bps = 1024; if ($env:CHARSIU_STALL_BPS) { $bps = [int]$env:CHARSIU_STALL_BPS }
     $secs = 30; if ($env:CHARSIU_STALL_SECS) { $secs = [int]$env:CHARSIU_STALL_SECS }
     $giveup = 300; if ($env:CHARSIU_GET_GIVEUP_SECS) { $giveup = [int]$env:CHARSIU_GET_GIVEUP_SECS }
+    if ($AtMost -gt 0) { $giveup = [math]::Min($giveup, $AtMost) }
     $cap = 20; if ($env:CHARSIU_GET_BACKOFF_SECS) { $cap = [int]$env:CHARSIU_GET_BACKOFF_SECS }
     $a = @('-fL', '--connect-timeout', '15', '--speed-limit', "$bps", '--speed-time', "$secs",
            '-C', '-', '-o', $Part)
@@ -493,6 +622,23 @@ function Save-Url([string]$Url, [string]$Part) {
         Say "$why, resuming at $([int64][math]::Floor($now / 1MB)) MB in $wait s (attempt $try, nothing new for $idle s of $giveup)"
         Start-Sleep -Seconds $wait
     }
+}
+
+# Save-Url, and in auto mode a Hugging Face download that has brought nothing
+# new for a minute goes on from ModelScope, where the part stopped. Only when
+# both publish the same sha256: two different files would make one broken one.
+# $Src then says ModelScope.
+function Save-Model($Src, [string]$Part, [string]$Repo, [string]$File) {
+    if ($Src.Name -ne 'Hugging Face' -or -not $Src.Sha -or (Get-SourceChoice) -ne 'auto') { return (Save-Url $Src.Url $Part) }
+    $rc = Save-Url $Src.Url $Part 60
+    # done, or something another server does not mend: a refusal, a full disk
+    if (@(0, 22, 23) -contains $rc) { return $rc }
+    $ms = Find-OnModelScope $Repo $File
+    if ($ms.Status -eq 'ok' -and $ms.Sha -eq $Src.Sha) {
+        Say 'source: ModelScope (modelscope.cn), because Hugging Face stopped sending'
+        $Src.Name = $ms.Name; $Src.Url = $ms.Url
+    }
+    return (Save-Url $Src.Url $Part)
 }
 
 # The config names what was fetched when what it names is not here. A model
@@ -532,24 +678,35 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
             Die "$Models has ${free} MB free and this needs about ${WantMB} MB (and its weight cache about as much again on the first run)"
         }
     }
-    Say "fetching $Base$(if ($WantMB) { ", about $WantMB MB" })"
-    $rc = Save-Url $Url $part
+    $src = [pscustomobject]@{ Name = ''; Url = $Url; Size = [int64]0; Sha = '' }
+    if ($Repo) { $src = Select-Source $Url $Repo $Base }
+    # a part as long as the file is the file; a server answers 416 to the rest of it
+    if ($src.Size -gt 0 -and (Get-PartBytes $part) -gt $src.Size) { Remove-Item -LiteralPath $part -Force }
+    if ($src.Size -gt 0 -and (Get-PartBytes $part) -eq $src.Size) {
+        Say 'the whole file is already here; checking it'
+        $rc = 0
+    } else {
+        Say "fetching $Base$(if ($WantMB) { ", about $WantMB MB" })"
+        $rc = Save-Model $src $part $Repo $Base
+    }
     if ($rc -ne 0) {
         $got = 0
         if (Test-Path -LiteralPath $part) { $got = [int]((Get-Item -LiteralPath $part).Length / 1MB) }
         Die "the download stopped after $got MB of about $WantMB MB (curl $rc).`n  It does not start over: the part that arrived is kept in`n    $part`n  and running the same command again picks up where it stopped."
     }
     if ($Repo) {
-        $want = Get-HfSha256 $Repo $Base
+        $want = ''
+        if ($src.Name -ne 'ModelScope') { $want = Get-HfSha256 $Repo $Base }
+        if (-not $want) { $want = $src.Sha }
         if (-not $want) {
             Warn "could not read the published sha256 for $Base; the gate alone decides"
         } else {
             $got = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($got -ne $want.ToLowerInvariant()) {
                 Remove-Item -LiteralPath $part -Force
-                Die "sha256 of $Base is $got, and Hugging Face publishes $want.`n  The download was deleted; running the same command again fetches it fresh."
+                Die "sha256 of $Base is $got, and $($src.Name) publishes $want.`n  The download was deleted; running the same command again fetches it fresh."
             }
-            Say "sha256 matches what Hugging Face publishes ($($want.Substring(0, 12))...)"
+            Say "sha256 matches what $($src.Name) publishes ($($want.Substring(0, 12))...)"
         }
     } else {
         Say 'no published hash for a plain URL; the gate alone decides'
@@ -623,10 +780,25 @@ function Invoke-Pull([string[]]$A) {
     if ($arg -match '^[^/\\]+/[^/\\]+$') {
         if ($A.Count -ge 2) { Get-Model "$HF/$arg/resolve/main/$($A[1])" $A[1] 0 $arg; return }
         Say "listing $arg"
-        try {
-            $tree = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Uri "$HF/api/models/$arg/tree/main"
-            $tree | Where-Object { $_.path -like '*.gguf' } | ForEach-Object { Write-Output "  $($_.path)" }
-        } catch { Die "could not list $arg ($($_.Exception.Message))" }
+        $choice = Get-SourceChoice
+        $ms = ($choice -eq 'modelscope')
+        if (-not $ms) {
+            try {
+                $tree = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Uri "$HF/api/models/$arg/tree/main"
+                $tree | Where-Object { $_.path -like '*.gguf' } | ForEach-Object { Write-Output "  $($_.path)" }
+            } catch {
+                # an answer, such as a 404, is an answer; ModelScope is for none
+                if ($choice -ne 'auto' -or $_.Exception.Response) { Die "could not list $arg ($($_.Exception.Message))" }
+                $ms = $true
+            }
+        }
+        if ($ms) {
+            $list = Get-ModelScopeFiles $arg
+            if ($list.Status -eq 'down') { if ($choice -eq 'auto') { Stop-NoSource } else { Die 'modelscope.cn cannot be reached' } }
+            if ($list.Status -ne 'ok') { Die "ModelScope has no repo $arg" }
+            Say 'source: ModelScope (modelscope.cn)'
+            $list.Files | Where-Object { $_.Path -like '*.gguf' } | ForEach-Object { Write-Output "  $($_.Path)" }
+        }
         Write-Output ''
         Write-Output "  charsiu pull $arg <file>   downloads, checks, and keeps it only if it runs."
         return

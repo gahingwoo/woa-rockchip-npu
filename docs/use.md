@@ -30,6 +30,11 @@ From the [latest woa-rockchip release](https://github.com/gahingwoo/woa-rockchip
 Beside each one charsiu keeps a second file that makes the next start fast:
 Llama 3.2 1B takes 2.6 GB in all.
 
+Models come from Hugging Face. Where it cannot be reached, as in mainland
+China, `charsiu pull` takes the same file from ModelScope and says so. To
+always use ModelScope, put `source = modelscope` under `[pull]` in
+`%LOCALAPPDATA%\charsiu\config.ini`.
+
 `charsiu serve --host 0.0.0.0` lets other computers on your network use it.
 There is no password.
 
@@ -49,6 +54,7 @@ the NPU; a second `charsiu` waits.
 |---|---|
 | charsiu says there is no device | Firmware setup: set *NPU (experimental)* to Enabled |
 | no driver | Install the driver package and restart |
+| no model source can be reached | Check the network. A model file you already have works too: `charsiu run <file.gguf>` |
 | no access | Restart once after installing the tools |
 | About 3 tokens a second | The CPU is doing the work: `charsiu doctor` says why |
 | Fast at first, then slower | Heat: fit a fan |
