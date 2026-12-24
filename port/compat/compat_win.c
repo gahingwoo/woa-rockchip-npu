@@ -196,6 +196,28 @@ static int anon_unmap(void *addr)
 	return hit;
 }
 
+/*
+ * The views of files, for charsiu_compat_mem_available(): a model, its vision
+ * tower, weight caches. One too many is only not counted there.
+ */
+#define VIEW_MAX 32
+static struct { const char *at; size_t len; } views[VIEW_MAX];
+static SRWLOCK view_lock = SRWLOCK_INIT;
+
+static void view_note(void *addr, size_t len)
+{
+	int i;
+
+	AcquireSRWLockExclusive(&view_lock);
+	for (i = 0; i < VIEW_MAX && views[i].at != (len ? NULL : addr); i++)
+		;
+	if (i < VIEW_MAX) {
+		views[i].at = len ? addr : NULL;
+		views[i].len = len;
+	}
+	ReleaseSRWLockExclusive(&view_lock);
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 {
 	HANDLE fh, mh;
@@ -232,6 +254,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 		errno = ENOMEM;
 		return MAP_FAILED;
 	}
+	view_note(p, len);
 	return p;
 }
 
@@ -240,6 +263,7 @@ int munmap(void *addr, size_t len)
 	(void)len;
 	if (anon_unmap(addr))
 		return 0;
+	view_note(addr, 0);
 	return UnmapViewOfFile(addr) ? 0 : -1;
 }
 
@@ -536,24 +560,52 @@ static int cpu_file(const char *path, char *buf, size_t n)
 
 /*
  * What a program can still use without paging, as Linux's MemAvailable means
- * it. ullAvailPhys counts free pages and the file cache, but not the pages of
- * a mapped file while they are in some process's working set, and charsiu
- * reads the whole model through a mapping: 1 GB of clean pages that Windows
- * takes back when it needs them would look used. Ours are added back.
+ * it. ullAvailPhys counts free pages and the standby list, which is the file
+ * cache, but not the pages of a mapped file while they are in some process's
+ * working set, and charsiu reads the whole model through a mapping: 1 GB of
+ * clean pages that Windows takes back when it needs them would look used.
+ *
+ * So the pages of our own file views that are in our working set are added.
+ * Only those: a page Windows took out of it is on the standby list and in
+ * ullAvailPhys already, and private memory, the NPU's buffers and shared
+ * sections that are no file do not give way. Every 16th page is asked about.
+ * test/memavail.c checks all of it on Windows.
  */
+#define VIEW_STEP 16
+
+static unsigned long long views_resident(void)
+{
+	PSAPI_WORKING_SET_EX_INFORMATION w[512];
+	unsigned long long pages = 0;
+	int i;
+
+	AcquireSRWLockShared(&view_lock);
+	for (i = 0; i < VIEW_MAX; i++) {
+		size_t at = 0;
+
+		while (views[i].at && at < views[i].len) {
+			int n = 0, k;
+
+			for (; n < 512 && at < views[i].len; n++, at += VIEW_STEP * 4096)
+				w[n].VirtualAddress = (void *)(views[i].at + at);
+			if (!K32QueryWorkingSetEx(GetCurrentProcess(), w, (DWORD)(n * sizeof(w[0]))))
+				break;
+			for (k = 0; k < n; k++)
+				pages += w[k].VirtualAttributes.Valid && w[k].VirtualAttributes.Shared;
+		}
+	}
+	ReleaseSRWLockShared(&view_lock);
+	return pages * VIEW_STEP * 4096;
+}
+
 unsigned long long charsiu_compat_mem_available(void)
 {
 	MEMORYSTATUSEX ms;
-	PROCESS_MEMORY_COUNTERS_EX pc;
-	unsigned long long mapped = 0;
+	unsigned long long mapped = views_resident();
 
 	ms.dwLength = sizeof(ms);
 	if (!GlobalMemoryStatusEx(&ms))
 		return 0;
-	/* private pages that are paged out make this too small, never too big */
-	if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pc, sizeof(pc)) &&
-	    pc.WorkingSetSize > pc.PrivateUsage)
-		mapped = pc.WorkingSetSize - pc.PrivateUsage;
 	return ms.ullAvailPhys + mapped < ms.ullTotalPhys ? ms.ullAvailPhys + mapped : ms.ullTotalPhys;
 }
 

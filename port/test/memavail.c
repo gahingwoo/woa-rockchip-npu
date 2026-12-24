@@ -111,10 +111,11 @@ int main(int argc, char **argv)
 
 	touch(p, SIZE);
 	a0 = added();
+	sum0 = charsiu_compat_mem_available() / (double)MB;
 	q = VirtualAlloc(NULL, 300 * MB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	if (!q)
 		return 2;
-	sum0 = charsiu_compat_mem_available() / (double)MB;
+	check("300 MB private, not used yet: added stays", added(), a0, 32);
 	memset(q, 1, 300 * MB);
 	sum1 = charsiu_compat_mem_available() / (double)MB;
 	check("300 MB private: the sum fell by", sum0 - sum1, 300, 160);
