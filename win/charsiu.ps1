@@ -888,6 +888,8 @@ function Invoke-Rm([string[]]$A) {
         Remove-Item -LiteralPath $t -Force
         Write-Output "removed $t"
         if (Test-Path -LiteralPath "$t.wcache") { Remove-Item -LiteralPath "$t.wcache" -Force; Write-Output "removed $t.wcache" }
+        # its int4 step table (charsiu pull) belongs to that file and no other
+        if (Test-Path -LiteralPath "$t.aclip") { Remove-Item -LiteralPath "$t.aclip" -Force; Write-Output "removed $t.aclip" }
         $uc = Get-UserCachePath $t
         if (Test-Path -LiteralPath $uc) { Remove-Item -LiteralPath $uc -Force; Write-Output "removed $uc" }
     }

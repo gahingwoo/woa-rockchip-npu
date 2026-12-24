@@ -187,6 +187,7 @@ pkill -f "$T/bin/charsiu_serve.exe" || true
 cs rm "$F" > /dev/null 2>&1 && fail "rm removed the model in use"
 cs rm -f "$F" | grep -q 'removed' || fail "rm -f"
 [ ! -f "$T/home/models/$F" ] && [ ! -f "$T/home/models/$F.wcache" ] || fail "rm left a file"
+[ ! -f "$T/home/models/$F.aclip" ] || fail "rm left the model's step table"
 
 # ---- a sha256 that does not match deletes the download
 sed -i "s/$SHA/$(printf '%064d' 0)/" "$T/mirror/api/models/$REPO/tree/main"
