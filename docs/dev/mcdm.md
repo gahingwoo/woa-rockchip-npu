@@ -288,7 +288,8 @@ the per-engine reset and Task Manager's graphs are as before. No fence
 signal is sent with a round; a WAIT that has to sleep asks for one. It needs
 a driver that says `RKNPU_MCDM_CAP_ROUND`; with an older one the switch does
 nothing. If Windows or the driver refuses a round, charsiu says so once,
-renders that round's jobs one by one and stays with that. A round with
+renders that round's jobs one by one and stays with that; it also stops
+sending rounds when a job that went out in one never ends. A round with
 fewer jobs than cores starts late (at the next call), so the switch is for
 the default, all cores. With `CHARSIU_RKNPU_STATS=1` a line `rknpumcdm
 rounds` says how many rounds went out in one render. Not run on a board:

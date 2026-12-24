@@ -1318,6 +1318,15 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     default:
         k->timeouts++;
         o.result = RKNPU_JOB_TIMEOUT;
+        /* CHARSIU_MCDM_ROUND: a job that went out in a round and never ended.
+         * Should dxgkrnl have rendered the round on its first context only,
+         * the other cores got no job at all: no more rounds either way */
+        if (k->round) {
+            k->round = 0;
+            k->round_failed++;
+            fprintf(stderr, "charsiu: rknpumcdm: job %llu, sent in a round, did not end: one render a job from "
+                    "now on (CHARSIU_MCDM_ROUND)\n", w.seqno);
+        }
         break;
     }
     if (slept)
