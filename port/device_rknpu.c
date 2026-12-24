@@ -180,6 +180,8 @@ struct charsiu_device {
 	int ucache;                     /* PREP / FINI done here (CHARSIU_RKNPU_UCACHE) */
 	unsigned defer[RKNPU_M7_MAX_CLEAN];     /* FINI_BOs for the next SUBMIT; lock */
 	unsigned ndefer;
+	unsigned long long tr_sub_us;   /* the last SUBMIT, for CHARSIU_RKNPU_TRACE */
+	unsigned tr_drv_us;
 	unsigned long deferred, defer_full, cleaned_by_submit, prepped_by_wait, uc_ops;
 	unsigned long long uc_us;
 	/* the IOCTLs' wall time and what the driver says of it */
@@ -271,6 +273,39 @@ void charsiu_spin_report(void)
 }
 
 /* One WAIT. prep: M7, a buffer handle to PREP_BO in the same IOCTL, or 0. */
+/*
+ * CHARSIU_RKNPU_TRACE=FILE, for a measurement: a line a WAIT, with the time
+ * since the first, the core, the SUBMIT before it (its tasks, wall and driver
+ * time), what the hardware took by the interrupt, and the WAIT's wall time.
+ * Whether a first use is slow in the NPU, in the driver or in neither.
+ */
+static void trace_wait(struct charsiu_device *dev, const rknpu_wait_out *o, unsigned long long t0,
+		       unsigned long long t1)
+{
+	static FILE *f;
+	static int tried;
+	static unsigned long long first;
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+	pthread_mutex_lock(&mu);
+	if (!tried) {
+		const char *e = getenv("CHARSIU_RKNPU_TRACE");
+
+		tried = 1;
+		f = e && *e ? fopen(e, "wb") : NULL;
+		if (f) {
+			setvbuf(f, NULL, _IOFBF, 1 << 20);
+			fprintf(f, "t_us dev core seq tasks submit_us submit_drv_us hw_us wait_us dpc_wake_us\n");
+			first = t0;
+		}
+	}
+	if (f)
+		fprintf(f, "%llu %u %u %llu %u %llu %u %u %llu %u\n", t0 - first, dev->index, o->core,
+			(unsigned long long)o->seqno, o->task_count, dev->tr_sub_us, dev->tr_drv_us,
+			(unsigned)o->hw_us, t1 - t0, (unsigned)o->dpc_wake_us);
+	pthread_mutex_unlock(&mu);
+}
+
 static int wait_once(struct charsiu_device *dev, unsigned ms, unsigned flags,
 		     unsigned prep, rknpu_wait_out *o)
 {
@@ -297,6 +332,7 @@ static int wait_once(struct charsiu_device *dev, unsigned ms, unsigned flags,
 	if (!r && !(flags & RKNPU_WAIT_POLL)) {
 		dev->wait_n++;
 		dev->wait_wall_us += rkx_now_us() - t0;
+		trace_wait(dev, o, t0, rkx_now_us());
 		if (dev->m7) {
 			dev->wait_timed++;
 			dev->irq_dpc_us += o->irq_dpc_us;
@@ -1141,6 +1177,8 @@ static int submit_chunk(struct charsiu_device *dev, rknpu_submit_m7_in *m7)
 		if (!r) {
 			dev->sub_n++;
 			dev->sub_wall_us += rkx_now_us() - ts;
+			dev->tr_sub_us = rkx_now_us() - ts;
+			dev->tr_drv_us = outp->drv_us;
 			dev->sub_drv_us += outp->drv_us;
 			if (got >= sizeof(o8))
 				for (i = 0; i < RKNPU_SUBMIT_PHASES; i++)
