@@ -303,9 +303,13 @@ static int cmd_info(void)
         check(c->pc_version != 0 && c->pc_version != 0xFFFFFFFFu, line);
         if (in.m6_version && in.mem_mode == RKNPU_MEM_IOMMU) {
             /* paging is on once a job has run, off before the first and after a reset */
-            snprintf(line, sizeof(line), "core %u IOMMUs agree (paging %s), no fault", n,
+            snprintf(line, sizeof(line), "core %u IOMMUs agree (paging %s)", n,
                      (c->mmu_status[0] & 1) ? "on" : "off");
-            check((!two || (c->mmu_status[0] & 1) == (c->mmu_status[1] & 1)) && c->mmu_faults == 0, line);
+            check(!two || (c->mmu_status[0] & 1) == (c->mmu_status[1] & 1), line);
+            /* since the driver started: m6 --fault makes some on purpose */
+            if (c->mmu_faults)
+                printf("  [note] core %u: %u IOMMU faults since the driver started, the last at 0x%08x\n", n,
+                       c->mmu_faults, c->last_mmu_fault_addr[c->last_mmu_int_status[1] ? 1 : 0]);
         } else {
             snprintf(line, sizeof(line), "core %u IOMMUs have paging off", n);
             check(!(c->mmu_status[0] & 1) && !(two && (c->mmu_status[1] & 1)), line);
@@ -598,7 +602,7 @@ static int m3_fault_verdict(const rknpu_wait_out *w, unsigned int guard, int hel
 }
 
 static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned int n, unsigned int iters, int map,
-                     int fault, double *rt_min_out, unsigned int win)
+                     int fault, double *rt_out, unsigned int win)
 {
     const struct m3_shape *s = m3_find_shape_w(k, n, win);
     unsigned int rc_slot, in_slot, out_slot, r, i, it;
@@ -880,8 +884,8 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
                m, n, iters, iters > 1 ? "s" : "", hw_min, hw_sum / iters, (double)hw_min / m,
                rt_min, rt_sum / iters, cpu_us, hw_min ? macs / hw_min / 1e3 : 0.0);
     }
-    if (rt_min_out)
-        *rt_min_out = rt_sum / iters;
+    if (rt_out)
+        rt_out[0] = rt_sum / iters, rt_out[1] = rt_min;
     ret = 0;
 out:
     for (i = 0; i < 6; i++)
@@ -1137,7 +1141,8 @@ static int cmd_m6(int argc, char **argv)
 {
     unsigned int mb = 768, iters = 200, c, i;
     int fault = 0, parallel = 1, collide = 0, a, rc = 0, r;
-    double lat[RKNPU_NUM_CORES] = { 0, 0 };
+    double lat[RKNPU_NUM_CORES][2] = { { 0, 0 } };     /* average, best */
+    unsigned int faults0[RKNPU_NUM_CORES] = { 0, 0 };
     rknpu_info info;
 
     for (a = 0; a < argc; a++) {
@@ -1168,6 +1173,8 @@ static int cmd_m6(int argc, char **argv)
         fprintf(stderr, "m6: its streams are the RK3576's; on an RK3588 run charsiu's rk3588_gemm_test\n");
         return 1;
     }
+    for (c = 0; c < RKNPU_NUM_CORES; c++)
+        faults0[c] = info.core[c].mmu_faults;   /* the counters run since the driver started */
     printf("rknputest m6: driver m6 version %u, memory %s, buffers %s\n", info.m6_version,
            info.mem_mode == RKNPU_MEM_IOMMU ? "IOMMU" : "bypass", info.bo_cached ? "cached" : "write-combined");
     if (!info.m6_version || info.mem_mode != RKNPU_MEM_IOMMU) {
@@ -1184,7 +1191,7 @@ static int cmd_m6(int argc, char **argv)
 
     for (c = 0; c < M3_CORES && !rc; c++) {
         printf("latency, core %u:\n", c);
-        rc = m3_run_ex(c, 1, 64, 64, iters, 0, 0, &lat[c], c);
+        rc = m3_run_ex(c, 1, 64, 64, iters, 0, 0, lat[c], c);
     }
 
 #if defined(_WIN32) || defined(RKNPU_FAKE_DEVICE)
@@ -1268,13 +1275,14 @@ static int cmd_m6(int argc, char **argv)
                    info.core[c].jobs_completed, info.core[c].jobs_timed_out, info.core[c].resets,
                    info.core[c].mmu_enables, info.core[c].mmu_faults, info.core[c].cbuf_waits,
                    info.core[c].isr_count, info.core[c].isr_unclaimed);
-        if (!rc && !fault && (info.core[0].mmu_faults || info.core[1].mmu_faults)) {
-            printf("an IOMMU fault was counted with no --fault run\n");
+        if (!rc && !fault && (info.core[0].mmu_faults != faults0[0] || info.core[1].mmu_faults != faults0[1])) {
+            printf("an IOMMU fault was counted during a run without --fault\n");
             rc = 5;
         }
     }
     if (!rc)
-        printf("LATENCY: SUBMIT to WAIT return, 1x64x64, avg %.0f us core 0, %.0f us core 1\n", lat[0], lat[1]);
+        printf("LATENCY: SUBMIT to WAIT return, 1x64x64, avg %.0f us core 0, %.0f us core 1; best %.0f, %.0f\n",
+               lat[0][0], lat[1][0], lat[0][1], lat[1][1]);
     printf("%s\n", rc ? "RKNPU M6: FAILED" : "RKNPU M6: PASS");
     return rc;
 }
