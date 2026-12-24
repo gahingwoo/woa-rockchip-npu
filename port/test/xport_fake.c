@@ -1054,6 +1054,12 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 	return r;
 }
 
+const char *rkx_name(struct rkx *x)
+{
+	(void)x;
+	return "fake";
+}
+
 void rkx_note_outs(struct rkx *x, const unsigned int *handles, unsigned int n)
 {
 	(void)x;

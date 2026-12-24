@@ -54,6 +54,10 @@ unsigned int rkx_queue_depth(struct rkx *x);
  */
 void rkx_note_outs(struct rkx *x, const unsigned int *handles, unsigned int n);
 
+/* Which driver this handle reaches, for the stats line: "rknpu" (KMDF),
+ * "rknpumcdm", or the host test's "fake". */
+const char *rkx_name(struct rkx *x);
+
 /* Sleep about `us` microseconds, or just yield the CPU for 0. */
 void rkx_pause(unsigned int us);
 
