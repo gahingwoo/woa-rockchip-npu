@@ -41,6 +41,14 @@
 # CHARSIU_NPU_WAIT=0 must say the NPU is in use, and a third without it must
 # wait and then run exact on the NPU.
 #
+# -Weights int8 (the default: CHARSIU_NPU3588_W4=0, CHARSIU_NPU_W4V=0, and
+# the hash above), int4 (W4A8 forced, with MODEL.gguf.aclip when it is beside
+# the model) or auto (charsiu's own rule), as in npu-bench.ps1. With int4 and
+# auto there is no fixed hash: every arm must give one and the same, which is
+# printed (-Want HASH asks for a value). Every line says which weights
+# charsiu RAN. Asked for int4 and ran int8, or a call refused to the CPU in a
+# speed run: the script exits 1.
+#
 # Out\summary-<driver>.txt has every row; results.csv every run's. Windows
 # PowerShell 5.1 and PowerShell 7. Run as administrator.
 #
@@ -56,6 +64,8 @@ param(
     [string]$Bin = '',
     [string]$Out = '.\mcdm-bench',
     [ValidateSet('', 'kmdf', 'mcdm')][string]$Expect = '',
+    [ValidateSet('int8', 'int4', 'auto')][string]$Weights = 'int8',
+    [string]$Want = '',
     [string[]]$Arms = @(),
     [switch]$NoMulti
 )
@@ -64,7 +74,10 @@ $ErrorActionPreference = 'Continue'
 $Here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $Bin) { $Bin = $Here }
 if (-not $Corpus) { $Corpus = Join-Path $Here 'long.txt' }
-$Want = '9363d6e93c06e3ac'
+# Qwen3-0.6B-Q4_0 in int8, the first 64 tokens of long.txt (day-one step 3)
+$Int8Hash = '9363d6e93c06e3ac'
+if (-not $Want -and $Weights -eq 'int8') { $Want = $Int8Hash }
+$Want = $Want.ToLower()
 $Dev = 'ACPI\RKCP3588\0'
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -193,9 +206,31 @@ function Run([string]$exe, [string[]]$a, [hashtable]$envs, [string]$out, [bool]$
 
 $base = @{
     CHARSIU_KV16 = '0'; CHARSIU_ATTN_PV_FMA = '0'; CHARSIU_NPU3588_LATTN = '0'
-    CHARSIU_NPU_QUANT = '1'; CHARSIU_NPU_W4V = '0'; CHARSIU_NPU3588_W4 = '0'
+    CHARSIU_NPU_QUANT = '1'
     CHARSIU_NPU = '1'; CHARSIU_NPU3588_CORES = "$Cores"; CHARSIU_RKNPU_STATS = '1'
 }
+if ($Weights -eq 'int8') { $base['CHARSIU_NPU_W4V'] = '0'; $base['CHARSIU_NPU3588_W4'] = '0' }
+if ($Weights -eq 'int4') {
+    $base['CHARSIU_NPU3588_W4'] = '1'; $base['CHARSIU_NPU_W4V'] = '1'
+    $base['CHARSIU_NPU_W4_GROUP'] = '1024'; $base['CHARSIU_NPU_KMAX'] = '1024'
+    if (Test-Path -LiteralPath "$Model.aclip") { $base['CHARSIU_NPU_W4_ACLIP'] = "$((Resolve-Path -LiteralPath "$Model.aclip").Path)" }
+}
+# The weights charsiu says it ran (npu-bench.ps1 has the same): int8, int4
+# table, int4 plain, int4 ?, or ? when it says nothing.
+function Weights-Ran([string]$t) {
+    if ($t -match 'charsiu: rk3588 int8 weights \(w8a8\)') { return 'int8' }
+    if ($t -notmatch 'charsiu: rk3588 int4 weights \(W4A8\)') { return '?' }
+    if ($t -match 'plain int4 steps|the int4 steps stay plain') { return 'int4 plain' }
+    if ($t -match "with the step table|int4 steps chosen by calibration|int4 steps from this model's own calibration") { return 'int4 table' }
+    if ($t -match 'without a step table for this file') { return 'int4 plain' }
+    return 'int4 ?'
+}
+function Weights-Wrong([string]$ran) {
+    if ($Weights -eq 'int4') { return $ran -notlike 'int4*' }
+    if ($Weights -eq 'int8') { return $ran -ne 'int8' }
+    return $false
+}
+$script:Wrong = 0
 function Arm-Env([string]$arm) { $e = $base.Clone(); foreach ($k in $all[$arm].env.Keys) { $e[$k] = $all[$arm].env[$k] }; return $e }
 
 function Calls([string]$t) {
@@ -206,7 +241,8 @@ function Calls([string]$t) {
 
 # ---- correctness, every arm
 $ok = @{}
-Say "== logits fnv64 against $Want, $Cores core(s)"
+$hashOf = @{}
+Say "== logits fnv64$(if ($Want) { " against $Want" } else { ', one value for every arm' }), $Cores core(s), weights asked: $Weights"
 foreach ($arm in $run) {
     $o = Join-Path $Log "ppl-$arm.txt"
     $r = Run 'charsiu_ppl.exe' @($Model, $Corpus, '-n', '64') (Arm-Env $arm) $o $false
@@ -217,9 +253,20 @@ foreach ($arm in $run) {
     # case-sensitive: the stats lines say "timeouts" and "dma errors" (counts),
     # a failure says TIMED OUT, DMA ERROR, IOMMU FAULT
     $bad = $t -cmatch 'OFF after a failure|TIMED OUT|IOMMU FAULT|DMA ERROR|SUBMIT of .* failed'
-    $ok[$arm] = ($r.Code -eq 0 -and $hv -eq $Want -and $cr[0] -gt 0 -and $cr[1] -eq 0 -and -not $bad)
-    Say ("  {0,-16} {1} fnv64 {2}, {3} NPU calls, {4} refused{5}" -f $arm, $(if ($ok[$arm]) { 'PASS' } else { 'FAIL' }), $hv, $cr[0], $cr[1], $(if ($bad) { ', a job failed' } else { '' }))
+    $wr = Weights-Ran $t
+    $hashOf[$arm] = $hv
+    $ok[$arm] = ($r.Code -eq 0 -and $hv -ne 'none' -and (-not $Want -or $hv -eq $Want) -and $cr[0] -gt 0 -and $cr[1] -eq 0 -and -not $bad -and -not (Weights-Wrong $wr))
+    Say ("  {0,-16} {1} fnv64 {2}, {3} NPU calls, {4} refused{5}, weights {6}" -f $arm, $(if ($ok[$arm]) { 'PASS' } else { 'FAIL' }), $hv, $cr[0], $cr[1], $(if ($bad) { ', a job failed' } else { '' }), $wr)
+    if (Weights-Wrong $wr) { Say "    asked for $Weights weights, charsiu ran $wr (ppl-$arm.txt says why)"; $script:Wrong++ }
 }
+# without a fixed value the arms must still agree; that value is the reference
+$hvs = @($run | ForEach-Object { $hashOf[$_] } | Sort-Object -Unique)
+if ($hvs.Count -ne 1) {
+    Say "  FNV64 DIFFERS between the arms: $(($run | ForEach-Object { "$_ $($hashOf[$_])" }) -join ', ')"
+    foreach ($arm in $run) { $ok[$arm] = $false }
+}
+$RefHash = if ($Want) { $Want } else { $hvs[0] }
+if (-not $Want) { Say "  logits fnv64 $($hvs -join ' ') has no fixed value for these weights: compare it with the same charsiu_ppl command on Linux (ppl-$($run[0]).txt has the model and -n 64; the variables are this script's)" }
 
 # ---- speed, interleaved
 # The first Get-Counter of a session loads PDH, which takes seconds: done
@@ -256,14 +303,26 @@ for ($i = 1; $i -le $Reps; $i++) {
             calls = $cr[0]; refused = $cr[1]
             overhead_us = if ($nj) { [Math]::Round($ov / $nj, 1) } else { '' }
             md5 = $md5; engines = $eng; unknown_waits = $unk
+            asked = $Weights; weights = (Weights-Ran $t); fnv64 = $hashOf[$arm]
         }
         $rows += $row
+        if (Weights-Wrong $row.weights) { Say "  $arm rep ${i}: asked for $Weights weights, charsiu ran $($row.weights)"; $script:Wrong++ }
+        if ($row.refused -gt 0) { Say "  $arm rep ${i}: $($row.refused) calls were refused to the CPU"; $script:Wrong++ }
         Say ("  {0,-16} rep {1}: prompt {2} tok/s, gen {3} tok/s, {4} calls{5}{6}{7}" -f $arm, $i, $row.prompt_tok_s, $row.gen_tok_s, $row.calls,
             $(if ($row.overhead_us -ne '') { ", overhead $($row.overhead_us) us a job" } else { '' }), $(if ($eng) { ", engines max $eng" } else { '' }),
             $(if ($unk) { ", $unk WAITs said UNKNOWN" } else { '' }))
     }
 }
 $csv = Join-Path $Out 'results.csv'
+# results of an older version of this script: give them the new columns
+# (no weights column means int8: nothing else was run)
+if ((Test-Path $csv) -and $rows.Count) {
+    $have = @((Get-Content $csv -TotalCount 1) -split ',' | ForEach-Object { $_.Trim('"') })
+    if (@($rows[0].PSObject.Properties.Name | Where-Object { $have -notcontains $_ }).Count) {
+        $old = @(Import-Csv $csv)
+        $old | Select-Object -Property @($rows[0].PSObject.Properties.Name) | Export-Csv -NoTypeInformation -Encoding ASCII -Path $csv
+    }
+}
 $rows | Export-Csv -NoTypeInformation -Encoding ASCII -Append -Force -Path $csv     # -Force: an older results.csv lacks unknown_waits
 $rows | Format-Table -AutoSize | Out-String -Width 300 | Set-Content -Encoding ASCII (Join-Path $Out "summary-$driver.txt")
 
@@ -320,7 +379,7 @@ if ($driver -eq 'mcdm' -and -not $NoMulti) {
     $hc = [regex]::Matches($tC, 'logits fnv64 ([0-9a-f]{16})')
     $cc = Calls $tC
     $cOk = $tC -match 'waiting for it to finish' -and $tC -match 'the NPU is free' -and $hc.Count -and
-           $hc[$hc.Count - 1].Groups[1].Value -eq $Want -and $cc[0] -gt 0 -and $cc[1] -eq 0
+           $hc[$hc.Count - 1].Groups[1].Value -eq $RefHash -and $cc[0] -gt 0 -and $cc[1] -eq 0
     Say ("  A holds the NPU: {0}; B told it is in use: {1}; C waited, then exact on the NPU ({2} calls): {3}" -f $aOk, $bOk, $cc[0], $cOk)
     Say ("one-process rule: {0}" -f $(if ($aOk -and $bOk -and $cOk) { 'PASS' } else { 'FAIL (one-A.txt, one-B.txt, one-C.txt)' }))
 }
@@ -334,12 +393,13 @@ foreach ($g in ($every | Group-Object arm)) {
     $gr = @($g.Group | Where-Object { $_.stamp -eq $last -and $_.rc -eq '0' })
     $med[$g.Name] = [pscustomobject]@{
         arm = $g.Name; exact = ($gr | Select-Object -First 1).exact
+        weights = (@($gr | ForEach-Object { $q = $_.PSObject.Properties['weights']; if ($q -and "$($q.Value)") { "$($q.Value)" } else { 'int8' } } | Sort-Object -Unique) -join '+')
         prompt = Median ($gr | ForEach-Object { [double]$_.prompt_tok_s }); gen = Median ($gr | ForEach-Object { [double]$_.gen_tok_s })
         calls = Median ($gr | ForEach-Object { [int]$_.calls }); overhead = ($gr | Select-Object -First 1).overhead_us
     }
 }
 Say '== medians (newest run of each arm)'
-foreach ($a in $names) { if ($med[$a]) { $m = $med[$a]; Say ("  {0,-16} prompt {1,7:N2} tok/s  gen {2,6:N2} tok/s  {3} calls  exact {4}{5}" -f $a, $m.prompt, $m.gen, $m.calls, $m.exact, $(if ($m.overhead) { "  overhead $($m.overhead) us a job" } else { '' })) } }
+foreach ($a in $names) { if ($med[$a]) { $m = $med[$a]; Say ("  {0,-16} prompt {1,7:N2} tok/s  gen {2,6:N2} tok/s  {3} calls  exact {4}  weights {6}{5}" -f $a, $m.prompt, $m.gen, $m.calls, $m.exact, $(if ($m.overhead) { "  overhead $($m.overhead) us a job" } else { '' }), $m.weights) } }
 $k = $med['kmdf']
 if ($k -and $k.gen -gt 0) {
     $best = $null
@@ -347,6 +407,7 @@ if ($k -and $k.gen -gt 0) {
         if ($a -eq 'kmdf') { continue }
         $m = $med[$a]
         if (-not $m -or $m.gen -le 0) { continue }
+        if ($m.weights -ne $k.weights) { Say ("  {0,-16} vs kmdf: not compared, the weights differ ({1} and {2})" -f $a, $m.weights, $k.weights); continue }
         $dp = 100.0 * ($m.prompt - $k.prompt) / [Math]::Max($k.prompt, 0.01)
         $dg = 100.0 * ($m.gen - $k.gen) / $k.gen
         $pass = ($m.exact -eq 'True' -and $dp -ge -5.0 -and $dg -ge -5.0)
@@ -358,4 +419,5 @@ if ($k -and $k.gen -gt 0) {
     Say 'M3 speed: needs a kmdf run in this -Out folder (switch to rknpu.sys and run again)'
 }
 Say "logs: $Log"
+if ($script:Wrong) { Say "NOT AS ASKED: $($script:Wrong) run(s) with other weights than $Weights, or with calls refused to the CPU"; exit 1 }
 exit 0

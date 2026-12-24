@@ -14,12 +14,32 @@
 # of one driver are interleaved and their order is reversed every other
 # round. Then one run with charsiu's own profile (not timed).
 #
+# -Weights says which weights the NPU gets (the RK3588 runs both):
+#   int8   the default, and the only mode the hash above belongs to
+#          (Qwen3-0.6B-Q4_0): CHARSIU_NPU3588_W4=0, CHARSIU_NPU_W4V=0
+#   int4   W4A8, forced: CHARSIU_NPU3588_W4=1, CHARSIU_NPU_W4V=1, group and
+#          K slice 1024, and the step table MODEL.gguf.aclip when it is
+#          beside the model (without it the steps are plain: the speed is
+#          the same, the text is worse)
+#   auto   neither variable set: charsiu's own rule decides, as a program
+#          that sets nothing gets it
+# With int4 and auto there is no fixed hash: every arm (and with -Both both
+# drivers) must give ONE logits hash, which is printed with the command that
+# made it, to be compared with the same command on Linux. -Want HASH asks
+# for that value. The "weights" column is what charsiu said it RAN (int8,
+# int4 table, int4 plain, int4 ?, or ? when it did not say), not what was
+# asked. A run that asked for int4 and got int8, or had a call refused to
+# the CPU, is marked and the script exits 1.
+#
 #   now        charsiu as it ships in this build
 #   before     SDOT off, no CPU pinning, write-combined heaps: what every
 #              build up to woa-rockchip-npu f5ba712 did (the control)
 #   no-sdot    pinned, SDOT off
 #   no-pin     SDOT, not pinned
 #   uncached   MCDM only: CHARSIU_MCDM_CACHED=0, write-combined heaps
+#
+# Every arm also pins CHARSIU_KV16=0, CHARSIU_ATTN_PV_FMA=0 and
+# CHARSIU_NPU3588_LATTN=0, whatever -Weights says: the int8 hash was made so.
 #
 # The table: "NPU MHz" is the NPU clock while it worked, as the driver
 # measured it (a * marks a run in which it dropped for heat; - is a build
@@ -50,6 +70,8 @@ param(
     [string]$Bin = '',
     [string]$Out = '.\npu-bench',
     [string[]]$Arms = @(),
+    [ValidateSet('int8', 'int4', 'auto')][string]$Weights = 'int8',
+    [string]$Want = '',
     [switch]$Both,
     [switch]$KeepGoing,
     [string]$KmdfInf = 'C:\rknpu\rknpu\rknpu.inf',
@@ -64,7 +86,10 @@ $Here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvoca
 if (-not $Bin) { $Bin = $Here }
 if (-not $Corpus) { $Corpus = Join-Path $Here 'long.txt' }
 $Bin = (Resolve-Path $Bin).Path
-$Want = '9363d6e93c06e3ac'
+# Qwen3-0.6B-Q4_0 in int8, the first 64 tokens of long.txt (day-one step 3)
+$Int8Hash = '9363d6e93c06e3ac'
+if (-not $Want -and $Weights -eq 'int8') { $Want = $Int8Hash }
+$Want = $Want.ToLower()
 $Dev = 'ACPI\RKCP3588\0'
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -82,6 +107,12 @@ foreach ($f in $Model, $Corpus, (Join-Path $Bin 'charsiu_run.exe'), (Join-Path $
 }
 $Model = (Resolve-Path $Model).Path
 $Corpus = (Resolve-Path $Corpus).Path
+$WeightEnv = @{}
+if ($Weights -eq 'int8') { $WeightEnv = @{ CHARSIU_NPU_W4V = '0'; CHARSIU_NPU3588_W4 = '0' } }
+if ($Weights -eq 'int4') {
+    $WeightEnv = @{ CHARSIU_NPU3588_W4 = '1'; CHARSIU_NPU_W4V = '1'; CHARSIU_NPU_W4_GROUP = '1024'; CHARSIU_NPU_KMAX = '1024' }
+    if (Test-Path -LiteralPath "$Model.aclip") { $WeightEnv['CHARSIU_NPU_W4_ACLIP'] = "$Model.aclip" }
+}
 $text = [IO.File]::ReadAllText($Corpus)
 $Prompt = Join-Path $Log 'prompt.txt'
 [IO.File]::WriteAllText($Prompt, $text.Substring(0, [Math]::Min(1200, $text.Length)))
@@ -244,12 +275,35 @@ function Run([string]$exe, [string[]]$a, [hashtable]$envs, [string]$file) {
 function Env-Of([string]$drv, [string]$arm) {
     $e = @{
         CHARSIU_KV16 = '0'; CHARSIU_ATTN_PV_FMA = '0'; CHARSIU_NPU3588_LATTN = '0'
-        CHARSIU_NPU_QUANT = '1'; CHARSIU_NPU_W4V = '0'; CHARSIU_NPU3588_W4 = '0'
+        CHARSIU_NPU_QUANT = '1'
         CHARSIU_NPU = '1'; CHARSIU_NPU3588_CORES = '3'; CHARSIU_RKNPU_STATS = '1'
         CHARSIU_NPU_TRANSPORT = $drv
     }
+    foreach ($k in $WeightEnv.Keys) { $e[$k] = $WeightEnv[$k] }
     foreach ($k in $ArmEnv[$arm].Keys) { $e[$k] = $ArmEnv[$arm][$k] }
     return $e
+}
+
+# The weights charsiu says it ran (llama.c r88_weights_auto, aclipcal.c), not
+# the ones asked for: int8, int4 table, int4 plain, int4 ? (int4, and no word
+# about its steps), or ? when it says nothing (CHARSIU_NPU_W4V=1 alone).
+function Weights-Ran([string]$t) {
+    if ($t -match 'charsiu: rk3588 int8 weights \(w8a8\)') { return 'int8' }
+    if ($t -notmatch 'charsiu: rk3588 int4 weights \(W4A8\)') { return '?' }
+    if ($t -match 'plain int4 steps|the int4 steps stay plain') { return 'int4 plain' }
+    if ($t -match "with the step table|int4 steps chosen by calibration|int4 steps from this model's own calibration") { return 'int4 table' }
+    if ($t -match 'without a step table for this file') { return 'int4 plain' }
+    return 'int4 ?'
+}
+# Asked for one, ran the other?
+function Weights-Wrong([string]$ran) {
+    if ($Weights -eq 'int4') { return $ran -notlike 'int4*' }
+    if ($Weights -eq 'int8') { return $ran -ne 'int8' }
+    return $false
+}
+# The calls a run gave back to the CPU (0 when the line is not there).
+function Refused-Of([string]$t) {
+    return Last $t 'rk3588 NPU(?: \(simulated\))?: \d+ calls[^\r\n]*?(\d+) refused to the CPU'
 }
 
 # The last match's first group as a number, or 0.
@@ -260,13 +314,16 @@ function Last([string]$t, [string]$re) {
 }
 
 $script:Prof = @()
+$script:Fnv = @{}       # the logits hash of each driver measured in this call
+$script:Wrong = 0       # runs with other weights than asked, or with refused calls
 function Bench([string]$drv) {
     $list = @($ArmOrder | Where-Object { ($McdmOnly -notcontains $_ -or $drv -eq 'mcdm') -and (-not $Arms.Count -or $Arms -contains $_) })
     if (-not $list.Count) { return }
-    Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens; big cores at $(Cpu-Mhz) of $FullMhz MHz"
+    Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens; weights asked: $Weights; big cores at $(Cpu-Mhz) of $FullMhz MHz"
     if (Cpu-Stuck) { return }
     $low = 0        # runs in a row at a low clock
     $exact = @{}
+    $hash = @{}
     $script:Hot = 0.0       # the driver counts drops since its start
     foreach ($arm in $list) {
         $r = Run 'charsiu_ppl.exe' @($Model, $Corpus, '-n', '64') (Env-Of $drv $arm) (Join-Path $Log "ppl-$drv-$arm.txt")
@@ -275,9 +332,19 @@ function Bench([string]$drv) {
         $c = [regex]::Matches($r.Text, 'charsiu: rk3588 NPU: (\d+) calls.* (\d+) refused to the CPU')
         $npu = $c.Count -and [int]$c[$c.Count - 1].Groups[1].Value -gt 0 -and [int]$c[$c.Count - 1].Groups[2].Value -eq 0
         $script:Hot = Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat'
-        $exact[$arm] = ($r.Code -eq 0 -and $hv -eq $Want -and $npu)
-        if (-not $exact[$arm]) { Say "  $arm FAIL: exit $($r.Code), fnv64 $hv, on the NPU: $([bool]$npu)" }
+        $ran = Weights-Ran $r.Text
+        $hash[$arm] = $hv
+        # a fixed hash (-Want, or int8's own) or, without one, any hash: the
+        # arms and the drivers are compared below
+        $exact[$arm] = ($r.Code -eq 0 -and $hv -ne 'none' -and $npu -and (-not $Want -or $hv -eq $Want) -and -not (Weights-Wrong $ran))
+        if (-not $exact[$arm]) { Say "  $arm FAIL: exit $($r.Code), fnv64 $hv$(if ($Want) { " (wanted $Want)" }), on the NPU: $([bool]$npu), weights ran: $ran (asked: $Weights)" }
     }
+    $hv1 = @($list | ForEach-Object { $hash[$_] } | Sort-Object -Unique)
+    if ($hv1.Count -ne 1) {
+        Say "  FNV64 DIFFERS between the arms of ${drv}: $(($list | ForEach-Object { "$_ $($hash[$_])" }) -join ', ')"
+        foreach ($arm in $list) { $exact[$arm] = $false }
+    }
+    $script:Fnv[$drv] = $hv1 -join '+'
     $rows = @()
     :reps for ($i = 1; $i -le $Reps; $i++) {
         $order = @($list)
@@ -304,11 +371,23 @@ function Bench([string]$drv) {
                 hot = F ((Last $r.Text 'clock: NPU at [^\n]* (\d+) drops for heat') - $hot0) '0'
                 sdot = [int]($r.Text -match 'CPU share of decode calls [^\n]*[^o] SDOT\)')
                 pinned = [int]($r.Text -match 'on the fast ones')
+                asked = $Weights
+                weights = Weights-Ran $r.Text
+                refused = F (Refused-Of $r.Text) '0'
+                fnv64 = $hash[$arm]
                 cpu_mhz0 = $mhz0
                 cpu_mhz1 = $mhz1
                 cpu_bad = [int](Cpu-Bad $mhz0 $mhz1)
             }
             if ($row.cpu_bad) { Say "  $arm rep ${i}: the big cores ran at $mhz0 MHz before and $mhz1 MHz after (full $FullMhz): this run is marked" }
+            if (Weights-Wrong $row.weights) {
+                Say "  $arm rep ${i}: asked for $Weights weights, charsiu ran $($row.weights) (run-$drv-$arm-$i.txt says why)"
+                $script:Wrong++
+            }
+            if ((Num $row.refused) -gt 0) {
+                Say "  $arm rep ${i}: $($row.refused) calls were refused to the CPU (run-$drv-$arm-$i.txt)"
+                $script:Wrong++
+            }
             if ($drv -eq 'mcdm' -and @('before', 'uncached') -notcontains $arm -and $r.Text -notmatch 'heaps cached') { Say "  $arm rep ${i}: cached heaps are NOT on (run-$drv-$arm-$i.txt says why)" }
             if ((Num $row.gen) -le 0) { Say "  $arm rep ${i}: no speed line, exit $($r.Code) (run-$drv-$arm-$i.txt)" }
             $rows += $row
@@ -389,22 +468,28 @@ foreach ($d in 'kmdf', 'mcdm') {
             $v = @($g | ForEach-Object { Col $_ $c } | Sort-Object)
             $col[$c] = @($v[[int][Math]::Floor(($v.Count - 1) / 2)], $v[0], $v[-1])
         }
-        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; cpumhz = $cpumhz; marked = (-not $clean.Count); exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+') }
+        # older result files have no weights column: they were all int8
+        $wr = @($g | ForEach-Object { $q = $_.PSObject.Properties['weights']; if ($q -and "$($q.Value)") { "$($q.Value)" } else { 'int8' } } | Sort-Object -Unique) -join '+'
+        $sum["$d $arm"] = @{ d = $d; arm = $arm; n = $g.Count; c = $col; cpumhz = $cpumhz; marked = (-not $clean.Count); exact = "$($g[0].exact)"; md5 = (@($g | ForEach-Object { $_.md5 } | Sort-Object -Unique) -join '+'); weights = $wr }
     }
 }
 Say ''
-Say ('{0,-5} {1,-8} {8,7} {2,-24} {3,-22} {4,8} {5,8} {6,9} {9,-16} {7}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text', 'NPU MHz', 'CPU MHz')
+Say ('{0,-5} {1,-8} {8,7} {2,-24} {3,-22} {4,8} {5,8} {6,9} {9,-16} {7,-15} {10}' -f 'drv', 'arm', 'prompt tok/s (min..max)', 'decode tok/s (min..max)', 'ms/tok', 'CPU us', 'render us', 'exact, text', 'NPU MHz', 'CPU MHz', 'weights')
 foreach ($k in $sum.Keys) {
     $s = $sum[$k]; $p = $s.c['prompt']; $g = $s.c['gen']
     $mhz = if ($s.c['mhz'][0] -gt 0) { "$(F $s.c['mhz'][0] '0')$(if ($s.c['hot'][2] -gt 0) { '*' })" } else { '-' }
-    Say ('{0,-5} {1,-8} {8,7} {2,-24} {3,-22} {4,8} {5,8} {6,9} {9,-16} {7}' -f $s.d, $s.arm,
+    Say ('{0,-5} {1,-8} {8,7} {2,-24} {3,-22} {4,8} {5,8} {6,9} {9,-16} {7,-15} {10}' -f $s.d, $s.arm,
         "$(F $p[0] '0.0') ($(F $p[1] '0.0')..$(F $p[2] '0.0'))", "$(F $g[0] '0.00') ($(F $g[1] '0.00')..$(F $g[2] '0.00'))",
-        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)", $mhz, $s.cpumhz)
+        (F (1000.0 / $g[0]) '0.0'), (F $s.c['cpu_us'][0] '0'), $(if ($s.d -eq 'mcdm') { F $s.c['render_us'][0] '0.0' } else { '-' }), "$($s.exact), $($s.md5)", $mhz, $s.cpumhz, $s.weights)
 }
 function Versus([string]$a, [string]$b) {
     if (-not $sum.Contains($a) -or -not $sum.Contains($b)) { return }
     if ($sum[$a].marked -ne $sum[$b].marked) {
         Say "  $a vs ${b}: not compared, the CPU clocks differ ($($sum[$a].cpumhz) and $($sum[$b].cpumhz) MHz)"
+        return
+    }
+    if ($sum[$a].weights -ne $sum[$b].weights) {
+        Say "  $a vs ${b}: not compared, the weights differ ($($sum[$a].weights) and $($sum[$b].weights))"
         return
     }
     $o = @()
@@ -425,8 +510,17 @@ if ($script:Prof.Count) {
     Say "  charsiu's profile, us a decode call, one run each (see prof-*.txt):"
     $script:Prof | ForEach-Object { Say $_ }
 }
+# the logits hash of this call, and what made it, for the same command elsewhere
+$fv = @($script:Fnv.Keys | Sort-Object | ForEach-Object { $script:Fnv[$_] } | Sort-Object -Unique)
+if ($script:Fnv.Count) {
+    $we = @($WeightEnv.Keys | Sort-Object | ForEach-Object { "$_=$($WeightEnv[$_])" }) -join ' '
+    Say "logits fnv64: $(($script:Fnv.Keys | Sort-Object | ForEach-Object { "$_ $($script:Fnv[$_])" }) -join ', ')$(if ($Want) { " (wanted $Want)" } else { ' (no fixed value for these weights: run the command below on Linux and compare)' })"
+    Say "  made by: CHARSIU_KV16=0 CHARSIU_ATTN_PV_FMA=0 CHARSIU_NPU3588_LATTN=0 CHARSIU_NPU_QUANT=1 CHARSIU_NPU=1 CHARSIU_NPU3588_CORES=3 $we charsiu_ppl $(Split-Path -Leaf $Model) long.txt -n 64"
+}
 Say "logs: $Log"
+if ($fv.Count -gt 1) { Say "NOT EXACT: the drivers' logits differ ($($fv -join ' '))"; exit 1 }
 $fail = @($sum.Keys | Where-Object { $sum[$_].exact -ne 'True' })
 if ($fail.Count) { Say "NOT EXACT: $($fail -join ', ')"; exit 1 }
+if ($script:Wrong) { Say "NOT AS ASKED: $($script:Wrong) run(s) with other weights than $Weights, or with calls refused to the CPU"; exit 1 }
 if ($script:Stuck) { Say 'STOPPED EARLY: the CPU clock was stuck; restart Windows and run this again'; exit 3 }
 exit 0
