@@ -5,8 +5,8 @@
 # charsiu gives its own copy of the NPU's weights back, and decides how many
 # layers go to the NPU, only where it can read how much memory is free
 # (/proc/meminfo, which compat_win.c answers here). Without that it kept both
-# copies, and a 1.5B model used up a 4 GB board. Every way int4_prepare.c can
-# leave a model has to come to a plan. On a machine without an NPU: the plan is
+# copies, and a 1.5B model used up a 4 GB board. Every way a model can be run
+# has to come to a plan. On a machine without an NPU: the plan is
 # made before the NPU is opened, and the CPU then imitates it.
 #
 # With -At it prints what is chosen with that much memory (in MB), and with
@@ -42,7 +42,7 @@ function Run($e, [string]$a) {
 }
 
 $ways = [ordered]@{
-    'no table, so int8'      = With @{}
+    'no table'               = With @{}
     'plain int4, asked for'  = With @{ CHARSIU_NPU_W4_ACLIP = '0' }
     'the int4 candidate'     = With @{ CHARSIU_NPU_W4_ACLIP = '0'; CHARSIU_NPU_W4_GROUP_FIT = '1'; CHARSIU_NPU_INT8_LAYERS = "$V+ffn_down" }
     'int8, asked for'        = With @{ CHARSIU_NPU_W4V = '0' }
@@ -60,7 +60,7 @@ foreach ($w in $ways.Keys) {
 }
 
 $zh = -join [char[]](0x4EC0, 0x4E48, 0x662F, 0x20, 0x4E, 0x50, 0x55, 0xFF1F)      # what is an NPU, in Chinese
-foreach ($w in @($ways.Keys | Where-Object { $_ -match 'table$|candidate|so int8' })) {
+foreach ($w in @($ways.Keys | Where-Object { $_ -match 'table$|candidate' })) {
     if ($w -ne 'the step table') { Remove-Item "$m.aclip" -ErrorAction SilentlyContinue }
     elseif (-not (Test-Path "$m.aclip")) { Copy-Item $Table "$m.aclip" }
     $first = @{}
