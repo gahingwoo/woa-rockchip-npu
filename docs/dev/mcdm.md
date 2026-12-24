@@ -353,6 +353,10 @@ the CPU (2).
 `npu_cache_test.exe matrix` narrows a failure down: ten rows, each with one
 thing left out, three runs of 5 s each, and how many runs of each failed.
 
+`npu_cut_test.exe --driver mcdm` (or `kmdf`, for `rknpu.sys`) stops real jobs
+in the middle and checks the jobs after them. It can hang the board, so have
+somebody at the power switch. Not run on a board yet.
+
 ## NPU clock
 
 RK3588 only, both drivers. If the firmware offers 1 GHz (setup, "NPU
