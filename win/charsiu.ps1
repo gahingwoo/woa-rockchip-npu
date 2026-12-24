@@ -337,8 +337,9 @@ function Set-RunEnvironment {
         Set-EnvDefault CHARSIU_NPU 1
         Set-EnvDefault CHARSIU_NPU_QUANT 1
         # The RK3588 runs int8 weights (w8a8) here unless the config asks
-        # otherwise: every board measurement on Windows was made so, and int4
-        # (W4A8) has not run on a board under Windows. [npu] rk3588_weights:
+        # otherwise: the board measurements before 2026-12-24 were made so,
+        # and int4 (W4A8) has run there once since, by hand
+        # (docs/dev/rk3588.md). [npu] rk3588_weights:
         #   int8  (default) CHARSIU_NPU_W4V=0
         #   auto  neither variable: charsiu's own rule (int4 for the models
         #         it was validated on, when their step table is beside them)
