@@ -14,6 +14,10 @@
  *             with no reset since
  *   unpaged   a job started with the core's IOMMU off: its addresses would be
  *             physical memory
+ *   out       a core that was stopped or met a fault, and not reset since, may
+ *             still have a write under way or held in its IOMMU: it goes out
+ *             untranslated when paging goes off, or through whatever a freed
+ *             or a wrong directory says
  *   used      pages given back to Windows while a running job could reach them
  *
  *   drvtest         every case, on both SoCs, then many random steps
@@ -208,6 +212,7 @@ ULONG RtlFindClearBitsAndSet(RTL_BITMAP *b, ULONG n, ULONG hint)
 
 /* ---- the NPU -------------------------------------------------------------- */
 
+#define FAULT_AT 0x0000F000u     /* below 1 MiB, which the driver never hands out */
 enum { J_ENDS, J_HANGS, J_FAULTS, J_DMA_ERROR };
 
 static DEVICE_CONTEXT *ctx;
@@ -224,7 +229,8 @@ static struct hw_core {
 static long long now;           /* us * MHZ */
 static int powered = 1, connected, dsm_fails;
 static ULONG per_process;           /* the registry value */
-static unsigned long n_dirty, n_unpaged, n_used, n_starts, n_resets;
+static unsigned long n_dirty, n_unpaged, n_out, n_used, n_starts, n_resets;
+static int mmu_survives;        /* the core's reset does not take its IOMMUs with it */
 /* RK3576: the IOMMU's interrupt only shows in the PC block's bit (board, 2026-12-24) */
 static int fault_mute;          /* and here not even there */
 #define VIA_PC (ctx->Soc->Soc == RKNPU_SOC_RK3576)
@@ -257,7 +263,7 @@ static void hw_tick(int n)
         h->dirty = 1;
         h->mmu[0].raw |= RK_MMU_IRQ_PAGE_FAULT;
         h->mmu[0].status |= RK_MMU_ST_PAGE_FAULT_ACTIVE;
-        h->mmu[0].fault = 0x00DEA000;
+        h->mmu[0].fault = FAULT_AT;
         if (VIA_PC && !fault_mute)
             h->raw |= PC_INT_MMU;
         return;
@@ -297,6 +303,8 @@ static void hw_pages_go(uint64_t pa, uint64_t len)
 
         for (i = 0; h->running && i < 3; i++)
             n_used += in[i] >= pa && in[i] < pa + len;
+        if (h->dirty && !h->running && (h->mmu[0].status & RK_MMU_STATUS_PAGING))
+            n_out += in[2] >= pa && in[2] < pa + len;
     }
 }
 
@@ -361,7 +369,11 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     h = &hw[n];
     if (i >= 0) {
         switch (reg) {
-        case RK_MMU_DTE_ADDR:  h->mmu[i].dte = v; break;
+        case RK_MMU_DTE_ADDR:
+            h->mmu[i].dte = v;
+            if (h->dirty && (h->mmu[i].status & RK_MMU_STATUS_PAGING) && !at_pa(npud_entry_pa(v)))
+                n_out++;
+            break;
         case RK_MMU_INT_MASK:  h->mmu[i].mask = v; break;
         case RK_MMU_INT_CLEAR: h->mmu[i].raw &= ~v; break;
         case RK_MMU_AUTO_GATING: h->mmu[i].gate = v; break;
@@ -369,6 +381,7 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
             switch (v) {
             case RK_MMU_CMD_ENABLE_PAGING:   h->mmu[i].status |= RK_MMU_STATUS_PAGING; break;
             case RK_MMU_CMD_DISABLE_PAGING:
+                n_out += h->dirty && (h->mmu[i].status & RK_MMU_STATUS_PAGING);
                 h->mmu[i].status &= ~RK_MMU_STATUS_PAGING;
                 break;
             case RK_MMU_CMD_ENABLE_STALL:
@@ -376,10 +389,22 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
                     h->mmu[i].status |= RK_MMU_ST_STALL_ACTIVE;
                 break;
             case RK_MMU_CMD_DISABLE_STALL:   h->mmu[i].status &= ~RK_MMU_ST_STALL_ACTIVE; break;
-            case RK_MMU_CMD_PAGE_FAULT_DONE: h->mmu[i].status &= ~RK_MMU_ST_PAGE_FAULT_ACTIVE; break;
+            case RK_MMU_CMD_PAGE_FAULT_DONE:
+                if (!(h->mmu[i].status & RK_MMU_ST_PAGE_FAULT_ACTIVE))
+                    break;
+                /* tried again: still no page, or it lands where the driver never meant it */
+                if (h->dirty && !(h->mmu[i].status & RK_MMU_STATUS_PAGING))
+                    n_out++;
+                else if (h->dirty && hw_walk(n, h->mmu[i].fault))
+                    n_out++;
+                else if (h->dirty)
+                    break;
+                h->mmu[i].status &= ~RK_MMU_ST_PAGE_FAULT_ACTIVE;
+                break;
             case RK_MMU_CMD_FORCE_RESET:
                 if (h->running)
                     die("the IOMMU was reset under a running job");
+                n_out += h->dirty && (h->mmu[i].status & RK_MMU_STATUS_PAGING);
                 memset(&h->mmu[i], 0, sizeof(h->mmu[i]));
                 break;
             default: break;
@@ -432,16 +457,13 @@ NTSTATUS NpuOsEvalAcpi(PDEVICE_CONTEXT c, PVOID in, ULONG inlen, PVOID out, ULON
         return STATUS_UNSUCCESSFUL;
     if (n >= ctx->Soc->Cores)
         die("a reset of a core that is not there");
-    if (dsm_fails) {
-        /* the driver tries once and goes on, except with a directory for each process */
-        if (!per_process)
-            hw[n].dirty = 0;
+    if (dsm_fails)
         return STATUS_UNSUCCESSFUL;
-    }
     n_resets++;
     memset(&hw[n], 0, offsetof(struct hw_core, next));
     hw[n].running = hw[n].dirty = 0;
-    memset(hw[n].mmu, 0, sizeof(hw[n].mmu));
+    if (!mmu_survives)
+        memset(hw[n].mmu, 0, sizeof(hw[n].mmu));
     o->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
     o->Count = 1;
     o->Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
@@ -741,9 +763,10 @@ static void start(const NPU_SOC *soc, int per)
     memset(dpc_owed, 0, sizeof(dpc_owed));
     powered = 1;
     dsm_fails = 0;
+    mmu_survives = 0;
     ends_after_raw = -1;
     fault_mute = 0;
-    n_dirty = n_unpaged = n_used = n_starts = n_resets = 0;
+    n_dirty = n_out = n_unpaged = n_used = n_starts = n_resets = 0;
     per_process = (ULONG)per;
 #ifdef RKNPU_MCDM
     nlocks = 0;
@@ -754,12 +777,19 @@ static void start(const NPU_SOC *soc, int per)
     ctx->InterruptsConnected = TRUE;
 }
 
+static void d0_exit(void)
+{
+    NpuLockAcquire(ctx->JobLock);
+    NpuM3D0Exit(ctx);
+    NpuLockRelease(ctx->JobLock);
+}
+
 /* sleep, or hibernation: the NPU loses its power, and the firmware sets it up again */
 static void power_off(void)
 {
 #ifndef RKNPU_MCDM
     ctx->InterruptsConnected = FALSE;
-    NpuM3D0Exit(ctx);
+    d0_exit();
 #else
     NpuMcdmPowerDown(ctx);
 #endif
@@ -789,15 +819,27 @@ static void power_on(void)
 
 static void stop(void)
 {
+    ULONG n, parked = 0;
+
     CHECK(ctx->BoCount == 0 && ctx->BoBytes == 0, "%u buffers, %zu bytes left", ctx->BoCount, ctx->BoBytes);
     CHECK(ctx->Mmu.DomCount == 0, "%u directories left", ctx->Mmu.DomCount);
     ctx->InterruptsConnected = FALSE;
-    NpuM3D0Exit(ctx);
+    d0_exit();
     connected = 0;
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        parked |= ctx->Core[n].MmuParked;
     ctx->Regs = NULL;
     NpuM3FreeAll(ctx);
     NpuMmuFree(ctx);
-    CHECK(live_pages == 0, "%u pages left", live_pages);
+    /* the empty directory stays with an IOMMU whose core would not reset */
+    CHECK(live_pages == parked, "%u pages left", live_pages);
+    if (parked) {
+        ULONG pg = (ULONG)((at_pa(npud_entry_pa(npud_dte((ULONGLONG)ctx->Mmu.EmptyPa.QuadPart))) - ram) >> 12);
+
+        memset(hw, 0, sizeof(hw));
+        pages_put(pg, 1);
+    }
+    CHECK(n_out == 0, "%lu times a write could go out untranslated, or through a directory that is gone", n_out);
     CHECK(pool == 0, "%ld pool blocks left", pool);
     CHECK(n_dirty == 0, "%lu jobs started on a core that was never reset after a failed one", n_dirty);
     CHECK(n_unpaged == 0, "%lu jobs started with the IOMMU off", n_unpaged);
@@ -991,7 +1033,7 @@ static void c_fault_told(void)
         u.in.timeout_ms = 1000;
         t0 = now;
         call(fa, IOCTL_RKNPU_WAIT, &u, sizeof(u.in), &u, sizeof(u.out));
-        CHECK(u.out.result == RKNPU_JOB_MMU_FAULT && u.out.fault_addr == 0x00DEA000, "%s: result %u, address 0x%08x",
+        CHECK(u.out.result == RKNPU_JOB_MMU_FAULT && u.out.fault_addr == FAULT_AT, "%s: result %u, address 0x%08x",
               fault_mute ? "no interrupt" : "interrupt", u.out.result, u.out.fault_addr);
         CHECK(fault_mute || now - t0 < 10000 * MHZ, "only after %lld us", (now - t0) / MHZ);
         CHECK(n_resets == (unsigned)fault_mute + 1, "%lu resets", n_resets);
@@ -1004,6 +1046,65 @@ static void c_fault_told(void)
     submit(fa, 0, &ba, J_ENDS, &seq);
     hw[0].raw |= PC_INT_MMU;
     CHECK(wait_job(fa, seq, 1000, 0) == RKNPU_JOB_DONE, "a bit without a fault cost the job");
+    close_file(fa);
+    close_file(fb);
+}
+
+/*
+ * A held write, every way its core can go on: the IOMMU translates until the
+ * core is reset, whether or not that reset takes the IOMMU with it (n_out, in
+ * stop()). When the reset itself fails, the core reaches nothing and runs
+ * nothing until one works.
+ */
+static void c_held_write(void)
+{
+    static const int modes[] = { J_FAULTS, J_HANGS, J_DMA_ERROR };
+    unsigned long long seq;
+    unsigned m, way;
+
+    for (m = 0; m < 3 * 2; m++)
+        for (way = 0; way < 6; way++) {
+            mmu_survives = m & 1;
+            fault_mute = way & 1;
+            two_programs();
+            submit(fa, 0, &ba, modes[m / 2], &seq);
+            if (modes[m / 2] != J_HANGS && !fault_mute)
+                run_us(1000);
+            switch (way) {
+            case 0: case 1:
+                wait_job(fa, seq, 100, 0);
+                break;
+            case 2:
+                (void)reset_core(fb, 0);        /* busy, or done */
+                wait_job(fa, seq, 100, 0);
+                break;
+            case 3:
+                close_file(fa);
+                fa = open_as(0);
+                CHECK(NT_SUCCESS(bo_new(fa, 65536, &ba)), "no buffer");
+                break;
+            case 4:
+                power_off();
+                power_on();
+                break;
+            default:
+                dsm_fails = 1;
+                wait_job(fa, seq, 100, 0);
+                CHECK(!NT_SUCCESS(submit(fb, 0, &bb, J_ENDS, NULL)), "a job on a core that would not reset");
+                one_good(fb, 1, &bb);
+                dsm_fails = 0;
+                break;
+            }
+            one_good(fb, 0, &bb);
+            close_file(fa);
+            close_file(fb);
+        }
+    mmu_survives = 1;
+    /* and the driver goes while the reset fails */
+    two_programs();
+    submit(fa, 0, &ba, J_FAULTS, NULL);
+    run_us(1000);
+    dsm_fails = 1;
     close_file(fa);
     close_file(fb);
 }
@@ -1218,6 +1319,7 @@ static void c_random(void)
             break;
         case 8:
             dsm_fails = rnd(10) == 0;
+            mmu_survives = (int)rnd(2);
             break;
         case 9:
             if (!asleep)
@@ -1258,6 +1360,7 @@ int main(int argc, char **argv)
         { "two programs, memory above 4 GiB", c_plain },
         { "a task ends between the ISR's two looks", c_isr_two_looks },
         { "a fault is told", c_fault_told },
+        { "a held write, and what comes after it", c_held_write },
         { "a fault, then the program is killed", c_fault_killed },
         { "a fault nobody waits for", c_fault_left },
         { "a DMA error nobody waits for", c_dma_error_left },

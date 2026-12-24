@@ -298,7 +298,10 @@ NpuEvtD0ExitPreInterrupts(
 {
     UNREFERENCED_PARAMETER(TargetState);
     GetContext(Device)->InterruptsConnected = FALSE;
+    /* FREE_BO and a closing handle do not come by the queue */
+    NpuLockAcquire(GetContext(Device)->JobLock);
     NpuM3D0Exit(GetContext(Device));
+    NpuLockRelease(GetContext(Device)->JobLock);
     NpuClkStop(GetContext(Device));
     return STATUS_SUCCESS;
 }

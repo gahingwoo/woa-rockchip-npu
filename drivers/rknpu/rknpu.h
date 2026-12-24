@@ -198,6 +198,8 @@ typedef struct _NPU_MMU {
     PNPU_BO        *ChunkOwner;     /* NPU_IOVA_CHUNKS entries: the buffer, or NULL */
     ULONG           ChunksUsed;
     ULONG           Hint;
+    PULONG          Empty;          /* a directory that maps nothing (NpuMmuParkLocked) */
+    PHYSICAL_ADDRESS EmptyPa;
 } NPU_MMU;
 
 /*
@@ -264,6 +266,8 @@ typedef struct _CORE_STATE {
     volatile LONG   IsrUnclaimed;
     volatile LONG   DpcCount;
     volatile LONG   MmuReady;       /* paging is on, as the driver left it (iommu.c) */
+    BOOLEAN         MmuParked;      /* the core's reset failed: its IOMMUs have Mmu.Empty and stay so
+                                     * until a reset works (BoLock) */
     npud_core       Walk;           /* the directory the IOMMUs have (npudom.h): KMDF JobLock and
                                      * BoLock, rknpumcdm the interrupt lock */
     BOOLEAN         MmuMasked;      /* rknpumcdm: a fault with no job masked the IOMMU's interrupt (interrupt lock) */
@@ -561,7 +565,12 @@ NTSTATUS NpuMmuEnsureLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 #ifdef RKNPU_MCDM
 VOID NpuMmuUnmaskLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 #endif
+/* Paging off. Only for a core with nothing on the bus: NpuMmuAfterResetLocked otherwise. */
 VOID NpuMmuDisableLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+/* After the core's reset, with the IOMMUs still translating: they forget what they
+ * held, paging off. Reset FALSE (it did not work): they get the empty directory. */
+VOID NpuMmuAfterResetLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_ BOOLEAN Reset);
+VOID NpuMmuParkLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 BOOLEAN NpuMmuIsr(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 /* A fault an IOMMU of core N holds now, that nobody has been told of. Reads only. */
 BOOLEAN NpuMmuFaultPending(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _Out_ ULONG *Iova, _Out_ ULONG *Status);

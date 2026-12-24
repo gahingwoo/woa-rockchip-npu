@@ -307,8 +307,12 @@ NpuM3D0Entry(
 {
     ULONG n;
 
-    for (n = 0; n < NpuCores(Ctx); n++)
+    for (n = 0; n < NpuCores(Ctx); n++) {
         Ctx->Core[n].Version = NpuRd(Ctx, NpuCoreBase(Ctx, n) + PC_VERSION);
+        /* whoever had it last did not end with NpuM3D0Exit, or could not */
+        if (Ctx->Mmu.On && (NpuRd(Ctx, NpuMmuBase(Ctx, n, 0) + RK_MMU_STATUS) & RK_MMU_STATUS_PAGING))
+            Ctx->Core[n].Unclean = TRUE;
+    }
 }
 
 /* -------------------------------------------------------------- jobs */
@@ -661,7 +665,8 @@ NpuCoreRelease(
 #endif
 
 /*
- * The core soft reset, then the PC interrupt state the D0 entry leaves.
+ * The core soft reset, then the PC interrupt state the D0 entry leaves. Its
+ * IOMMUs translate until the core is reset (iommu.c says why), then go off.
  * The core's job must already be stopped and none may start (rknpumcdm: the
  * core held, or its queue resetting). PASSIVE_LEVEL.
  */
@@ -677,19 +682,20 @@ NpuResetCore(
     CORE_STATE *core = &Ctx->Core[N];
     ULONG base = NpuCoreBase(Ctx, N);
     NTSTATUS status;
+    BOOLEAN ok;
 
     *VersionAfter = 0;
-    /* M6: rocket detaches the domain before the reset; the next SUBMIT turns
-     * paging on again, whatever the reset did to the IOMMU */
+    /* No job starts, and the next SUBMIT turns paging on again. */
     if (Ctx->Mmu.On && NpuSafeToRead(Ctx)) {
         NpuLockAcquire(Ctx->BoLock);
 #ifdef RKNPU_MCDM
         core->MmuBlocked = TRUE;
 #endif
-        NpuMmuDisableLocked(Ctx, N);
+        InterlockedExchange(&core->MmuReady, 0);
         NpuLockRelease(Ctx->BoLock);
     }
     status = NpuDsmCall(Ctx, NPU_DSM_FN_RESET_CORE, N, DsmRet);
+    ok = NT_SUCCESS(status) && *DsmRet == 0;
     InterlockedIncrement(&core->Resets);
     if (NpuSafeToRead(Ctx)) {
         NpuIntLock(core);
@@ -697,6 +703,11 @@ NpuResetCore(
         NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
         NpuIntUnlock(core);
         *VersionAfter = NpuRd(Ctx, base + PC_VERSION);
+        if (Ctx->Mmu.On) {
+            NpuLockAcquire(Ctx->BoLock);
+            NpuMmuAfterResetLocked(Ctx, N, ok);
+            NpuLockRelease(Ctx->BoLock);
+        }
     }
 #ifdef RKNPU_MCDM
     /* A job rendered before the reset starts with no SUBMIT and no render in
@@ -715,9 +726,9 @@ NpuResetCore(
     NpuCrumb(Ctx, RKNPU_CRUMB_RESET, Seq, N, (ULONG)status, *VersionAfter);
     if (NT_SUCCESS(status) && *DsmRet != 0)
         status = STATUS_INVALID_PARAMETER;
-    /* a reset that did not work is tried once, except where the next job may
-     * not run without it (SUBMIT) */
-    if (NT_SUCCESS(status) || !Ctx->Mmu.PerProcess)
+    /* In IOMMU mode the core runs nothing until a reset has worked (SUBMIT
+     * and the next render try again); in bypass mode it is tried once. */
+    if (ok || !Ctx->Mmu.On)
         core->Unclean = FALSE;
     return status;
 }
@@ -1782,9 +1793,8 @@ NpuSubmit(
     }
     /* The last job failed or was cut off, and its WAIT, which resets the
      * core, has not come: its program was killed, or does not care, or the
-     * device was off meanwhile. No other job starts on what it left. With a
-     * directory for each process it must not even meet the next one's, so
-     * there the reset has to work. */
+     * device was off meanwhile. No other job starts on what it left, so the
+     * reset has to work. */
     if (core->Unclean) {
         ULONG ret = 0, ver = 0;
 
@@ -2318,6 +2328,12 @@ NpuM3FileCleanup(
         if (Ctx->Core[n].Job.Owner == FileObject) {
             if (JobActive(&Ctx->Core[n].Job))
                 NpuJobFinish(Ctx, n, RKNPU_WAIT_DEFAULT_MS, TRUE, FALSE, NULL);
+            /* it failed and nobody waited: what it left names buffers that go now */
+            if (Ctx->Core[n].Unclean && Ctx->InterruptsConnected && NpuSafeToRead(Ctx)) {
+                ULONG ret = 0, ver = 0;
+
+                (VOID)NpuResetCore(Ctx, n, Ctx->Core[n].Job.Seq, &ret, &ver);
+            }
             Ctx->Core[n].Job.Owner = NULL;
         }
         NpuCoreRelease(Ctx, n);
@@ -2344,9 +2360,10 @@ NpuM3FileCleanup(
 }
 
 /*
- * Leaving D0 (disable, removal): no wait and no _DSM here, only the writes
- * rocket's completion makes, so nothing keeps running into the next start.
- * The buffers stay until their handle closes.
+ * Leaving D0 (disable, removal): the writes rocket's completion makes, so
+ * nothing keeps running into the next start, and a reset of a core that was cut
+ * off or failed, before its IOMMUs go off. The buffers stay until their handle
+ * closes. JobLock held, PASSIVE_LEVEL.
  */
 VOID
 NpuM3D0Exit(
@@ -2375,6 +2392,13 @@ NpuM3D0Exit(
         NpuIntUnlock(core);
         if (wake)
             KeSetEvent(&core->Done, IO_NO_INCREMENT, FALSE);
+    }
+
+    for (n = 0; Ctx->Mmu.On && n < NpuCores(Ctx); n++) {
+        ULONG ret = 0, ver = 0;
+
+        if (Ctx->Core[n].Unclean && NpuSafeToRead(Ctx))
+            (VOID)NpuResetCore(Ctx, n, Ctx->Core[n].Job.Seq, &ret, &ver);
     }
 
     /* M6: leave the IOMMUs as the firmware left them, paging off. The

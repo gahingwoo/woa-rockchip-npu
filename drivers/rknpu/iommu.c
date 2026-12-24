@@ -38,9 +38,14 @@
  *     it on again, which is the recovery the Linux series needed
  *     ("MMU_DTE_ADDR is not functioning" after repeated resets) done on
  *     every job instead of once.
- *   - Before a core reset, and when the device leaves D0, paging is turned
- *     off (rk_iommu_disable()), so the firmware and the next OS find what the
- *     firmware left.
+ *   - When the device leaves D0, paging is turned off (rk_iommu_disable()),
+ *     so the firmware and the next OS find what the firmware left.
+ *   - A core reset comes with paging ON. The IOMMU can hold a write of the
+ *     core that met a page fault, and a core cut off in a job may have more
+ *     under way; with paging off first, as rocket_reset() has it, such a write
+ *     could go out with its NPU address as a physical one, which on the RK3588
+ *     is memory. The vendor's rknpu_soft_reset() resets the core with the
+ *     IOMMU on too, and detaches and attaches it afterwards.
  *   - Unmapping invalidates the entries and zaps each page from both
  *     instances of both cores (rk_iommu_unmap()); mapping zaps the first and
  *     last page, the only ones whose table lines another mapping can share
@@ -140,7 +145,8 @@ NpuMmuInit(
     m->ChunkBits = (PULONG)ExAllocatePool2(POOL_FLAG_NON_PAGED, NPU_IOVA_CHUNKS / 8, RKNPU_POOL_TAG);
     m->ChunkOwner = (PNPU_BO *)ExAllocatePool2(POOL_FLAG_NON_PAGED, NPU_IOVA_CHUNKS * sizeof(PNPU_BO),
                                                RKNPU_POOL_TAG);
-    if (!m->Dom0.Dt || !m->ChunkBits || !m->ChunkOwner) {
+    m->Empty = (PULONG)TablePageAlloc(&m->EmptyPa);
+    if (!m->Dom0.Dt || !m->ChunkBits || !m->ChunkOwner || !m->Empty) {
         NpuMmuFree(Ctx);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -186,7 +192,16 @@ NpuMmuFree(
     )
 {
     NPU_MMU *m = &Ctx->Mmu;
+    ULONG n;
 
+    /* an IOMMU that was left on it walks it for good: the page is not given back */
+    for (n = 0; n < NpuCores(Ctx); n++)
+        if (Ctx->Core[n].MmuParked)
+            m->Empty = NULL;
+    if (m->Empty) {
+        MmFreeContiguousMemory(m->Empty);
+        m->Empty = NULL;
+    }
     DomTablesFree(m, &m->Dom0);
     if (m->ChunkBits) {
         ExFreePoolWithTag(m->ChunkBits, RKNPU_POOL_TAG);
@@ -279,7 +294,10 @@ NpuDomPut(
             NpuIntLock(core);
 #endif
             if (core->Walk.dom == Dom && (!safe || !NpuMmuUse(Ctx, n, &m->Dom0))) {
-                /* off, or it did not follow: no job starts before a full enable */
+                /* off, or it did not follow: no job starts before a full enable,
+                 * and nothing may walk the pages that go now */
+                if (safe)
+                    NpuMmuParkLocked(Ctx, n);
                 core->Walk.dom = NULL;
                 InterlockedExchange(&core->MmuReady, 0);
             }
@@ -636,6 +654,12 @@ NpuMmuEnsureLocked(
      * behind MmuReady. No job starts meanwhile. */
     if (Ctx->Core[N].MmuBlocked)
         return STATUS_SUCCESS;
+#endif
+    /* its last job may still have something on the bus, and turning paging on
+     * begins with a reset of the IOMMU, which lets it out */
+    if (core->MmuParked)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+#ifdef RKNPU_MCDM
     /*
      * A render of one context comes while the core starts or runs another's
      * job: SUBMIT's "the core has no job" does not hold here. Read then, the
@@ -760,7 +784,7 @@ NpuMmuDisableLocked(
 
     InterlockedExchange(&Ctx->Core[N].MmuReady, 0);
     Ctx->Core[N].Walk.dom = NULL;
-    if (!Ctx->Mmu.On || !NpuSafeToRead(Ctx))
+    if (!Ctx->Mmu.On || !NpuSafeToRead(Ctx) || Ctx->Core[N].MmuParked)
         return;
     if (MmuCondition(Ctx, N, MMU_NO_PAGING) && MmuRd(Ctx, N, 0, RK_MMU_DTE_ADDR) == 0 &&
         MmuRd(Ctx, N, 1, RK_MMU_DTE_ADDR) == 0)
@@ -776,6 +800,79 @@ NpuMmuDisableLocked(
         MmuWr(Ctx, N, i, RK_MMU_DTE_ADDR, 0);
     }
     (VOID)MmuUnstall(Ctx, N);
+}
+
+/*
+ * The IOMMUs of core N on a directory that maps nothing, paging on: whatever
+ * the core still sends, or they hold, stays there. DTE_ADDR may be written in
+ * the page fault state (RK3576 TRM, MMU_DTE_ADDR), and the fault is not
+ * acknowledged, so a held access is not even tried again. Polls of at most
+ * NPUD_POLLS us, for NpuDomPut under the interrupt lock. BoLock held.
+ */
+VOID
+NpuMmuParkLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    ULONG i, t, empty = npud_dte((ULONGLONG)Ctx->Mmu.EmptyPa.QuadPart);
+
+    TableBarrier();
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
+        ULONG st = MmuRd(Ctx, N, i, RK_MMU_STATUS);
+
+        MmuWr(Ctx, N, i, RK_MMU_INT_MASK, 0);
+        if (!(st & RK_MMU_STATUS_PAGING))
+            continue;
+        if (!(st & RK_MMU_ST_PAGE_FAULT_ACTIVE)) {
+            MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_ENABLE_STALL);
+            for (t = 0; t < NPUD_POLLS; t++) {
+                st = MmuRd(Ctx, N, i, RK_MMU_STATUS);
+                if (st & (RK_MMU_ST_STALL_ACTIVE | RK_MMU_ST_PAGE_FAULT_ACTIVE))
+                    break;
+                KeStallExecutionProcessor(1);
+            }
+        }
+        MmuWr(Ctx, N, i, RK_MMU_DTE_ADDR, empty);
+        MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_ZAP_CACHE);
+        if (!(st & RK_MMU_ST_PAGE_FAULT_ACTIVE))
+            MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_DISABLE_STALL);
+    }
+}
+
+/*
+ * The core was reset with its IOMMUs translating, so nothing is on the bus. If
+ * the reset took the IOMMUs with it they are off already. Otherwise one may
+ * still say page fault: FORCE_RESET clears it in that state, with DTE_ADDR
+ * reading 0 as the answer (lima_mmu_page_fault_resume(), the same MMU).
+ * PAGE_FAULT_DONE would try the access again. BoLock held, PASSIVE_LEVEL.
+ */
+VOID
+NpuMmuAfterResetLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N,
+    _In_ BOOLEAN Reset
+    )
+{
+    CORE_STATE *core = &Ctx->Core[N];
+    ULONG i;
+
+    core->Walk.dom = NULL;
+    core->MmuParked = !Reset;
+    if (!Reset) {
+        RKNPU_LOG("core %u IOMMU: the core's reset failed; it reaches no memory until one works", N);
+        NpuMmuParkLocked(Ctx, N);
+        return;
+    }
+    if (MmuCondition(Ctx, N, MMU_NO_PAGING) && MmuCondition(Ctx, N, MMU_ALL_RESET))
+        return;
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
+        MmuWr(Ctx, N, i, RK_MMU_INT_MASK, 0);
+        MmuWr(Ctx, N, i, RK_MMU_DTE_ADDR, npud_dte((ULONGLONG)Ctx->Mmu.EmptyPa.QuadPart));
+        MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_FORCE_RESET);
+    }
+    if (!MmuPoll(Ctx, N, MMU_ALL_RESET))
+        RKNPU_LOG("core %u IOMMU: FORCE_RESET after the core's timed out, status 0x%08x", N, MmuStatusPair(Ctx, N));
 }
 
 #ifdef RKNPU_MCDM

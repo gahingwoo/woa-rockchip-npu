@@ -37,8 +37,14 @@ page-table format.
   IOVA is handed out in 64 KiB chunks from 1 MiB up, with an unmapped guard
   page after each buffer, so an overrun faults.
 - SUBMIT turns paging on when it finds it off (six register reads a job when
-  nothing needs doing); paging goes off before a `_DSM` core reset and at D0
-  exit, so the next OS finds what the firmware left.
+  nothing needs doing); paging goes off at D0 exit, so the next OS finds what
+  the firmware left.
+- A `_DSM` core reset comes while the IOMMU still translates, and only then is
+  the IOMMU cleared: a write it holds, or one still under way, dies with the
+  core instead of going out with its NPU address as a physical one. The
+  vendor's driver has this order; mainline turns paging off first. If the reset
+  fails, the IOMMU gets a directory that maps nothing, and the core runs no
+  job until a reset works.
 - RK3576: the IOMMU holds a write to a page that is not there, but its
   interrupt reaches the processor only through bit 16 of the PC block's
   interrupt mask, which Linux leaves closed. The driver opens it for a job.

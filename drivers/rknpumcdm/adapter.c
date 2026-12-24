@@ -588,7 +588,9 @@ NmStopDevice(
     NmPageStop(a);      /* what was recorded runs while the IOMMU is still there */
     if (a->Started) {
         a->Npu.InterruptsConnected = FALSE;
+        NpuLockAcquire(a->Npu.JobLock);
         NpuM3D0Exit(&a->Npu);       /* a running job stopped, IOMMU paging off */
+        NpuLockRelease(a->Npu.JobLock);
         NpuClkStop(&a->Npu);
         a->Started = FALSE;
     }
