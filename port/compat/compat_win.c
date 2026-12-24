@@ -143,6 +143,58 @@ __attribute__((constructor)) static void compat_binary_stdio(void)
 
 /* -------------------------------------------------------------- mmap */
 
+/*
+ * charsiu 0.4's CPU kernels (src/cpukern.c) keep their repacked weights in
+ * anonymous mappings of 64 MiB and more. Here that is VirtualAlloc; the
+ * pages are committed at once (MAP_NORESERVE has no meaning to Windows) and
+ * take memory as they are written. munmap has to know such a region from a
+ * file view, so their addresses are kept.
+ */
+#define ANON_MAX 256
+static void *anon_at[ANON_MAX];
+static SRWLOCK anon_lock = SRWLOCK_INIT;
+
+static void *anon_map(size_t len)
+{
+	void *p = VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	int i;
+
+	if (!p) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	AcquireSRWLockExclusive(&anon_lock);
+	for (i = 0; i < ANON_MAX && anon_at[i]; i++)
+		;
+	if (i < ANON_MAX)
+		anon_at[i] = p;
+	ReleaseSRWLockExclusive(&anon_lock);
+	if (i == ANON_MAX) {            /* nowhere to remember it: not mapped */
+		VirtualFree(p, 0, MEM_RELEASE);
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	return p;
+}
+
+/* 1 if addr was an anonymous mapping, which is now released */
+static int anon_unmap(void *addr)
+{
+	int i, hit = 0;
+
+	AcquireSRWLockExclusive(&anon_lock);
+	for (i = 0; i < ANON_MAX; i++)
+		if (anon_at[i] == addr && addr) {
+			anon_at[i] = NULL;
+			hit = 1;
+			break;
+		}
+	ReleaseSRWLockExclusive(&anon_lock);
+	if (hit)
+		VirtualFree(addr, 0, MEM_RELEASE);
+	return hit;
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 {
 	HANDLE fh, mh;
@@ -150,6 +202,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 	void *p;
 
 	(void)addr;
+	if ((flags & MAP_ANONYMOUS) && len)
+		return anon_map(len);
 	if (fd < 0 || len == 0) {
 		errno = EINVAL;
 		return MAP_FAILED;
@@ -183,7 +237,24 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 int munmap(void *addr, size_t len)
 {
 	(void)len;
+	if (anon_unmap(addr))
+		return 0;
 	return UnmapViewOfFile(addr) ? 0 : -1;
+}
+
+/* ------------------------------------------------- an idle-class thread */
+
+/*
+ * charsiu 0.4's background repack thread (src/cpukern.c, bg_main) asks for
+ * SCHED_IDLE, so that it never takes a core from a decode. Here that is the
+ * lowest thread priority; any other policy goes to winpthreads as before.
+ */
+#undef pthread_setschedparam
+int charsiu_compat_setschedparam(pthread_t t, int policy, const struct sched_param *param)
+{
+	if (policy == SCHED_IDLE && pthread_equal(t, pthread_self()))
+		return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) ? 0 : EPERM;
+	return pthread_setschedparam(t, policy, param);
 }
 
 /* ---------------------------------------------------------- affinity */

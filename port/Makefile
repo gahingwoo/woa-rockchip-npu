@@ -50,7 +50,8 @@ LLM := $(CHARSIU)/src/gguf.c $(CHARSIU)/src/tokenizer.c $(CHARSIU)/src/llama.c \
        $(CHARSIU)/src/npuquant.c $(CHARSIU)/src/aclipcal.c $(CHARSIU)/src/npudev.c \
        $(CHARSIU)/src/npupool.c $(CHARSIU)/src/npufp16.c $(CHARSIU)/src/job.c \
        $(CHARSIU)/src/regcmd.c $(CHARSIU)/src/npu3588.c $(CHARSIU)/src/job_rk3588.c \
-       $(CHARSIU)/src/npu356x.c $(CHARSIU)/src/membudget.c
+       $(CHARSIU)/src/npu356x.c $(CHARSIU)/src/membudget.c \
+       $(CHARSIU)/src/prompt.c $(CHARSIU)/src/cpukern.c
 # on Windows, two of them through a wrapper that lets their SDOT code in
 LLM_WIN  := win/gguf_win.c win/npu3588_win.c \
             $(filter-out $(CHARSIU)/src/gguf.c $(CHARSIU)/src/npu3588.c,$(LLM))
@@ -164,6 +165,15 @@ $(B)/host/charsiu_run-fake: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chat
                             $(CHARSIU)/tools/lineedit.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
                             $(LLM) $(DEV_FAKE) | $(B)/host
 	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-fake\" -o $@ $^ -lm -lpthread
+
+# charsiu's perplexity tool through the device layer on an NPU that computes
+# (xport_fake.c with RKNPU_FAKE_SIM, charsiu's RK3588 simulator behind it).
+# Its logits hash must be the one charsiu's own desk build of the simulator
+# prints (external/charsiu, build/charsiu_ppl_r88sim: no device layer at
+# all), for int8 and for int4 weights: test/simhash.sh, in CI
+$(B)/host/charsiu_ppl-sim: $(CHARSIU)/tools/charsiu_ppl.c $(CHARSIU)/src/npu3588_sim.c $(LLM) $(DEV_FAKE) \
+                           | test/simmmu.h $(TOP)/drivers/rknpu/npudom.h $(B)/host
+	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-sim\" -DRKNPU_FAKE_SIM -o $@ $^ -lm -lpthread
 
 # charsiu's RK3588 board test on the in-memory driver (RKNPU_FAKE_SOC=3588):
 # its streams through the driver's RK3588 rules; nothing computes, so the

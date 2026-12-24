@@ -16,9 +16,12 @@
 #define PROT_WRITE      2
 #define MAP_SHARED      1
 #define MAP_PRIVATE     2
+#define MAP_ANONYMOUS   0x20
+#define MAP_NORESERVE   0x4000
 #define MAP_FAILED      ((void *)-1)
 
-/* A file mapping (fd from open()); anonymous mappings are not supported. */
+/* A file mapping (fd from open()), or with MAP_ANONYMOUS (charsiu 0.4's CPU
+ * kernels) zeroed memory from VirtualAlloc, committed at once. */
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off);
 int munmap(void *addr, size_t len);
 
