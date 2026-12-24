@@ -33,6 +33,7 @@ installer), `external/charsiu`
 | Driver, both NPU cores, driver-managed IOMMU | board-tested (JLCLab (LCKFB) TaishanPi 3M) |
 | Radxa ROCK 4D | board-tested: the driver binds (edk2-rk3576 0.5.0 or later); no speed measured there |
 | charsiu on the NPU, `charsiu_run` | board-tested (TaishanPi 3M) |
+| A core after a real job was cut off in the middle (`rknputest cut`) | RK3576: board-tested (TaishanPi 3M), one run, 20 cuts, every job after one exact; a rare fault is not excluded. RK3588 (`npu_cut_test.exe`): CI only |
 | Performance counters (`RK3576 NPU`) | board-tested (TaishanPi 3M) |
 | SUBMIT phase timing (`rknputest submit-stats`) | CI only |
 | `charsiu` commands, `charsiu serve` (woa-rockchip's tools package) | shipped since 0.8.0; no board run of every command recorded |
