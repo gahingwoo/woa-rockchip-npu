@@ -56,6 +56,7 @@ its error, as at M1, unless `FaultReport` is 1. One process at a time.
 | `NodePerfData` | 1 | 1: answer QAI 24 to 27 (NPU clock, no sensors), which Task Manager's engine graphs need; 0: refuse them |
 | `CoreEngineType` | 0 | engine type of the core nodes: 0 OTHER, 1 3D, 6 COPY, ...; `Core0EngineType` .. `Core2EngineType` set one core |
 | `NpuTemp` | 1 | 0: do not read the NPU temperature |
+| `Rounds` | 1 | 0: the driver takes no round (`CHARSIU_MCDM_ROUND` below) and does not offer the capability |
 
 All are read when the device starts.
 
@@ -273,6 +274,26 @@ overrides it.
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
 | `CHARSIU_MCDM_CACHED` | 1 on RK3588 | | 0: write-combined heaps, as before. 1: cached heaps. The driver writes a job's inputs back to memory before it starts and invalidates its outputs when it ends. `npu_cache_test.exe` tests it. Off when `ESCAPE_TASKS` or `ALIST=status` is set, unless this is set to 1; then those two are ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
+| `CHARSIU_MCDM_ROUND` | 0 | | 1: one `D3DKMTRender` a round. See below |
+
+`CHARSIU_MCDM_ROUND=1`: a round is one job on each core, and today that is
+three `D3DKMTRender` calls one after the other (85 to 93 us on the TaishanPi
+4M, [performance.md](performance.md)). With the switch the jobs are held
+until every core has one, or until the next WAIT or any other call, and go
+out in one `D3DKMTRender` whose command buffer holds them all and is
+broadcast to the other cores' contexts
+([`D3DKMT_RENDER.BroadcastContext`](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_render)).
+Each context's render takes the job of its core, so the queues, the fences,
+the per-engine reset and Task Manager's graphs are as before. No fence
+signal is sent with a round; a WAIT that has to sleep asks for one. It needs
+a driver that says `RKNPU_MCDM_CAP_ROUND`; with an older one the switch does
+nothing. If Windows or the driver refuses a round, charsiu says so once,
+renders that round's jobs one by one and stays with that. A round with
+fewer jobs than cores starts late (at the next call), so the switch is for
+the default, all cores. With `CHARSIU_RKNPU_STATS=1` a line `rknpumcdm
+rounds` says how many rounds went out in one render. Not run on a board:
+whether dxgkrnl broadcasts on a compute-only adapter is the first thing the
+board has to say.
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
 lines, in microseconds per job: the Render call, the driver's render work,

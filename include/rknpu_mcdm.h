@@ -62,6 +62,7 @@
 #define RKNPU_MCDM_CAP_STAGES   0x00000010u /* M3: rknpu_mcdm_status has render_us and sched_us */
 /* 0x20 was RKNPU_MCDM_CAP_WIDE (32-byte stream reads, no gain; never released) */
 #define RKNPU_MCDM_CAP_CACHED   0x00000040u /* RKNPU_MCDM_ALLOC_CACHED, RKNPU_MCDM_JOB_SYNC, MCDM_SYNC */
+#define RKNPU_MCDM_CAP_ROUND    0x00000080u /* a command buffer may be an rknpu_mcdm_round */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -364,6 +365,79 @@ RKNPU_INLINE int rknpu_mcdm_job_check(const rknpu_mcdm_job *j, unsigned int len,
             return RKNPU_MCDM_JOB_STREAMS;
     }
     return RKNPU_MCDM_JOB_OK;
+}
+
+/*
+ * A round: the jobs of several cores in ONE command buffer, for a
+ * D3DKMTRender that is broadcast to the other cores' contexts
+ * (D3DKMT_RENDER.BroadcastContext). Every context's DxgkDdiRender then gets
+ * the same bytes and takes the job of its own node; a round with nothing for
+ * a node is an empty render there. The header is read once (the caller copies
+ * it out of the process's buffer first) and checked here; each job is then
+ * checked as a job of its own (rknpu_mcdm_job_check, on a copy too).
+ *
+ * A driver that takes rounds says RKNPU_MCDM_CAP_ROUND. One that does not
+ * (an older one, or Device Parameters\Rounds = 0) refuses the buffer as it
+ * refuses any job with a wrong magic, STATUS_INVALID_PARAMETER, and starts
+ * nothing; the transport asks for the capability first and, should a round
+ * fail all the same, renders the round's jobs one by one from then on
+ * (CHARSIU_MCDM_ROUND, off by default). Whether dxgkrnl broadcasts on a
+ * compute-only adapter has not been seen on a board.
+ */
+#define RKNPU_MCDM_ROUND_MAGIC  0x44524E52u     /* "RNRD" */
+#define RKNPU_MCDM_ROUND_MAX    4u
+
+typedef struct rknpu_mcdm_round {
+    unsigned int magic;                 /* RKNPU_MCDM_ROUND_MAGIC */
+    unsigned int version;               /* RKNPU_MCDM_VERSION */
+    unsigned int count;                 /* 1 .. RKNPU_MCDM_ROUND_MAX */
+    unsigned int reserved;              /* 0 */
+    struct {
+        unsigned int core;              /* the node the job is for; a core once a round */
+        unsigned int offset;            /* of its rknpu_mcdm_job from the start of the buffer:
+                                         * a multiple of 8, past the header, past the job before */
+        unsigned int length;            /* the job and, with RKNPU_MCDM_JOB_SYNC, its list */
+        unsigned int reserved;          /* 0 */
+    } job[RKNPU_MCDM_ROUND_MAX];
+} rknpu_mcdm_round;
+
+#define RKNPU_MCDM_ROUND_NONE   0       /* not a round: a plain job, as before */
+#define RKNPU_MCDM_ROUND_FOUND  1       /* *off and *sub are this node's job */
+#define RKNPU_MCDM_ROUND_OTHER  2       /* a round with nothing for this node */
+#define RKNPU_MCDM_ROUND_BAD    (-1)
+
+/* r: the first bytes of the command buffer, have of them copied (the rest
+ * of *r is not read); len: the whole command buffer. */
+RKNPU_INLINE int rknpu_mcdm_round_find(const rknpu_mcdm_round *r, unsigned int have, unsigned int len,
+                                       unsigned int node, unsigned int *off, unsigned int *sub)
+{
+    unsigned int i, k, end = (unsigned int)sizeof(*r), found = RKNPU_MCDM_ROUND_MAX;
+
+    if (have < sizeof(r->magic) || r->magic != RKNPU_MCDM_ROUND_MAGIC)
+        return RKNPU_MCDM_ROUND_NONE;
+    if (have < sizeof(*r) || len < sizeof(*r) || r->version != RKNPU_MCDM_VERSION || r->reserved != 0 ||
+        r->count == 0 || r->count > RKNPU_MCDM_ROUND_MAX)
+        return RKNPU_MCDM_ROUND_BAD;
+    for (i = 0; i < r->count; i++) {
+        if (r->job[i].reserved != 0 || (r->job[i].offset & 7u) || r->job[i].offset < end ||
+            r->job[i].offset > len || r->job[i].length < rknpu_mcdm_job_bytes(1) ||
+            r->job[i].length > len - r->job[i].offset)
+            return RKNPU_MCDM_ROUND_BAD;
+        end = r->job[i].offset + r->job[i].length;
+        for (k = 0; k < i; k++)
+            if (r->job[k].core == r->job[i].core)
+                return RKNPU_MCDM_ROUND_BAD;
+        if (r->job[i].core == node)
+            found = i;
+    }
+    for (i = r->count; i < RKNPU_MCDM_ROUND_MAX; i++)
+        if (r->job[i].core || r->job[i].offset || r->job[i].length || r->job[i].reserved)
+            return RKNPU_MCDM_ROUND_BAD;
+    if (found == RKNPU_MCDM_ROUND_MAX)
+        return RKNPU_MCDM_ROUND_OTHER;
+    *off = r->job[found].offset;
+    *sub = r->job[found].length;
+    return RKNPU_MCDM_ROUND_FOUND;
 }
 
 /*

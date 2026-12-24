@@ -242,6 +242,12 @@ NmQueryParam(
  *                      nothing to patch before SubmitCommand (M3, an A/B
  *                      for the per-job cost; the heaps' NPU addresses are
  *                      fixed, so nothing needs patching either way)
+ *   Rounds             1 (the default): a render's command buffer may be a
+ *                      round, the jobs of several cores for one
+ *                      D3DKMTRender broadcast to their contexts, and the
+ *                      driver says RKNPU_MCDM_CAP_ROUND; charsiu sends one
+ *                      only with CHARSIU_MCDM_ROUND=1. 0: no capability,
+ *                      and a round is refused as any unknown buffer is
  */
 static VOID
 NmReadKnobs(
@@ -265,6 +271,9 @@ NmReadKnobs(
     NmLog(A, L"KnobPagingOnNode", A->PagingOnNode);
     A->PatchList = NmQueryParam(A, L"PatchList", 1) != 0;
     NmLog(A, L"KnobPatchList", A->PatchList);
+    /* a round is only looked for when the caller sends one (CHARSIU_MCDM_ROUND) */
+    A->Rounds = NmQueryParam(A, L"Rounds", 1) != 0;
+    NmLog(A, L"KnobRounds", A->Rounds);
     NmLog(A, L"KnobNpuTemp", A->NpuTemp);
     NmLog(A, L"KnobFaultReport", A->FaultReport);
     NmLog(A, L"KnobResetEngineStrict", A->ResetStrict);

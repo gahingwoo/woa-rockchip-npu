@@ -93,6 +93,10 @@ struct rkx_kmt {
     unsigned long long rewaits, unknown;    /* M3b: WAITs answered again from the ring; not at all */
     unsigned long long esc_jobs, esc_sub_us, esc_waits, esc_wait_us, esc_hw_us, esc_busy;    /* M3 escaped jobs */
     struct rkx_mcdm_stages stages;
+    /* CHARSIU_MCDM_ROUND: the jobs held back for one D3DKMTRender (xport_d3dkmt.h) */
+    int round;                          /* on, and the driver takes rounds */
+    struct rkx_round held;
+    unsigned long long rounds, round_jobs, round_us, round_failed, round_single;
 };
 
 static KMT_THUNKS kmt;
@@ -765,6 +769,154 @@ static int bo_prep(struct rkx_kmt *k, unsigned int handle)
     return done ? 0 : kmt_sync(k, npu, copy.size, RKNPU_MCDM_SYNC_CLEAN_INVAL, NULL);
 }
 
+/* CHARSIU_MCDM_ROUND: one held job by a D3DKMTRender of its own, as r_submit
+ * renders a job without the switch. Lock held. */
+static int render_one(struct rkx_kmt *k, const struct rkx_round_job *j)
+{
+    struct kmt_node *d = &k->node[j->core];
+    KMT_HANDLE heaps[MCDM_HEAPS_MAX];
+    KMT_RENDER rd;
+    unsigned int nheaps, i, try;
+    unsigned long long t0 = 0, t1 = 0;
+    LONG st = 0;
+
+    nheaps = mcdm_heap_list(&k->heap, heaps, MCDM_HEAPS_MAX);
+    if (!d->ctx || nheaps > d->alist_size || d->cmd_size < j->len)
+        return -E2BIG;
+    for (try = 0; try < 2; try++) {
+        memcpy(d->cmd, j->u.b, j->len);
+        for (i = 0; i < nheaps; i++) {
+            d->alist[i].hAllocation = heaps[i];
+            d->alist[i].Value = 1;      /* WriteOperation */
+        }
+        rkx_wmb();
+        memset(&rd, 0, sizeof(rd));
+        rd.hContext = d->ctx;
+        rd.CommandOffset = 0;
+        rd.CommandLength = j->len;
+        rd.AllocationCount = nheaps;
+        rd.PatchLocationCount = 0;
+        rd.NewCommandBufferSize = d->cmd_size;
+        rd.NewAllocationListSize = d->alist_size;
+        rd.NewPatchLocationListSize = d->plist_size;
+        t0 = now_us();
+        st = kmt.Render(&rd);
+        t1 = now_us();
+        if (st >= 0) {
+            if (rd.pNewCommandBuffer)
+                d->cmd = (unsigned char *)rd.pNewCommandBuffer;
+            if (rd.pNewAllocationList)
+                d->alist = rd.pNewAllocationList;
+            if (rd.pNewPatchLocationList)
+                d->plist = rd.pNewPatchLocationList;
+            break;
+        }
+        if (try == 0 && (unsigned int)st == 0xC000000Du && make_resident_all(k) == 0) {
+            k->retries++;
+            continue;
+        }
+        break;
+    }
+    if (st < 0)
+        return err_of(st);
+    k->renders++;
+    k->render_us += t1 - t0;
+    k->round_single++;
+    if (k->pend[j->slot].seq == j->seq)
+        k->pend[j->slot].render_us = (unsigned int)(t1 - t0);
+    return 0;
+}
+
+/*
+ * CHARSIU_MCDM_ROUND: what is held goes out. Two jobs or more: one
+ * D3DKMTRender on the first job's context, broadcast to the others', with
+ * the round as its command buffer; each context's render takes its own job
+ * (rknpu_mcdm.h). If dxgkrnl or the driver does not take that, the jobs go
+ * one by one, now and from then on: a job the failed call did queue then
+ * runs twice, with the same inputs, outputs and status, in its core's order.
+ * No fence signal here: a WAIT that has to sleep asks for it (signal_now).
+ * Lock held. 0, or the first job's failure.
+ */
+static int round_flush(struct rkx_kmt *k)
+{
+    struct rkx_round *h = &k->held;
+    struct kmt_node *d0;
+    KMT_HANDLE heaps[MCDM_HEAPS_MAX];
+    KMT_RENDER rd;
+    unsigned int nheaps, i, len = 0, try;
+    unsigned long long t0, t1;
+    LONG st;
+    int r = 0, one;
+
+    if (h->n == 0)
+        return 0;
+    d0 = &k->node[h->j[0].core];
+    nheaps = mcdm_heap_list(&k->heap, heaps, MCDM_HEAPS_MAX);
+    if (k->round && h->n > 1 && h->n - 1 <= KMT_MAX_BROADCAST_CONTEXT && d0->ctx && nheaps <= d0->alist_size)
+        len = rkx_round_pack(h, d0->cmd, d0->cmd_size);
+    for (try = 0; len && try < 2; try++) {
+        if (try)
+            len = rkx_round_pack(h, d0->cmd, d0->cmd_size);
+        if (!len)
+            break;
+        for (i = 0; i < nheaps; i++) {
+            d0->alist[i].hAllocation = heaps[i];
+            d0->alist[i].Value = 1;     /* WriteOperation */
+        }
+        rkx_wmb();
+        memset(&rd, 0, sizeof(rd));
+        rd.hContext = d0->ctx;
+        rd.CommandOffset = 0;
+        rd.CommandLength = len;
+        rd.AllocationCount = nheaps;
+        rd.PatchLocationCount = 0;
+        rd.NewCommandBufferSize = d0->cmd_size;
+        rd.NewAllocationListSize = d0->alist_size;
+        rd.NewPatchLocationListSize = d0->plist_size;
+        rd.BroadcastContextCount = h->n - 1;
+        for (i = 1; i < h->n; i++)
+            rd.BroadcastContext[i - 1] = k->node[h->j[i].core].ctx;
+        t0 = now_us();
+        st = kmt.Render(&rd);
+        t1 = now_us();
+        if (st >= 0) {
+            if (rd.pNewCommandBuffer)
+                d0->cmd = (unsigned char *)rd.pNewCommandBuffer;
+            if (rd.pNewAllocationList)
+                d0->alist = rd.pNewAllocationList;
+            if (rd.pNewPatchLocationList)
+                d0->plist = rd.pNewPatchLocationList;
+            k->rounds++;
+            k->round_jobs += h->n;
+            k->round_us += t1 - t0;
+            k->renders += h->n;
+            k->render_us += t1 - t0;
+            for (i = 0; i < h->n; i++)
+                if (k->pend[h->j[i].slot].seq == h->j[i].seq)
+                    k->pend[h->j[i].slot].render_us = (unsigned int)((t1 - t0) / h->n);
+            h->n = 0;
+            return 0;
+        }
+        /* as for one job: a heap VidMm trimmed is made resident, once */
+        if (try == 0 && (unsigned int)st == 0xC000000Du && make_resident_all(k) == 0) {
+            k->retries++;
+            continue;
+        }
+        k->round = 0;
+        k->round_failed++;
+        fprintf(stderr, "charsiu: rknpumcdm: a round of %u jobs in one D3DKMTRender failed (0x%08lx): "
+                "one render a job from now on (CHARSIU_MCDM_ROUND)\n", h->n, (unsigned long)st);
+        break;
+    }
+    for (i = 0; i < h->n; i++) {
+        one = render_one(k, &h->j[i]);
+        if (one && !r)
+            r = one;
+    }
+    h->n = 0;
+    return r;
+}
+
 static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
                     unsigned int *got)
 {
@@ -823,6 +975,15 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
             return r;
         }
     }
+    /* CHARSIU_MCDM_ROUND: a core has one job a round, so one already held
+     * for this core goes out first, with whatever else is held */
+    if (k->round && rkx_round_has(&k->held, s.core)) {
+        r = round_flush(k);
+        if (r) {
+            ReleaseSRWLockExclusive(&k->lock);
+            return r;
+        }
+    }
     k->seq = seq;
     slot = mcdm_status_slot(seq);
     if (k->pend[slot].seq) {
@@ -830,6 +991,52 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         k->pend[slot].seq = 0;
     }
     *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) = 0;
+    if (k->round) {
+        /* held: packed as it will go, and out with the round's last job, or
+         * at the next WAIT or any other call (round_flush) */
+        struct rkx_round_job *hj = rkx_round_next(&k->held);
+
+        if (hj == NULL) {
+            ReleaseSRWLockExclusive(&k->lock);
+            return -E2BIG;
+        }
+        len = rkx_mcdm_pack(&hj->u.job, &s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
+        if (k->cached)
+            len = rkx_mcdm_sync_put(&hj->u.job, len, &sync);
+        hj->core = s.core;
+        hj->len = len;
+        hj->slot = slot;
+        hj->seq = seq;
+        k->held.n++;
+        t0 = now_us();
+        k->nouts = 0;
+        k->clean_ranges += sync.cleans;
+        k->inval_ranges += sync.invals;
+        for (i = 0; i < sync.invals; i++)
+            k->inval_bytes += sync.r[sync.cleans + i].size;
+        k->pend[slot].seq = seq;
+        k->pend[slot].core = s.core;
+        k->pend[slot].fence = 0;
+        k->pend[slot].t0 = t0;
+        k->pend[slot].render_us = 0;
+        for (i = 0, nout = 0; i < MCDM_STATUS_SLOTS; i++)
+            nout += k->pend[i].seq != 0;
+        if (nout > k->deepest)
+            k->deepest = nout;
+        if (k->held.n >= k->cores)
+            r = round_flush(k);
+        t1 = now_us();
+        ReleaseSRWLockExclusive(&k->lock);
+        if (r)
+            return r;
+        memset(&o, 0, sizeof(o));
+        o.seqno = seq;
+        o.core = s.core;
+        o.drv_us = (unsigned int)(t1 - t0);     /* the round's D3DKMTRender, with its last job */
+        memcpy(out, &o, sizeof(o));
+        *got = sizeof(o);
+        return 0;
+    }
     for (try = 0; try < 2; try++) {
         job = (rknpu_mcdm_job *)d->cmd;
         len = rkx_mcdm_pack(job, &s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
@@ -1003,6 +1210,16 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     if (w.seqno & RKX_MCDM_ESC_SEQ)
         return esc_wait(k, in, inlen, out, outlen, got);
     slot = mcdm_status_slot(w.seqno);
+    /* CHARSIU_MCDM_ROUND: a round with fewer jobs than cores goes out here */
+    if (k->held.n) {
+        int fr;
+
+        AcquireSRWLockExclusive(&k->lock);
+        fr = round_flush(k);
+        ReleaseSRWLockExclusive(&k->lock);
+        if (fr)
+            return fr;
+    }
     AcquireSRWLockShared(&k->lock);
     p = k->pend[slot];
     ReleaseSRWLockShared(&k->lock);
@@ -1162,6 +1379,15 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
     *got = 0;
     if (in && inlen >= sizeof(unsigned int))
         memcpy(&h, in, sizeof(h));
+    /* CHARSIU_MCDM_ROUND: nothing but a SUBMIT (and the WAIT, which does it
+     * itself) passes held jobs: a buffer freed or synced under them */
+    if (k->held.n && code != IOCTL_RKNPU_SUBMIT && code != IOCTL_RKNPU_WAIT) {
+        AcquireSRWLockExclusive(&k->lock);
+        r = round_flush(k);
+        ReleaseSRWLockExclusive(&k->lock);
+        if (r)
+            return r;
+    }
     switch (code) {
     case IOCTL_RKNPU_GET_INFO:
         r = kmt_ioctl1(k, code, in, inlen, out, outlen, got);
@@ -1289,6 +1515,11 @@ static const char *render_init(struct rkx_kmt *k)
     /* read for every device, so that npu_cache_test has both kinds at once */
     cached = getenv("CHARSIU_MCDM_CACHED");
     k->cached = rkx_mcdm_cached_of(cached, &cfg, mi.caps, info.soc);
+    /* one D3DKMTRender a round: asked for, and the driver takes rounds */
+    k->round = rkx_mcdm_round_of(getenv("CHARSIU_MCDM_ROUND"), mi.caps);
+    if (!k->round && rkx_mcdm_round_of(getenv("CHARSIU_MCDM_ROUND"), RKNPU_MCDM_CAP_ROUND) && stats_on())
+        fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_ROUND is set, but this driver takes no rounds: "
+                "one render a job\n");
     if (cached && *cached && strcmp(cached, "0") && !k->cached)
         cached_said("CHARSIU_MCDM_CACHED is set, but the driver has no cached heaps");
     mcdm_heap_init(&k->heap, RKNPU_BO_MAX_TOTAL_IOMMU, kmt_grow, kmt_drop, k);
@@ -1444,6 +1675,11 @@ void rkx_kmt_close(struct rkx_kmt *k)
                     k->waits ? (double)k->wait_us / k->waits : 0.0, k->spun, k->slept, k->timeouts,
                     k->norecord, k->heaps_made, (double)k->heap.total / 1048576.0, k->retries,
                     k->rewaits + k->unknown, k->rewaits, k->unknown, cfg.rewait);
+        if (stats_on() && (k->rounds || k->round_failed || k->round_single))
+            fprintf(stderr, "charsiu: rknpumcdm rounds: %llu in one D3DKMTRender each, %.1f jobs and %.1f us a "
+                    "round; %llu jobs by a render of their own; %llu rounds failed (then one render a job)\n",
+                    k->rounds, k->rounds ? (double)k->round_jobs / k->rounds : 0.0,
+                    k->rounds ? (double)k->round_us / k->rounds : 0.0, k->round_single, k->round_failed);
         if (stats_on() && k->cached && k->renders)
             fprintf(stderr, "charsiu: rknpumcdm cached heaps: %.1f cleans and %.1f invalidations a job (%.1f KiB "
                     "invalidated at its end); %llu PREPs with nothing left to do; %llu syncs by escape, %.1f us each\n",
