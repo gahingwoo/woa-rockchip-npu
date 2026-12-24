@@ -249,6 +249,43 @@ jobs:
             ${{ runner.temp }}/pkg/charsiu-windows-arm64.zip.sha256
           if-no-files-found: error
 
+  windows-arm:
+    name: The package on Windows on Arm (free memory, charsiu's memory plan)
+    needs: charsiu
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      MODEL_SHA256: 'bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: charsiu-windows-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: charsiu-m7-arm64
+          path: tools
+      - name: A small model, and its published step table
+        shell: pwsh
+        run: |
+          $m = 'SmolLM2-135M-Instruct-Q4_0.gguf'
+          curl.exe -fsSL --retry 3 -o $m "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/$m"
+          if ((Get-FileHash $m).Hash -ne $env:MODEL_SHA256) { throw "sha256 of $m" }
+          curl.exe -fsSL --retry 3 -o "$m.aclip" "https://github.com/gahingwoo/charsiu/releases/download/aclip-1/$m.aclip"
+          Expand-Archive charsiu-windows-arm64.zip -DestinationPath 'pkg dir'
+      - name: What counts as available memory
+        shell: powershell
+        run: |
+          & fsutil file createnew big.bin 629145600 | Out-Null
+          & .\tools\memavail.exe big.bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: The memory plan is on, whatever the weights
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          & .\port\test\memplan.ps1 -Package 'pkg dir' -Model SmolLM2-135M-Instruct-Q4_0.gguf -Table SmolLM2-135M-Instruct-Q4_0.gguf.aclip -At 300, 6144
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
   frontdoor:
     name: charsiu's Windows front door and installer (pwsh on Linux)
     # charsiu.ps1 runs charsiu's own Linux programs under their Windows names,

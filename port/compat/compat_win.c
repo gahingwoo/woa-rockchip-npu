@@ -25,6 +25,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <powerbase.h>
+#include <psapi.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -143,6 +144,28 @@ __attribute__((constructor)) static void compat_binary_stdio(void)
 
 /* -------------------------------------------------------------- mmap */
 
+/*
+ * The views of files, for charsiu_compat_mem_available(): a model, its vision
+ * tower, weight caches. One too many is only not counted there.
+ */
+#define VIEW_MAX 32
+static struct { const char *at; size_t len; } views[VIEW_MAX];
+static SRWLOCK view_lock = SRWLOCK_INIT;
+
+static void view_note(void *addr, size_t len)
+{
+	int i;
+
+	AcquireSRWLockExclusive(&view_lock);
+	for (i = 0; i < VIEW_MAX && views[i].at != (len ? NULL : addr); i++)
+		;
+	if (i < VIEW_MAX) {
+		views[i].at = len ? addr : NULL;
+		views[i].len = len;
+	}
+	ReleaseSRWLockExclusive(&view_lock);
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 {
 	HANDLE fh, mh;
@@ -177,12 +200,14 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 		errno = ENOMEM;
 		return MAP_FAILED;
 	}
+	view_note(p, len);
 	return p;
 }
 
 int munmap(void *addr, size_t len)
 {
 	(void)len;
+	view_note(addr, 0);
 	return UnmapViewOfFile(addr) ? 0 : -1;
 }
 
@@ -460,11 +485,87 @@ static int cpu_file(const char *path, char *buf, size_t n)
 	return rk_cpu_file(&cpus.t, path, buf, n);
 }
 
+/* ------------------------------------------------------- /proc/meminfo */
+
+/*
+ * What a program can still use without paging, as Linux's MemAvailable means
+ * it. ullAvailPhys counts free pages and the standby list, which is the file
+ * cache, but not the pages of a mapped file while they are in some process's
+ * working set, and charsiu reads the whole model through a mapping: 1 GB of
+ * clean pages that Windows takes back when it needs them would look used.
+ *
+ * So the pages of our own file views that are in our working set are added.
+ * Only those: a page Windows took out of it is on the standby list and in
+ * ullAvailPhys already, and private memory, the NPU's buffers and shared
+ * sections that are no file do not give way. Every 16th page is asked about.
+ * test/memavail.c checks all of it on Windows.
+ */
+#define VIEW_STEP 16
+
+static unsigned long long views_resident(void)
+{
+	PSAPI_WORKING_SET_EX_INFORMATION w[512];
+	unsigned long long pages = 0;
+	int i;
+
+	AcquireSRWLockShared(&view_lock);
+	for (i = 0; i < VIEW_MAX; i++) {
+		size_t at = 0;
+
+		while (views[i].at && at < views[i].len) {
+			int n = 0, k;
+
+			for (; n < 512 && at < views[i].len; n++, at += VIEW_STEP * 4096)
+				w[n].VirtualAddress = (void *)(views[i].at + at);
+			if (!K32QueryWorkingSetEx(GetCurrentProcess(), w, (DWORD)(n * sizeof(w[0]))))
+				break;
+			for (k = 0; k < n; k++)
+				pages += w[k].VirtualAttributes.Valid && w[k].VirtualAttributes.Shared;
+		}
+	}
+	ReleaseSRWLockShared(&view_lock);
+	return pages * VIEW_STEP * 4096;
+}
+
+unsigned long long charsiu_compat_mem_available(void)
+{
+	MEMORYSTATUSEX ms;
+	unsigned long long mapped = views_resident();
+
+	ms.dwLength = sizeof(ms);
+	if (!GlobalMemoryStatusEx(&ms))
+		return 0;
+	return ms.ullAvailPhys + mapped < ms.ullTotalPhys ? ms.ullAvailPhys + mapped : ms.ullTotalPhys;
+}
+
+/*
+ * charsiu decides from this file what fits (src/membudget.c): whether its own
+ * copy of the weights is given back once they are in NPU memory, how many
+ * layers go to the NPU, when to stop. Without the file it keeps everything,
+ * and Qwen2.5-1.5B Q4_0 used up a TaishanPi 3M's 4 GB (2026-12-25).
+ * CHARSIU_MEM_BUDGET=0 turns the plan off, as on Linux.
+ */
+static int meminfo_file(const char *path, char *buf, size_t n)
+{
+	MEMORYSTATUSEX ms;
+
+	if (strcmp(path, "/proc/meminfo"))
+		return 0;
+	ms.dwLength = sizeof(ms);
+	if (!GlobalMemoryStatusEx(&ms))
+		return 0;
+	snprintf(buf, n, "MemTotal:       %llu kB\nMemAvailable:   %llu kB\n",
+		 (unsigned long long)ms.ullTotalPhys >> 10, charsiu_compat_mem_available() >> 10);
+	return 1;
+}
+
 FILE *charsiu_compat_fopen(const char *path, const char *mode)
 {
-	char buf[64];
+	char buf[128];
 	int r = cpu_file(path, buf, sizeof(buf));
 
+	if (r < 0 && meminfo_file(path, buf, sizeof(buf)))
+		return text_file(buf);
 	if (r < 0)
 		return fopen(path, mode);
 	if (!r || !buf[0]) {

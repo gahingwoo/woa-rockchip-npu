@@ -60,7 +60,8 @@ DEV_FAKE := device_rknpu.c test/xport_fake.c
 WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gemm_test.exe \
            $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
            $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe \
-           $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe
+           $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe \
+           $(B)/win/memavail.exe
 
 all: win
 
@@ -104,6 +105,10 @@ $(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM_WIN) $(DEV_WI
 # the gate charsiu pull runs on every download: the gguf parser (the device
 # layer only because compat_win.c reports through it)
 $(B)/win/charsiu_check.exe: $(CHARSIU)/tools/charsiu_check.c win/gguf_win.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
+# what compat_win.c calls available memory, checked on Windows (CI)
+$(B)/win/memavail.exe: test/memavail.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # charsiu's perplexity and logits tool (its RK3588 day-one step 3 prints the
