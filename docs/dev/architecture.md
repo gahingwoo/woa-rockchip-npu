@@ -39,6 +39,11 @@ page-table format.
 - SUBMIT turns paging on when it finds it off (six register reads a job when
   nothing needs doing); paging goes off before a `_DSM` core reset and at D0
   exit, so the next OS finds what the firmware left.
+- RK3576: the IOMMU holds a write to a page that is not there, but its
+  interrupt reaches the processor only through bit 16 of the PC block's
+  interrupt mask, which Linux leaves closed. The driver opens it for a job.
+  Whatever the reason, a job that times out with a fault in its IOMMU ends as
+  a fault, not as a timeout.
 - A page fault stops the job with `RKNPU_JOB_MMU_FAULT`; WAIT resets the
   core and returns the fault address. If nobody waits, because the program
   was killed, the next SUBMIT resets the core before it starts its job.

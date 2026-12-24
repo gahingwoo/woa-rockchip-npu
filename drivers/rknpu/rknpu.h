@@ -55,6 +55,11 @@
 #define PC_INT_DPU_1            0x00000200u
 #define PC_INT_DMA_READ_ERROR   0x00001000u
 #define PC_INT_DMA_WRITE_ERROR  0x00002000u
+/* Not named in Linux, which clears it with the others (0x1ffff). RK3576: raised
+ * while an IOMMU of the core holds a page fault (TaishanPi 3M, 2026-12-24: raw
+ * 0x300100aa beside the IOMMU's INT_STATUS 1). With it masked, as Linux has it,
+ * the fault raised no interrupt at all. */
+#define PC_INT_MMU              0x00010000u
 #define PC_DATA_AMOUNT_MASK     0x0000FFFFu /* PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT */
 #define CNA_S_POINTER           (NPU_CNA_OFF + 0x0004u)     /* REG_CNA_S_POINTER */
 #define CORE_S_POINTER          (NPU_CORE_OFF + 0x0004u)    /* REG_CORE_S_POINTER */
@@ -100,6 +105,7 @@ typedef struct _NPU_SOC {
     ULONG           MmuCount[RKNPU_NUM_CORES];
     ULONG           MmuOff[RKNPU_NUM_CORES][RKNPU_MMUS_PER_CORE];
     ULONG           TaskCon;        /* PC_TASK_CON for one task */
+    ULONG           JobInts;        /* PC_INTERRUPT_MASK while a job runs */
     ULONGLONG       PmuPa;
     ULONG           PmuStatusOff;   /* bit set: PD_NPU off */
     ULONG           PmuStatusBit;
@@ -557,6 +563,8 @@ VOID NpuMmuUnmaskLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 #endif
 VOID NpuMmuDisableLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 BOOLEAN NpuMmuIsr(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+/* A fault an IOMMU of core N holds now, that nobody has been told of. Reads only. */
+BOOLEAN NpuMmuFaultPending(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _Out_ ULONG *Iova, _Out_ ULONG *Status);
 
 #ifdef RKNPU_MCDM
 /* rknpumcdm M1 (include/rknpu_mcdm.h): heaps at fixed NPU addresses

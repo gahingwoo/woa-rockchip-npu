@@ -25,6 +25,7 @@ const NPU_SOC NpuSocRk3576 = {
     RKNPU_SOC_RK3576, L"ACPI\\RKCP3576", 2, 0x8000u, RKNPU_REGS_WINDOW,
     { 2, 2, 0 }, { { 0x2000u, 0x2100u }, { 0x2000u, 0x2100u }, { 0, 0 } },
     RK3576_TASK_LAST_LAYER_CLEAR | RK3576_TASK_COUNT_CLEAR | RK3576_TASK_PP_EN | RK3576_TASK_NUMBER(1),
+    PC_INT_DPU_0 | PC_INT_DPU_1 | PC_INT_MMU,
     0x27380000ull, 0x230u, 0x1u, 0x570u, 0x01C00000u,
     0x27200000ull, 86, 7, 0x3u, 28, { 0x200u, 0x1u, 0x0u, 0x130u, 0x1021u },
     { 0x1C0u, 0, 0, 0, 0 }, { 2, 0, 0, 0, 0 },
@@ -48,6 +49,7 @@ const NPU_SOC NpuSocRk3588 = {
     RKNPU_SOC_RK3588, L"ACPI\\RKCP3588", 3, 0x10000u, RKNPU_REGS_WINDOW_RK3588,
     { 2, 1, 1 }, { { 0x9000u, 0xA000u }, { 0xA000u, 0 }, { 0xA000u, 0 } },
     RK3588_TASK_CON_ONE,
+    PC_INT_DPU_0 | PC_INT_DPU_1,      /* PC_INT_MMU: not seen there, not tried */
     0xFD8D8000ull, 0x180u, 0x2u, 0x290u, 0x1Cu,
     0xFD7C0000ull, 73, 7, 0x7u, 27, { 0x5u, 0x5u, 0x13u, 0x140u, 0x0u },
     { 0x1C0u, 0x1A0u, 0x180u, 0x1E0u, 0 }, { 2, 8, 6, 0, 0 },
@@ -247,7 +249,7 @@ NpuIsrCore(
 {
     CORE_STATE *core = &ctx->Core[n];
     ULONG base = NpuCoreBase(ctx, n);
-    BOOLEAN ours = FALSE;
+    BOOLEAN ours = FALSE, mmu = FALSE;
     ULONG st;
 
     /* A job's DPU interrupt (M3): acked, and the next task started, there.
@@ -278,9 +280,21 @@ NpuIsrCore(
         ours = TRUE;
     }
 
-    /* The core's IOMMU instances share the line (M6: a fault stops the job). */
-    if (NpuMmuIsr(ctx, n))
+    /* The core's IOMMU instances share the line (M6: a fault stops the job).
+     * On the RK3576 through the PC block's bit, looked at before them: a fault
+     * that comes in between is then not taken for a bit without one. */
+    if (!ours && core->Job.InFlight && (ctx->Soc->JobInts & PC_INT_MMU))
+        mmu = (NpuRd(ctx, base + PC_INTERRUPT_STATUS) & PC_INT_MMU) != 0;
+    if (NpuMmuIsr(ctx, n)) {
         ours = TRUE;
+    } else if (mmu) {
+        /* the bit without a fault: off for this job, or the line stays up and
+         * this routine never ends. A fault is then found at the timeout. */
+        NpuWr(ctx, base + PC_INTERRUPT_MASK, ctx->Soc->JobInts & ~PC_INT_MMU);
+        NpuWr(ctx, base + PC_INTERRUPT_CLEAR, PC_INT_MMU);
+        core->LastPcStatus = PC_INT_MMU;
+        ours = TRUE;
+    }
 
     if (!ours) {
         InterlockedIncrement(&core->IsrUnclaimed);

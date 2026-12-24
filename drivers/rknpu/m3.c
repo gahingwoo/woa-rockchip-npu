@@ -384,8 +384,8 @@ NpuHwSubmit(
     NpuWr(Ctx, base + CORE_S_POINTER, sp);
     NpuWr(Ctx, base + PC_BASE_ADDRESS, t->regcmd);
     NpuWr(Ctx, base + PC_REGISTER_AMOUNTS, ((t->regcmd_count + 1) / 2 - 1) & PC_DATA_AMOUNT_MASK);
-    NpuWr(Ctx, base + PC_INTERRUPT_MASK, PC_INT_DPU_0 | PC_INT_DPU_1);
-    NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INT_DPU_0 | PC_INT_DPU_1);
+    NpuWr(Ctx, base + PC_INTERRUPT_MASK, Ctx->Soc->JobInts);
+    NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, Ctx->Soc->JobInts);
     /* RK3576: v17-0009's layout; RK3588: rocket's (NPU_SOC.TaskCon) */
     NpuWr(Ctx, base + PC_TASK_CON, Ctx->Soc->TaskCon);
     NpuWr(Ctx, base + PC_TASK_DMA_BASE_ADDR, 0);
@@ -542,19 +542,24 @@ NpuJobStop(
 {
     CORE_STATE *core = &Ctx->Core[N];
     CORE_JOB *j = &core->Job;
-    ULONG base = NpuCoreBase(Ctx, N);
-    BOOLEAN stopped = FALSE;
+    ULONG base = NpuCoreBase(Ctx, N), iova, st;
+    BOOLEAN stopped = FALSE, fault;
 
     NpuIntLock(core);
     if (j->InFlight) {
         j->RawStatus = NpuRd(Ctx, base + PC_INTERRUPT_RAW_STATUS);
         j->TaskStatus = NpuRd(Ctx, base + PC_TASK_STATUS);
+        fault = NpuMmuFaultPending(Ctx, N, &iova, &st);
         NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
         NpuWr(Ctx, base + PC_OPERATION_ENABLE, 0);
         NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
         j->InFlight = FALSE;
         j->CompletePending = FALSE;
-        j->Result = RKNPU_JOB_TIMEOUT;
+        j->Result = fault ? RKNPU_JOB_MMU_FAULT : RKNPU_JOB_TIMEOUT;
+        if (fault) {
+            j->FaultAddr = iova;
+            j->FaultStatus = st;
+        }
         core->Unclean = TRUE;
         j->T1 = KeQueryPerformanceCounter(NULL);
         NpuPerfJobEndLocked(Ctx, N);
@@ -751,6 +756,10 @@ NpuJobFinish(
 
     if (timedOut) {
         InterlockedIncrement(&core->JobsTimedOut);
+        j->FaultReset = TRUE;       /* below, whatever the job's result is */
+        if (j->Result == RKNPU_JOB_MMU_FAULT)
+            RKNPU_LOG("core %u job %llu held by an IOMMU fault at 0x%08x (status 0x%08x), with no interrupt",
+                      N, j->Seq, j->FaultAddr, j->FaultStatus);
         RKNPU_LOG("core %u job %llu timed out after %u ms: raw 0x%08x task_status 0x%08x, %u of %u tasks",
                   N, j->Seq, TimeoutMs, j->RawStatus, j->TaskStatus, j->TasksDone, j->TaskCount);
         NpuCrumb(Ctx, RKNPU_CRUMB_TIMEOUT, j->Seq, N, j->RawStatus, j->TaskStatus);
@@ -2569,7 +2578,7 @@ NpuMcdmJobStopLocked(
     )
 {
     CORE_JOB *j = &Ctx->Core[N].Job;
-    ULONG base = NpuCoreBase(Ctx, N);
+    ULONG base = NpuCoreBase(Ctx, N), iova, st;
 
     if (!j->InFlight)
         return FALSE;
@@ -2581,12 +2590,17 @@ NpuMcdmJobStopLocked(
     if (NpuMmuCount(Ctx, N) > 1)
         j->FaultStatus |= NpuRd(Ctx, NpuMmuBase(Ctx, N, 1) + RK_MMU_STATUS) << 16;
     j->FaultAddr = NpuRd(Ctx, base + PC_BASE_ADDRESS);
+    j->Result = RKNPU_JOB_TIMEOUT;
+    if (NpuMmuFaultPending(Ctx, N, &iova, &st)) {
+        j->Result = RKNPU_JOB_MMU_FAULT;
+        j->FaultAddr = iova;
+        j->FaultStatus = st;
+    }
     NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);
     NpuWr(Ctx, base + PC_OPERATION_ENABLE, 0);
     NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
     j->InFlight = FALSE;
     j->CompletePending = FALSE;
-    j->Result = RKNPU_JOB_TIMEOUT;
     Ctx->Core[N].Unclean = TRUE;
     j->T1 = KeQueryPerformanceCounter(NULL);
     NpuPerfJobEndLocked(Ctx, N);

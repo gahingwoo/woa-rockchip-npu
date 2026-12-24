@@ -844,6 +844,34 @@ NpuMmuIsr(
     return ours;
 }
 
+/* What NpuMmuIsr would have found, for a job that is stopped because it does
+ * not end: the write or read waits in the IOMMU, and a reset forgets it. */
+BOOLEAN
+NpuMmuFaultPending(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N,
+    _Out_ ULONG *Iova,
+    _Out_ ULONG *Status
+    )
+{
+    ULONG i, raw, st;
+
+    *Iova = *Status = 0;
+    for (i = 0; Ctx->Mmu.On && i < NpuMmuCount(Ctx, N); i++) {
+        raw = MmuRd(Ctx, N, i, RK_MMU_INT_RAWSTAT) & RK_MMU_IRQ_MASK;
+        st = MmuRd(Ctx, N, i, RK_MMU_STATUS);
+        if (!raw && !((st & RK_MMU_STATUS_PAGING) && (st & RK_MMU_ST_PAGE_FAULT_ACTIVE)))
+            continue;
+        *Iova = MmuRd(Ctx, N, i, RK_MMU_PAGE_FAULT_ADDR);
+        *Status = (st << 8) | (raw ? raw : RK_MMU_IRQ_PAGE_FAULT);
+        Ctx->Core[N].LastMmuIntStatus[i] = raw;
+        Ctx->Core[N].LastMmuFault[i] = *Iova;
+        InterlockedIncrement(&Ctx->Core[N].MmuFaults);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 #ifdef RKNPU_MCDM
 /* ----------------------------- rknpumcdm M1: heaps at fixed addresses */
 

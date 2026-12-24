@@ -225,6 +225,9 @@ static long long now;           /* us * MHZ */
 static int powered = 1, connected, dsm_fails;
 static ULONG per_process;           /* the registry value */
 static unsigned long n_dirty, n_unpaged, n_used, n_starts, n_resets;
+/* RK3576: the IOMMU's interrupt only shows in the PC block's bit (board, 2026-12-24) */
+static int fault_mute;          /* and here not even there */
+#define VIA_PC (ctx->Soc->Soc == RKNPU_SOC_RK3576)
 /* the next read of a core's INTERRUPT_RAW_STATUS, then the job ends */
 static int ends_after_raw = -1;
 
@@ -255,6 +258,8 @@ static void hw_tick(int n)
         h->mmu[0].raw |= RK_MMU_IRQ_PAGE_FAULT;
         h->mmu[0].status |= RK_MMU_ST_PAGE_FAULT_ACTIVE;
         h->mmu[0].fault = 0x00DEA000;
+        if (VIA_PC && !fault_mute)
+            h->raw |= PC_INT_MMU;
         return;
     }
     h->raw |= PC_INT_DPU_0;
@@ -456,7 +461,7 @@ static int line_up(int n)
     hw_tick(n);
     for (i = 0; i < ctx->Soc->MmuCount[n]; i++)
         m |= hw[n].mmu[i].raw & hw[n].mmu[i].mask;
-    return (hw[n].raw & hw[n].mask) || m;
+    return (hw[n].raw & hw[n].mask) || (m && !VIA_PC && !fault_mute);
 }
 
 static void isr(int n)
@@ -737,6 +742,7 @@ static void start(const NPU_SOC *soc, int per)
     powered = 1;
     dsm_fails = 0;
     ends_after_raw = -1;
+    fault_mute = 0;
     n_dirty = n_unpaged = n_used = n_starts = n_resets = 0;
     per_process = (ULONG)per;
 #ifdef RKNPU_MCDM
@@ -969,6 +975,38 @@ static void c_fault_not_waited(int mode, int closes)
 static void c_fault_killed(void) { c_fault_not_waited(J_FAULTS, 1); }
 static void c_fault_left(void) { c_fault_not_waited(J_FAULTS, 0); }
 static void c_dma_error_left(void) { c_fault_not_waited(J_DMA_ERROR, 0); }
+
+/* a page fault says so: at once by its interrupt, and at the timeout without one */
+static void c_fault_told(void)
+{
+    union { rknpu_wait_in in; rknpu_wait_out out; } u;
+    unsigned long long seq;
+    long long t0;
+
+    two_programs();
+    for (fault_mute = 0; fault_mute < 2; fault_mute++) {
+        submit(fa, 0, &ba, J_FAULTS, &seq);
+        memset(&u, 0, sizeof(u));
+        u.in.seqno = seq;
+        u.in.timeout_ms = 1000;
+        t0 = now;
+        call(fa, IOCTL_RKNPU_WAIT, &u, sizeof(u.in), &u, sizeof(u.out));
+        CHECK(u.out.result == RKNPU_JOB_MMU_FAULT && u.out.fault_addr == 0x00DEA000, "%s: result %u, address 0x%08x",
+              fault_mute ? "no interrupt" : "interrupt", u.out.result, u.out.fault_addr);
+        CHECK(fault_mute || now - t0 < 10000 * MHZ, "only after %lld us", (now - t0) / MHZ);
+        CHECK(n_resets == (unsigned)fault_mute + 1, "%lu resets", n_resets);
+        wait_job(fa, seq, 10, 0);
+        CHECK(n_resets == (unsigned)fault_mute + 1, "a second WAIT resets the core again");
+        one_good(fb, 0, &bb);
+    }
+    fault_mute = 0;
+    /* the PC block's bit with no fault behind it: no storm, and the job ends */
+    submit(fa, 0, &ba, J_ENDS, &seq);
+    hw[0].raw |= PC_INT_MMU;
+    CHECK(wait_job(fa, seq, 1000, 0) == RKNPU_JOB_DONE, "a bit without a fault cost the job");
+    close_file(fa);
+    close_file(fb);
+}
 
 /* a job that never ends, and a program that never waits for it */
 static void c_hang_not_waited(void)
@@ -1219,6 +1257,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(void); } cases[] = {
         { "two programs, memory above 4 GiB", c_plain },
         { "a task ends between the ISR's two looks", c_isr_two_looks },
+        { "a fault is told", c_fault_told },
         { "a fault, then the program is killed", c_fault_killed },
         { "a fault nobody waits for", c_fault_left },
         { "a DMA error nobody waits for", c_dma_error_left },
