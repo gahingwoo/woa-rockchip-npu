@@ -116,15 +116,64 @@ M7's way, as the before and after. Not on a board yet.
 
 ## Interrupt placement and the wait
 
-Two switches, both off by default and neither run on a board yet:
+Two switches, both off by default:
 
 - `tools/npu-irq.ps1 -Cpu big` puts the NPU's interrupts (and so their DPCs)
   on one fast core, for either driver, and shows where they land. On Linux
   this gave 13 to 20 % decode on the RK3588 and cost about 1 % on the RK3576.
+  On Windows it gave nothing (TaishanPi 4M, rknpumcdm, 2026-12-24, the
+  policy written by hand): the interrupts moved from cpu0 and cpu1 to cpu7
+  and decode stayed where it was, int4 29.62 and 31.16 tok/s against 28.35,
+  int8 21.52 and 21.66 against 21.66. The waiter there reads the job's
+  status from shared memory, so nothing waits for the DPC. Not run with
+  rknpu.sys.
 - `Device Parameters\WaitSpinUs` (rknpu.sys): a WAIT looks for its job's end
   for that long before it sleeps. A sleeping WAIT runs about 9 us after the
   DPC; expect 5 to 15 us less a round. `rknpu_wait_out.m7_flags` says
-  `RKNPU_WAIT_OUT_SPUN` when the look was enough.
+  `RKNPU_WAIT_OUT_SPUN` when the look was enough. Not run on a board.
+
+## RK3588: Windows against Linux, one job at a time (2026-12-24)
+
+TaishanPi 4M, rknpumcdm 0.33.34.435, Windows 26100.9711, NPU at 985 MHz as
+the driver measures it, Qwen3-0.6B-Q8_0 with its step table, 127-token
+prompt, 128 tokens, `-t 4 --spec 0` (the Linux protocol of r572). Medians of
+3; the Linux column is the same board, interrupts where Linux puts them.
+
+| | Windows | Linux | |
+|---|---|---|---|
+| int4 decode, tok/s | 30.22 (28.98 to 30.43) | 34.1 to 34.4 | 88 % |
+| int8 decode, tok/s | 20.94 (20.74 to 21.65) | 27.5 to 27.8 | 76 % |
+| the prompt, ms | 290 to 328 | 221 to 228 | |
+
+A decode token is 112 rounds, a round is one job on each core. In a round
+(int8 / int4, us): three `D3DKMTRender` calls one after the other 93 / 86,
+of them 18 / 15 a call inside the driver; the CPU's share of the rows 178 /
+58; then the wait 101 / 105. A job starts 36 to 42 us after its render
+returned (dxgkrnl's scheduler; 17 to 26 us when the CPU is otherwise idle)
+and its end is seen 3 to 13 us after the interrupt. One run each, same
+text in every arm:
+
+| changed | int4 | int8 |
+|---|---|---|
+| nothing | 30.41 | 21.80 |
+| the CPU computes every row of a decode call (`CHARSIU_NPU3588_CPU_FRAC=1`) | 39.67 | 26.66 |
+| the CPU computes none (`=0`) | 25.11 | 15.17 |
+| a WAIT sleeps at once (`CHARSIU_MCDM_SPIN_US=0`) | 17.31 | 19.33 |
+| a WAIT never sleeps (`=3000`) | 28.33 | 20.56 |
+| `CHARSIU_MCDM_FAST=1` | 30.42 | 21.49 |
+| three threads, no pinning, processor idle off | 30.12, 30.33, 30.90 | 21.88, 21.65, 21.87 |
+
+So on this model the three renders of a round cost more than the NPU saves
+in decode, and the sleeping wait (dxgkrnl's fence) costs 120 to 250 us a
+job, which the 200 us look at the status already avoids. The same job with
+no CPU work beside it (`rk3588_gemm_bench`, M = 1, three cores, median of
+200, Linux r479 in brackets): K1024 N1024 122 us (65 to 67), K1024 N6144
+398 (271 to 272), K3072 N1024 249 (147); the NPU's own time in them 44,
+325 and 157 us. The second and third are longer than Linux's whole round,
+which the submit path does not explain: whether the NPU really runs at
+1 GHz here is the next thing to measure (the same bench with `NpuClock` 0).
+`tools/m3/npu-bench.ps1 -Weights int4` runs the int4 arm; without it the
+benches measure int8, as before.
 
 ## Firmware settings that move the numbers
 

@@ -160,7 +160,11 @@ function Restart-Dev {
 # The lines that take away what this script wrote (by the marker's bits).
 function Remove-Lines([int]$mark) {
     $l = @()
-    if ($mark -band 1) { $l += "Remove-Item -Path '$Pol' -Recurse -Force -ErrorAction SilentlyContinue" }
+    # the two values, not the key: Windows keeps an empty one of its own there
+    if ($mark -band 1) {
+        $l += "Remove-ItemProperty -Path '$Pol' -Name DevicePolicy -ErrorAction SilentlyContinue"
+        $l += "Remove-ItemProperty -Path '$Pol' -Name AssignmentSetOverride -ErrorAction SilentlyContinue"
+    }
     if ($mark -band 2) {
         $l += "if (-not (Get-ChildItem -Path '$Mgmt' -ErrorAction SilentlyContinue) -and -not ((Get-Item -Path '$Mgmt' -ErrorAction SilentlyContinue).Property)) { Remove-Item -Path '$Mgmt' -Force -ErrorAction SilentlyContinue }"
     }
@@ -277,7 +281,8 @@ if ($Cpu -eq 'big') {
     $target = [int]$Cpu
 }
 if ($target -lt 0 -or $target -ge $Count -or $target -gt 63) { Write-Host "STOP: no processor $target (0 to $($Count - 1))"; exit 1 }
-$had = Test-Path $Pol
+# Windows makes the key itself, empty: only a DevicePolicy in it is a policy
+$had = $null -ne (Get-ItemProperty -Path $Pol -Name DevicePolicy -ErrorAction SilentlyContinue)
 $mark = Marker
 if ($had -and -not ($mark -band 1) -and -not $Force) {
     Write-Host 'STOP: the device has an interrupt policy this script did not write; -Force takes it over (and -Cpu off then removes it)'
