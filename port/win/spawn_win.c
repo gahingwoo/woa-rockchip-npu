@@ -19,6 +19,8 @@
 
 #include "../spawn.h"
 
+unsigned long long charsiu_compat_mem_available(void);  /* compat_win.c */
+
 /* one argument, quoted so that the CRT's argv parser reads it back: 0, or -1 */
 static int put_arg(char *cmd, size_t n, size_t *at, const char *a)
 {
@@ -145,14 +147,7 @@ int port_self_dir(char *out, size_t n)
 
 unsigned long long port_mem_available(void)
 {
-	MEMORYSTATUSEX ms;
-
-	ms.dwLength = sizeof(ms);
-	if (!GlobalMemoryStatusEx(&ms))
-		return 0;
-	/* ullAvailPhys counts the file cache, which gives way; ullAvailPageFile
-	 * is what this process may still commit */
-	return ms.ullAvailPhys < ms.ullAvailPageFile ? ms.ullAvailPhys : ms.ullAvailPageFile;
+	return charsiu_compat_mem_available();
 }
 
 unsigned long long port_mem_total(void)

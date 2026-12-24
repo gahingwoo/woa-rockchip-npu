@@ -540,6 +540,15 @@ ggerganov/whisper.cpp|ggml-tiny.en.bin|77704715|921e4cf8686fdd993dcd081a5da5b6c3
 ggerganov/whisper.cpp|ggml-base.en.bin|147964211|a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002|cjc1887415157/whisper.cpp
 '@
 
+# The size the list's file has, 0 when it is not known.
+function Get-ListedBytes([string]$Repo, [string]$File) {
+    foreach ($l in $Mirrors -split "`r?`n") {
+        $c = $l.Split('|')
+        if ($c.Count -ge 4 -and $c[0] -eq $Repo -and $c[1] -ceq $File) { return [int64]$c[2] }
+    }
+    return [int64]0
+}
+
 function Get-SourceChoice {
     if ($env:HF_ENDPOINT) { return 'endpoint' }
     $s = $env:CHARSIU_MODEL_SOURCE
@@ -713,6 +722,14 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
     $ck = Need-Exe 'charsiu_check'
 
     if (Test-Path -LiteralPath $out) {
+        # Windows does not tell Qwen's qwen2.5-1.5b-instruct-q4_0.gguf from the
+        # list's Qwen2.5-1.5B-Instruct-Q4_0.gguf, and they are different files
+        $is = Get-Item -LiteralPath $out
+        $size = Get-ListedBytes $Repo $Base
+        if ($size -gt 0 -and $is.Length -ne $size) {
+            $there = @(Get-ChildItem -LiteralPath $Models -File | Where-Object { $_.Name -eq $Base })[0].Name
+            Die "$there in $Models has the name of $Base and is another file ($([int]($is.Length / 1MB)) MB, not $([int]($size / 1MB))).`n  To replace it: charsiu rm -f $there, then the same command again."
+        }
         Say "already here: $out"
         $rc = (Invoke-Captured $ck @('-q', $out)).Code
         if ($rc -eq 0) { Set-ConfigModel $out; return }
@@ -827,7 +844,9 @@ function Test-Published([string]$Base) {
     $list = Join-Path $Here 'aclip.txt'
     if (-not (Test-Path -LiteralPath $list)) { return $false }
     $names = @([IO.File]::ReadAllLines($list) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
-    return ($names -contains $Base)
+    # by case: qwen2.5-1.5b-instruct-q4_0.gguf (Qwen's own) and
+    # Qwen2.5-1.5B-Instruct-Q4_0.gguf (the list's) are two files
+    return ($names -ccontains $Base)
 }
 
 function Get-AclipDir { return (Join-Path $CharsiuHome 'aclip') }
