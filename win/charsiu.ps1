@@ -321,6 +321,13 @@ function Set-EnvDefault([string]$Name, [string]$Value) {
     Set-Item -Path "Env:$Name" -Value $Value
 }
 
+# [npu] rk3588_weights: int8 (also when it is absent or anything else), auto, int4
+function Get-Rk3588Weights {
+    $v = "$(Get-Ini 'npu' 'rk3588_weights')".Trim().ToLower()
+    if ($v -eq 'auto' -or $v -eq 'int4') { return $v }
+    return 'int8'
+}
+
 function Set-RunEnvironment {
     $npu = Get-Ini 'npu' 'enable'; if (-not $npu) { $npu = 'yes' }
     $ks = Get-Ini 'npu' 'kslice'; if (-not $ks) { $ks = '1024' }
@@ -329,10 +336,18 @@ function Set-RunEnvironment {
     if (Test-Yes $npu) {
         Set-EnvDefault CHARSIU_NPU 1
         Set-EnvDefault CHARSIU_NPU_QUANT 1
-        # The RK3588 backend refuses int4 unless CHARSIU_NPU3588_W4=1 and
-        # then stays on the CPU: w8a8 there (the board measurements' arm)
+        # The RK3588 runs int8 weights (w8a8) here unless the config asks
+        # otherwise: every board measurement on Windows was made so, and int4
+        # (W4A8) has not run on a board under Windows. [npu] rk3588_weights:
+        #   int8  (default) CHARSIU_NPU_W4V=0
+        #   auto  neither variable: charsiu's own rule (int4 for the models
+        #         it was validated on, when their step table is beside them)
+        #   int4  CHARSIU_NPU3588_W4=1: int4 on any model
         $is3588 = (Get-NpuDevice).Id -like 'ACPI\RKCP3588\*'
-        Set-EnvDefault CHARSIU_NPU_W4V $(if ($is3588) { '0' } else { '1' })
+        $w88 = Get-Rk3588Weights
+        if (-not $is3588) { Set-EnvDefault CHARSIU_NPU_W4V 1 }
+        elseif ($w88 -eq 'int4') { Set-EnvDefault CHARSIU_NPU3588_W4 1; Set-EnvDefault CHARSIU_NPU_W4V 1 }
+        elseif ($w88 -ne 'auto') { Set-EnvDefault CHARSIU_NPU_W4V 0 }
         # KMAX and GROUP MUST BE EQUAL (npudev.c gates int4 on it)
         Set-EnvDefault CHARSIU_NPU_KMAX $ks
         Set-EnvDefault CHARSIU_NPU_W4_GROUP $ks
@@ -519,7 +534,7 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
     if (Test-Path -LiteralPath $out) {
         Say "already here: $out"
         $rc = (Invoke-Captured $ck @('-q', $out)).Code
-        if ($rc -eq 0) { Set-ConfigModel $out; return }
+        if ($rc -eq 0) { Get-Aclip $out; Set-ConfigModel $out; return }
         if ($rc -eq 3) { return }
         Warn '...but it does not pass the gate; fetching it again'
         Remove-Item -LiteralPath $out -Force
@@ -559,12 +574,46 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
     if ($rc -eq 0 -or $rc -eq 3) {
         Move-Item -LiteralPath $part -Destination $out -Force
         Say "kept $out"
+        Get-Aclip $out
         if ($rc -eq 0) { Set-ConfigModel $out }
         else { Say '  ...it is not a chat model, so the config still points at the one it did.' }
         return
     }
     Remove-Item -LiteralPath $part -Force
     Die "charsiu cannot run that file, so it was deleted rather than left in $Models"
+}
+
+# The int4 step table of a model (charsiu's release aclip-1, the six files
+# of its scripts/charsiu-get), beside the gguf, where charsiu looks for it.
+# Only when [npu] rk3588_weights asks for int4 on an RK3588: with int8
+# weights nothing reads it, and the RK3576's weights stay as they were.
+# Not getting one is said and is not an error.
+$AclipUrl = if ($env:CHARSIU_ACLIP_URL) { $env:CHARSIU_ACLIP_URL.TrimEnd('/') } else { 'https://github.com/gahingwoo/charsiu/releases/download/aclip-1' }
+$AclipFiles = @('Qwen3-0.6B-Q4_0.gguf', 'Qwen3-0.6B-Q8_0.gguf', 'Llama-3.2-1B-Instruct-Q4_0.gguf',
+                'Llama-3.2-1B-Instruct-Q8_0.gguf', 'Qwen3-1.7B-Q4_0.gguf', 'Qwen3-1.7B-Q8_0.gguf')
+function Get-Aclip([string]$ModelPath) {
+    if ((Get-Rk3588Weights) -eq 'int8') { return }
+    if (-not ((Get-NpuDevice).Id -like 'ACPI\RKCP3588\*')) { return }
+    $base = Split-Path -Leaf $ModelPath
+    $dst = "$ModelPath.aclip"
+    if (($AclipFiles -notcontains $base) -or (Test-Path -LiteralPath $dst)) { return }
+    $curl = Get-Curl
+    if (-not $curl) { return }
+    $part = "$dst.part"
+    Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+    $rc = Invoke-Here $curl @('-fsSL', '--connect-timeout', '15', '--max-time', '120', '-o', $part, "$AclipUrl/$base.aclip")
+    $ok = $false
+    if ($rc -eq 0 -and (Test-Path -LiteralPath $part)) {
+        $b = [IO.File]::ReadAllBytes($part)
+        $ok = $b.Length -gt 8 -and [Text.Encoding]::ASCII.GetString($b, 0, 8) -eq 'CSACLIP2'
+    }
+    if ($ok) {
+        Move-Item -LiteralPath $part -Destination $dst -Force
+        Say "int4 step table kept: $dst"
+    } else {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Warn "no int4 step table for $base (curl $rc); without it the RK3588 runs this model with int8 weights"
+    }
 }
 
 function Show-Zoo {
@@ -720,7 +769,9 @@ function Invoke-Run([string]$Named, [string[]]$A, [switch]$Bench) {
     if ($Bench) {
         Write-Output ''
         Write-Output "  charsiu bench: $(Split-Path -Leaf $model)"
-        $mode = 'CPU'; if ($env:CHARSIU_NPU -eq '1') { $mode = 'NPU int4' }
+        # the RK3576 runs int4 weights; the RK3588 says below which it ran
+        $mode = 'CPU'
+        if ($env:CHARSIU_NPU -eq '1') { $mode = if ((Get-NpuDevice).Id -like 'ACPI\RKCP3588\*') { 'NPU' } else { 'NPU int4' } }
         Write-Output "  $mode, $threads threads, context $ctx"
         Write-Output ''
         Write-NpuHint
@@ -729,6 +780,10 @@ function Invoke-Run([string]$Named, [string[]]$A, [switch]$Bench) {
         $all = $r.Out + "`n" + $r.Err
         $m = [regex]::Match($all, 'gen 64 tok in [0-9]+ ms, [0-9.]+ tok/s')
         if ($m.Success) { Write-Output "  $($m.Value)" } else { Write-Output '  (no rate reported)'; [Console]::Error.WriteLine($r.Err) }
+        # the weights the RK3588 ran, in charsiu's words (the last say counts:
+        # int4 without its steps falls back to int8)
+        $mw = [regex]::Matches($all, 'rk3588 int[48] weights \((?:w8a8|W4A8)\)')
+        if ($mw.Count) { Write-Output "  $($mw[$mw.Count - 1].Value)" }
         $m = [regex]::Match($all, '[0-9.]+ GB/s of weights')
         if ($m.Success) { Write-Output "  $($m.Value)" }
         Write-Output ''
