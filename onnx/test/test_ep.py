@@ -147,6 +147,43 @@ def group_exact():
     check("no rows, shape", got.shape == (1, 0, 32))
 
 
+def qlinear_matmul(a, b, za, zb, zy, scales):
+    """-> (model, feeds, expected): float32 step for step as the CPU provider"""
+    sa, sb, sy = (np.float32(v) for v in scales)
+    consts = {"B": b, "sa": sa, "za": za, "sb": sb, "zb": zb, "sy": sy, "zy": zy}
+    dims = [f"d{i}" for i in range(a.ndim - 1)] + [a.shape[-1]]
+    inputs = [helper.make_tensor_value_info("A", onnx_type(a), dims)]
+    out = helper.make_tensor_value_info("Y", onnx_type(zy), None)
+    m = model([helper.make_node("QLinearMatMul", ["A", "sa", "za", "B", "sb", "zb", "sy", "zy"], ["Y"])],
+              inputs, [out], consts)
+    sums = ((a.astype(np.float64) - float(za)) @ (b.astype(np.float64) - float(zb))).astype(np.int64)
+    i, z = np.iinfo(zy.dtype), int(zy)
+    f = sums.astype(np.int32).astype(np.float32) * np.float32(np.float32(sa * sb) / sy)
+    f = np.clip(f, np.float32(i.min - z), np.float32(i.max - z))
+    return m, {"A": a}, (np.rint(f).astype(np.int32) + z).astype(zy.dtype)
+
+
+def group_qlinear():
+    n = 0
+    for ta in (np.uint8, np.int8):
+        for tb in (np.uint8, np.int8):
+            for shape, cols in (((1, 7, 384), 384), ((130, 1025), 40), ((1, 3, 5, 33), 7), ((9, 2100), 100)):
+                a, b = codes(ta, shape), codes(tb, (shape[-1], cols))
+                # the second set saturates; the third has many sums on a tie
+                for scales in ((0.02, 0.005, 0.9), (0.5, 0.25, 0.01), (1.0, 0.5, 1.0), (0.011, 0.0073, 0.37)):
+                    ty = (np.uint8, np.int8)[n % 2]
+                    za, zb, zy = codes(ta, (n % 2,) * (n % 2)), codes(tb, ()), codes(ty, (n % 3 == 0,) * (n % 3 == 0))
+                    exact(f"{ta.__name__} {shape} x {tb.__name__} {cols} -> {ty.__name__}, scales {scales}",
+                          *qlinear_matmul(a, b, za, zb, zy, scales), cores=1 + n % 3, verify="off")
+                    n += 1
+    s = stats()
+    check("every node on the NPU", s["nodes"] == n and s["npu"] == n and not s["fallback"], s)
+    a, b = codes(np.uint8, (4, 64)), codes(np.int8, (64, 96))
+    args = qlinear_matmul(a, b, codes(np.uint8, ()), codes(np.int8, ()), codes(np.uint8, ()), (0.02, 0.005, 0.9))
+    exact("below min_weights", *args, min_weights=64 * 96 + 1)
+    check("left to the CPU provider", stats()["nodes"] == n, stats())
+
+
 def group_left_alone():
     a, b = codes(np.uint8, (6, 64)), codes(np.int8, (64, 96))
     # one zero point a row
@@ -331,6 +368,7 @@ SIM = {"RKNPU_FAKE_SOC": "3588", "RKNPU_FAKE_REPORT": "1"}
 GROUPS = {
     "exact": SIM,
     "left_alone": SIM,
+    "qlinear": SIM,
     "network": SIM,
     "policy": SIM,
     "job_fails": SIM | {"RKNPU_FAKE_FAIL": "8"},
@@ -351,7 +389,7 @@ if __name__ == "__main__":
     if "--no-npu" in sys.argv:
         names = ["no_npu"]
     elif "--board" in sys.argv:
-        names = ["exact", "left_alone", "network", "policy"]
+        names = ["exact", "qlinear", "left_alone", "network", "policy"]
     elif "--bench" in sys.argv:
         names = ["bench"]
     else:

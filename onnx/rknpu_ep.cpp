@@ -34,6 +34,7 @@
 
 #include "onnxruntime_c_api.h"
 #include "npu_gemm.h"
+#include "requant.h"
 
 #ifdef _WIN32
 #define EP_EXPORT extern "C" __declspec(dllexport)
@@ -104,6 +105,7 @@ struct Node {
 	unsigned n = 0, k = 0;
 	int64_t rows = -1;              // -1: not known before the run
 	std::vector<int32_t> zb;        // n of them, in the int8 view
+	Requant rq;                     // QLinearMatMul: the sums become 8-bit codes
 };
 
 struct Kernel : OrtNodeComputeInfo {
@@ -189,23 +191,69 @@ bool name_of(const OrtApi *api, const OrtValueInfo *v, std::string &out)
 	return true;
 }
 
+// one constant float, or one constant 8-bit code as the model has it
+bool one_float(const OrtApi *api, const OrtValueInfo *v, float &out)
+{
+	ONNXTensorElementDataType t;
+	std::vector<int64_t> d;
+	const void *p;
+
+	if (!constant(api, v) || !shape_of(api, v, t, d) || t != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+	    d.size() > 1 || (d.size() == 1 && d[0] != 1) || !(p = constant_data(api, v)))
+		return false;
+	std::memcpy(&out, p, sizeof(out));
+	return true;
+}
+
+// in: QLinearMatMul's 8 inputs. Out: A, B, A's zero point, B's, as MatMulInteger
+// has them, and the requantisation. Scales and zero points: constant, one value.
+bool read_qlinear(const OrtApi *api, const OrtValueInfo **in, Requant &rq)
+{
+	const OrtValueInfo *a = in[0], *za = in[2], *b = in[3], *zb = in[5];
+	ONNXTensorElementDataType t;
+	std::vector<int64_t> d;
+	float sa, sb, sy;
+	const void *p;
+	bool u;
+
+	if (!a || !za || !b || !zb || !constant(api, za) || !one_float(api, in[1], sa) ||
+	    !one_float(api, in[4], sb) || !one_float(api, in[6], sy) || !constant(api, in[7]) ||
+	    !shape_of(api, zb, t, d) || d.size() > 1 || (d.size() == 1 && d[0] != 1) ||
+	    !shape_of(api, in[7], t, d) || !int8_type(t, u) || d.size() > 1 || (d.size() == 1 && d[0] != 1) ||
+	    !(p = constant_data(api, in[7])))
+		return false;
+	in[0] = a;
+	in[1] = b;
+	in[2] = za;
+	in[3] = zb;
+	return requant_set(rq, sa, sb, sy, u ? *static_cast<const uint8_t *>(p) : *static_cast<const int8_t *>(p), u);
+}
+
 // true if this provider computes the node; false leaves it to the CPU provider
 bool read_node(const OrtApi *api, const OrtNode *on, Node &r)
 {
 	const char *op = nullptr, *domain = nullptr;
-	const OrtValueInfo *in[4] = {};
+	const OrtValueInfo *in[8] = {};
+	bool ql;
 	ONNXTensorElementDataType t;
 	std::vector<int64_t> d;
 	size_t count = 0;
 	bool u;
 
-	if (!ok(api, api->Node_GetOperatorType(on, &op)) || !op || std::strcmp(op, "MatMulInteger") ||
+	if (!ok(api, api->Node_GetOperatorType(on, &op)) || !op ||
+	    (!(ql = !std::strcmp(op, "QLinearMatMul")) && std::strcmp(op, "MatMulInteger")) ||
 	    !ok(api, api->Node_GetDomain(on, &domain)) ||
 	    (domain && *domain && std::strcmp(domain, "ai.onnx")))
 		return false;
-	if (!ok(api, api->Node_GetNumInputs(on, &count)) || count < 2 || count > 4 ||
+	if (!ok(api, api->Node_GetNumInputs(on, &count)) || (ql ? count != 8 : count < 2 || count > 4) ||
 	    !ok(api, api->Node_GetInputs(on, in, count)))
 		return false;
+	// QLinearMatMul: its scales and y's zero point, then as MatMulInteger
+	if (ql) {
+		if (!read_qlinear(api, in, r.rq))
+			return false;
+		count = 4;
+	}
 
 	// B: a constant K x N matrix
 	if (!constant(api, in[1]) || !shape_of(api, in[1], t, d) || !int8_type(t, r.b_unsigned) ||
@@ -441,6 +489,13 @@ try {
 	const gemm_zero zero = { za ? col.data() : nullptr, k->zb ? r.zb.data() : nullptr };
 	const Threads par(api, ctx);
 
+	if (r.rq.on) {
+		std::vector<int32_t> sums(m * r.n);
+
+		product(k, static_cast<const uint8_t *>(data), r.a_unsigned ? 0x80 : 0, m, zero, par, sums.data());
+		requant_run(r.rq, sums.data(), sums.size(), out);
+		return nullptr;
+	}
 	product(k, static_cast<const uint8_t *>(data), r.a_unsigned ? 0x80 : 0, m, zero, par,
 		static_cast<int32_t *>(out));
 	return nullptr;

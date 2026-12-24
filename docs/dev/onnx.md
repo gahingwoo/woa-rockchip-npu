@@ -69,6 +69,14 @@ sums, so the answer is the CPU's bit for bit. If a job fails, or a check finds
 one wrong cell, the plugin turns the NPU off and the CPU computes that node
 and every later one: the program gets the right answer, slower.
 
+It also takes `QLinearMatMul` when B, the three scales and the three zero
+points are constants of one value each. The NPU computes the same int32 sums;
+`onnx/requant.h` turns them into 8-bit codes on the CPU the way ONNX Runtime
+1.32.0 does (`MlasRequantizeOutput`: float32 `sum * (a_scale * b_scale /
+y_scale)`, clamp, round to nearest even, add the zero point). `verify` checks
+the sums, not this last step; `test_ep.py`'s `qlinear` group compares the codes
+with the CPU provider.
+
 Limits:
 
 - One program at a time: MCDM allows one process, and the plugin holds

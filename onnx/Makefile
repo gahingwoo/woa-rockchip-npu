@@ -48,7 +48,7 @@ $(B)/win/obj/%.o: %.c npu_gemm.h | $(B)/win/obj
 	$(WBIN)clang $(CFLAGS_C) $(WDEFS) -c -o $@ $<
 $(B)/win/fobj/%.o: %.c npu_gemm.h | $(B)/win/fobj
 	$(WBIN)clang $(CFLAGS_C) $(WDEFS) -DRKNPU_FAKE_SIM -c -o $@ $<
-$(B)/win/obj/rknpu_ep.o: rknpu_ep.cpp npu_gemm.h | $(B)/win/obj
+$(B)/win/obj/rknpu_ep.o: rknpu_ep.cpp npu_gemm.h requant.h | $(B)/win/obj
 	$(WBIN)clang++ $(CFLAGS_CXX) -Wno-ignored-attributes -I. -I$(ORT) -c -o $@ $<
 
 $(B)/win/rknpu_ep.dll: $(B)/win/obj/rknpu_ep.o $(call objs,win/obj,$(COMMON) $(WINDEV))
@@ -64,7 +64,7 @@ HDEFS   := $(INC) -DCHARSIU_BUILD=\"host-fake\" -DRKNPU_FAKE_SIM -fPIC -fvisibil
 
 $(B)/host/obj/%.o: %.c npu_gemm.h | $(B)/host/obj
 	$(CC) $(CFLAGS_C) $(HDEFS) -c -o $@ $<
-$(B)/host/obj/rknpu_ep.o: rknpu_ep.cpp npu_gemm.h | $(B)/host/obj
+$(B)/host/obj/rknpu_ep.o: rknpu_ep.cpp npu_gemm.h requant.h | $(B)/host/obj
 	$(CXX) $(CFLAGS_CXX) -fPIC -fvisibility=hidden -I. -I$(ORT) -c -o $@ $<
 
 $(B)/host/librknpu_ep_fake.so: $(B)/host/obj/rknpu_ep.o $(call objs,host/obj,$(COMMON) $(FAKE))
