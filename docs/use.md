@@ -18,13 +18,15 @@ From the [latest woa-rockchip release](https://github.com/gahingwoo/woa-rockchip
 
 | Command | What it does |
 |---|---|
-| `charsiu pull` | lists the models; `charsiu pull <name>` downloads one |
+| `charsiu pull` | lists the models; `charsiu pull <name>` downloads one, with its step table (`.aclip`) when it has one |
 | `charsiu` | starts a conversation; Ctrl+C ends it |
 | `charsiu "question"` | one answer |
 | `charsiu list`, `charsiu rm <name>` | the models you have, delete one |
 | `charsiu doctor` | what works and what is missing |
 | `charsiu bench` | tokens a second on this board |
 | `charsiu serve` | an OpenAI-compatible server on `http://127.0.0.1:11434`, for chat programs |
+
+On the RK3588 a model with its step table runs with 4-bit weights, which is faster; without the table, or with `weights = int8` under `[npu]` in `config.ini`, with 8-bit weights. charsiu says which in one line.
 
 `charsiu --help` lists the rest. Models are in `%LOCALAPPDATA%\charsiu\models`.
 Beside each one charsiu keeps a second file that makes the next start fast:

@@ -237,7 +237,7 @@ jobs:
           sh win/mkpkg.sh port/build/win "$RUNNER_TEMP/pkg"
           unzip -l "$RUNNER_TEMP/pkg/charsiu-windows-arm64.zip"
           # the package must be what the installer looks for
-          for f in charsiu.ps1 charsiu-install.ps1 charsiu_run.exe charsiu_serve.exe charsiu_check.exe zoo.txt bin/charsiu.cmd config.ini VERSION; do
+          for f in charsiu.ps1 charsiu-install.ps1 charsiu_run.exe charsiu_serve.exe charsiu_check.exe zoo.txt aclip.txt bin/charsiu.cmd config.ini VERSION; do
             unzip -l "$RUNNER_TEMP/pkg/charsiu-windows-arm64.zip" | grep -q " $f\$" || { echo "no $f in the package"; exit 1; }
           done
       - name: Upload the package
@@ -291,8 +291,26 @@ jobs:
             curl -fsSL -o "$m" https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_0.gguf
           fi
           echo "${MODEL_SHA256}  $m" | sha256sum -c -
+          # its int4 step table, from charsiu's release, as charsiu-get and
+          # the Windows pull fetch it (the front door serves this copy)
+          if [ ! -f "$m.aclip" ]; then
+            curl -fsSL -o "$m.aclip" https://github.com/gahingwoo/charsiu/releases/download/aclip-1/SmolLM2-135M-Instruct-Q4_0.gguf.aclip
+          fi
+          [ "$(head -c 8 "$m.aclip")" = CSACLIP2 ]
       - name: The front door
         run: sh win/test/frontdoor.sh external/charsiu/build "$RUNNER_TEMP/model/SmolLM2-135M-Instruct-Q4_0.gguf"
+      - name: The same logits through the device layer as from charsiu's own simulator, int8 and int4
+        timeout-minutes: 20
+        run: |
+          set -eux
+          # charsiu's desk build of the RK3588 simulator is the Linux side:
+          # the same model, text and step table must give the same logits
+          # hash through this port's device layer, with int8 weights and
+          # with int4 (the default on the RK3588 where the table exists)
+          make -C external/charsiu build/charsiu_ppl_r88sim
+          make -C port build/host/charsiu_ppl-sim
+          SIMHASH_OUT="$RUNNER_TEMP" sh port/test/simhash.sh "$RUNNER_TEMP/model/SmolLM2-135M-Instruct-Q4_0.gguf" \
+            port/test/simhash.txt external/charsiu/build/charsiu_ppl_r88sim port/build/host/charsiu_ppl-sim 6
       - name: A model through the Windows device layer on both SoCs (in-memory driver)
         timeout-minutes: 15
         run: |

@@ -321,7 +321,7 @@ function Set-EnvDefault([string]$Name, [string]$Value) {
     Set-Item -Path "Env:$Name" -Value $Value
 }
 
-function Set-RunEnvironment {
+function Set-RunEnvironment([string]$Model = '') {
     $npu = Get-Ini 'npu' 'enable'; if (-not $npu) { $npu = 'yes' }
     $ks = Get-Ini 'npu' 'kslice'; if (-not $ks) { $ks = '1024' }
     $mx = Get-Ini 'npu' 'maxn'; if (-not $mx) { $mx = '262144' }
@@ -329,10 +329,32 @@ function Set-RunEnvironment {
     if (Test-Yes $npu) {
         Set-EnvDefault CHARSIU_NPU 1
         Set-EnvDefault CHARSIU_NPU_QUANT 1
-        # The RK3588 backend refuses int4 unless CHARSIU_NPU3588_W4=1 and
-        # then stays on the CPU: w8a8 there (the board measurements' arm)
         $is3588 = (Get-NpuDevice).Id -like 'ACPI\RKCP3588\*'
-        Set-EnvDefault CHARSIU_NPU_W4V $(if ($is3588) { '0' } else { '1' })
+        if (-not $is3588) {
+            Set-EnvDefault CHARSIU_NPU_W4V 1
+        } elseif (-not ((Test-Path Env:CHARSIU_NPU3588_W4) -or (Test-Path Env:CHARSIU_NPU_W4V))) {
+            # RK3588: charsiu chooses the weights as it does on Linux when the
+            # model's step table (MODEL.gguf.aclip, which `charsiu pull`
+            # fetches) is beside it: int4 (W4A8) for the models validated
+            # with their table. Without the table, and with
+            # [npu] weights = int8, it is int8 (w8a8), as before charsiu 0.4.
+            # One line says which. A caller that set either variable itself
+            # is left alone.
+            $w = "$(Get-Ini 'npu' 'weights')".Trim().ToLowerInvariant()
+            $tab = ''
+            if ($Model) { $tab = "$Model.aclip" }
+            if ($w -eq 'int8') {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Set-EnvDefault CHARSIU_NPU3588_W4 0
+                Say 'rk3588: int8 weights (w8a8), because [npu] weights = int8'
+            } elseif ($tab -and (Test-Path -LiteralPath $tab)) {
+                Say "rk3588: int4 weights (W4A8) where charsiu validates $([IO.Path]::GetFileName($tab)); [npu] weights = int8 keeps int8"
+            } else {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Set-EnvDefault CHARSIU_NPU3588_W4 0
+                Say 'rk3588: int8 weights (w8a8), because the model has no step table beside it (charsiu pull fetches it for the models that have one)'
+            }
+        }
         # KMAX and GROUP MUST BE EQUAL (npudev.c gates int4 on it)
         Set-EnvDefault CHARSIU_NPU_KMAX $ks
         Set-EnvDefault CHARSIU_NPU_W4_GROUP $ks
@@ -567,6 +589,45 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
     Die "charsiu cannot run that file, so it was deleted rather than left in $Models"
 }
 
+# THE INT4 STEP TABLES, as charsiu-get's fetch_aclip. With MODEL.gguf.aclip
+# beside a model charsiu chooses each row's int4 step by its error under
+# calibration activations, and on the RK3588 it takes int4 weights (W4A8) at
+# all only with the table. aclip.txt is charsiu's own list of the files a
+# table is published for (scripts/charsiu-get, ACLIP_FILES), extracted when
+# the package is built, as zoo.txt is. A table that does not come down is not
+# an error: the model runs without it (int8 on the RK3588).
+#
+#   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
+$AclipUrl = if ($env:CHARSIU_ACLIP_URL) { $env:CHARSIU_ACLIP_URL.TrimEnd('/') } else { 'https://github.com/gahingwoo/charsiu/releases/download/aclip-1' }
+
+function Get-Aclip([string]$Base) {
+    $list = Join-Path $Here 'aclip.txt'
+    if (-not (Test-Path -LiteralPath $list)) { return }
+    $names = @([IO.File]::ReadAllLines($list) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+    if ($names -notcontains $Base) { return }
+    $a = Join-Path $Models "$Base.aclip"
+    if (-not (Test-Path -LiteralPath (Join-Path $Models $Base))) { return }
+    if (Test-Path -LiteralPath $a) { return }
+    $curl = Get-Curl
+    if (-not $curl) { return }
+    $part = "$a.part"
+    $rc = (Invoke-Captured $curl @('-fsSL', '--connect-timeout', '15', '--max-time', '300', '-o', $part, "$AclipUrl/$Base.aclip")).Code
+    $ok = $false
+    if ($rc -eq 0 -and (Test-Path -LiteralPath $part)) {
+        $head = New-Object byte[] 8
+        $fs = [IO.File]::OpenRead($part)
+        try { $n = $fs.Read($head, 0, 8) } finally { $fs.Close() }
+        $ok = ($n -eq 8 -and [Text.Encoding]::ASCII.GetString($head) -eq 'CSACLIP2')
+    }
+    if ($ok) {
+        Move-Item -LiteralPath $part -Destination $a -Force
+        Say "and its int4 step table: $a"
+    } else {
+        if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+        Warn "no int4 step table came down for $Base; it runs without one (int8 weights on the RK3588)"
+    }
+}
+
 function Show-Zoo {
     Write-Output ''
     Write-Output "Models verified to load on charsiu   (into $Models)"
@@ -610,6 +671,7 @@ function Invoke-Pull([string[]]$A) {
     $z = Get-Zoo | Where-Object { $_.Name -eq $arg } | Select-Object -First 1
     if ($z) {
         Get-Model "$HF/$($z.Repo)/resolve/main/$($z.File)" $z.File $z.MB $z.Repo
+        Get-Aclip $z.File
         if ($z.Mmproj) {
             Write-Output ''
             Write-Output '  and its vision tower, which is the other half of this model:'
@@ -621,7 +683,7 @@ function Invoke-Pull([string[]]$A) {
     }
     if ($arg -match '^https?://') { Get-Model $arg ([IO.Path]::GetFileName(([Uri]$arg).AbsolutePath)) 0 ''; return }
     if ($arg -match '^[^/\\]+/[^/\\]+$') {
-        if ($A.Count -ge 2) { Get-Model "$HF/$arg/resolve/main/$($A[1])" $A[1] 0 $arg; return }
+        if ($A.Count -ge 2) { Get-Model "$HF/$arg/resolve/main/$($A[1])" $A[1] 0 $arg; Get-Aclip $A[1]; return }
         Say "listing $arg"
         try {
             $tree = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Uri "$HF/api/models/$arg/tree/main"
@@ -709,7 +771,7 @@ function Invoke-Run([string]$Named, [string[]]$A, [switch]$Bench) {
     $run = Need-Exe 'charsiu_run'
     $threads = Get-Ini 'run' 'threads'; if (-not $threads) { $threads = '4' }
     $ctx = Get-Ini 'run' 'context'; if (-not $ctx) { $ctx = '512' }
-    Set-RunEnvironment
+    Set-RunEnvironment $model
 
     $argv = New-Object System.Collections.Generic.List[string]
     $argv.Add($model)
@@ -760,7 +822,7 @@ function Invoke-Serve([string[]]$A) {
     if (-not $ctx) { $ctx = Get-Ini 'run' 'context' }
     if (-not $ctx) { $ctx = '2048' }
     $threads = Get-Ini 'run' 'threads'; if (-not $threads) { $threads = '4' }
-    Set-RunEnvironment
+    Set-RunEnvironment $model
     $argv = New-Object System.Collections.Generic.List[string]
     $argv.AddRange([string[]]@($model, '-c', $ctx, '-t', $threads))
     # charsiu 0.3's charsiu_serve has no weight cache (--cache is charsiu_run's)

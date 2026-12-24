@@ -16,13 +16,15 @@
 
 | 命令 | 作用 |
 |---|---|
-| `charsiu pull` | 列出模型；`charsiu pull <名字>` 下载一个 |
+| `charsiu pull` | 列出模型；`charsiu pull <名字>` 下载一个，有步长表（`.aclip`）的一并下载 |
 | `charsiu` | 开始对话，按 Ctrl+C 结束 |
 | `charsiu "问题"` | 回答一次 |
 | `charsiu list`、`charsiu rm <名字>` | 已有的模型，删除一个 |
 | `charsiu doctor` | 哪些正常、缺什么 |
 | `charsiu bench` | 这块板子每秒多少 token |
 | `charsiu serve` | 在 `http://127.0.0.1:11434` 提供兼容 OpenAI 的接口，给聊天程序用 |
+
+在 RK3588 上，带步长表的模型用 4 位权重运行，更快；没有表，或者在 `config.ini` 的 `[npu]` 下写了 `weights = int8`，就用 8 位权重。charsiu 会用一行说明用的是哪种。
 
 其余命令见 `charsiu --help`。模型在 `%LOCALAPPDATA%\charsiu\models`。每个模型旁边还有第二个文件，让下次启动更快：Llama 3.2 1B 一共占 2.6 GB。
 
