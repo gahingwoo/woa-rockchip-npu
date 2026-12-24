@@ -28,6 +28,8 @@
 
 其余命令见 `charsiu --help`。模型在 `%LOCALAPPDATA%\charsiu\models`。每个模型旁边还有第二个文件，让下次启动更快：Llama 3.2 1B 一共占 2.6 GB。
 
+模型从 Hugging Face 下载。中国大陆连不上 Hugging Face 时，`charsiu pull` 会自动改从魔搭（ModelScope）下载同一个文件，并提示来源。想一直用魔搭，在 `%LOCALAPPDATA%\charsiu\config.ini` 的 `[pull]` 下写 `source = modelscope`。
+
 `charsiu serve --host 0.0.0.0` 会让局域网里的其他电脑也能用，没有密码。
 
 ## 谁能用 NPU
@@ -42,6 +44,7 @@
 |---|---|
 | 提示没有设备 | 固件设置：把 *NPU (experimental)* 设为 Enabled |
 | 提示没有驱动 | 安装驱动包，重启 |
+| no model source can be reached（连不上任何模型来源） | 检查网络。已有的模型文件也能用：`charsiu run <文件.gguf>` |
 | 提示没有权限 | 装完工具后重启一次 |
 | 每秒 3 个 token 左右 | 是 CPU 在算，`charsiu doctor` 会说明原因 |
 | 开始快，后来变慢 | 太热：装风扇 |

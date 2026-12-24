@@ -61,7 +61,7 @@ DEV_FAKE := device_rknpu.c test/xport_fake.c
 WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gemm_test.exe \
            $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
            $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe \
-           $(B)/win/npu_cache_test.exe
+           $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe
 
 all: win
 
@@ -142,6 +142,12 @@ $(B)/win/npu_cache_test.exe: test/npucachetest.c $(CHARSIU)/src/job_rk3588.c \
                              $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
+# an RK3588 core after a real job was cut off in the middle (rknpu.sys and
+# rknpumcdm.sys; can hang the board)
+$(B)/win/npu_cut_test.exe: test/npucuttest.c $(CHARSIU)/src/job_rk3588.c \
+                           $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) -lwinmm
+
 # The math must come from libm.o, not from UCRT: no exe may import these.
 win: $(WIN_EXE)
 	@for e in $(WIN_EXE); do \
@@ -189,6 +195,10 @@ $(B)/host/npu_cache_test-fake: test/npucachetest.c $(CHARSIU)/src/job_rk3588.c $
                                $(DEV_FAKE) | test/simmmu.h $(TOP)/drivers/rknpu/npudom.h $(B)/host
 	$(CC) $(HCFLAGS) -DRKNPU_FAKE_SIM -o $@ $^ -lm -lpthread
 
+$(B)/host/npu_cut_test-fake: test/npucuttest.c $(CHARSIU)/src/job_rk3588.c $(CHARSIU)/src/npu3588_sim.c \
+                             $(DEV_FAKE) | test/simmmu.h $(TOP)/drivers/rknpu/npudom.h $(B)/host
+	$(CC) $(HCFLAGS) -DRKNPU_FAKE_SIM -fsanitize=address,undefined -o $@ $^ -lm -lpthread
+
 # one IOMMU directory for each process (drivers/rknpu/npudom.h): two processes
 # on the simulated RK3588, one of them with wrong strides
 $(B)/host/domtest: test/domtest.c test/xport_fake.c $(CHARSIU)/src/job_rk3588.c $(CHARSIU)/src/npu3588_sim.c \
@@ -226,10 +236,10 @@ $(B)/host/topotest: test/topotest.c compat/cpu_topo.h $(CHARSIU)/src/sched.h | $
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
       $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake $(B)/host/domtest \
-      $(B)/host/drvtest $(B)/host/drvtest-mcdm
+      $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/npu_cut_test-fake
 
 check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake \
-       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm
+       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/npu_cut_test-fake
 	$(B)/host/devtest
 	@# CHARSIU_DEV_STATS: the keys charsiu's device.c prints on Linux, in its order; none without it
 	CHARSIU_DEV_STATS=1 $(B)/host/devtest 2>&1 | grep -Eq '^charsiu devstat os=host driver=fake dev=0 submits=[0-9]+ jobs=[0-9]+ tasks=[0-9]+ submit_us=[0-9]+ waits=[0-9]+ wait_us=[0-9]+ prep_calls=[0-9]+ prep_bytes=[0-9]+ polls=[0-9]+ poll_busy=[0-9]+ poll_us=[0-9]+ finis=[0-9]+ fini_us=[0-9]+ fini_bytes=[0-9]+ allocs=[0-9]+ alloc_bytes=[0-9]+ alloc_us=[0-9]+ '
@@ -241,6 +251,11 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_PER_PROCESS=1 $(B)/host/npu_cache_test-fake 1 1
 	$(B)/host/domtest shared
 	$(B)/host/domtest per-process
+	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_CUT=1 $(B)/host/npu_cut_test-fake --driver mcdm --times 1 --rows 4
+	RKNPU_FAKE_SOC=3588 $(B)/host/npu_cut_test-fake --driver kmdf --times 1 --rows 4 > $(B)/host/cut.txt; \
+	    test $$? = 2 && grep -q 'NOTHING WAS CUT OFF' $(B)/host/cut.txt
+	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_CUT=2 $(B)/host/npu_cut_test-fake --driver kmdf --times 1 --rows 4 > $(B)/host/cut.txt; \
+	    test $$? = 1 && grep -q 'CUT: FAILED' $(B)/host/cut.txt
 	$(B)/host/drvtest
 	$(B)/host/drvtest-mcdm
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \

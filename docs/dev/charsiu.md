@@ -62,8 +62,11 @@ decode thread itself).
 
 `charsiu --help` lists them.
 
-- `charsiu pull` fetches from Hugging Face, checks the sha256 Hugging Face
-  publishes, then gates the file with `charsiu_check` and deletes it if it
+- `charsiu pull` fetches from Hugging Face, or from ModelScope when
+  huggingface.co does not answer or stops sending for a minute; a 404 is an
+  answer. `CHARSIU_MODEL_SOURCE` or `[pull] source` (`auto`, `huggingface`,
+  `modelscope`) chooses; `HF_ENDPOINT` wins over both. It checks the sha256 the
+  source publishes (from ModelScope, the one listed in `charsiu.ps1`), then gates the file with `charsiu_check` and deletes it if it
   would not run. An interrupted download resumes: a connection that stays
   under 1 KB/s for 30 s, or drops, is picked up where it stopped, until
   nothing new has arrived for 5 minutes (`CHARSIU_STALL_SECS`,

@@ -22,6 +22,11 @@
  *                               must get the core back: at once when this one
  *                               has gone, after 10 s while it stays
  *
+ *   rknputest cut [--times N]   real jobs stopped and reset in the middle, each
+ *                               followed by an exact one, N times a core with
+ *                               the other core idle and N with it busy (5).
+ *                               Not run on a board yet; it may hang it
+ *
  * Exit status: 0 ok, 1 usage or device error, 2 a check in `info` failed,
  * 3 an m3 result was wrong, 4 an m3 job did not complete, 5 an m6 check
  * failed.
@@ -33,6 +38,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#include <mmsystem.h>        /* timeBeginPeriod, cmd_cut */
+#pragma comment(lib, "winmm.lib")
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -303,9 +310,13 @@ static int cmd_info(void)
         check(c->pc_version != 0 && c->pc_version != 0xFFFFFFFFu, line);
         if (in.m6_version && in.mem_mode == RKNPU_MEM_IOMMU) {
             /* paging is on once a job has run, off before the first and after a reset */
-            snprintf(line, sizeof(line), "core %u IOMMUs agree (paging %s), no fault", n,
+            snprintf(line, sizeof(line), "core %u IOMMUs agree (paging %s)", n,
                      (c->mmu_status[0] & 1) ? "on" : "off");
-            check((!two || (c->mmu_status[0] & 1) == (c->mmu_status[1] & 1)) && c->mmu_faults == 0, line);
+            check(!two || (c->mmu_status[0] & 1) == (c->mmu_status[1] & 1), line);
+            /* since the driver started: m6 --fault makes some on purpose */
+            if (c->mmu_faults)
+                printf("  [note] core %u: %u IOMMU faults since the driver started, the last at 0x%08x\n", n,
+                       c->mmu_faults, c->last_mmu_fault_addr[c->last_mmu_int_status[1] ? 1 : 0]);
         } else {
             snprintf(line, sizeof(line), "core %u IOMMUs have paging off", n);
             check(!(c->mmu_status[0] & 1) && !(two && (c->mmu_status[1] & 1)), line);
@@ -581,6 +592,30 @@ static void m3_fault_banks(unsigned int core, unsigned int guard, int *held)
     }
 }
 
+/* cmd_cut's sums: jobs cut off, ended in time, raw status bit 16 up without a page fault */
+static struct { unsigned int cut, ended, bit16; } g_cut;
+
+/* fault 2: a real job whose WAIT gives up after 1 ms, so the driver stops and
+ * resets the core in the middle of it. 0, or 4 for a result that is neither. */
+static int m3_cut_result(unsigned int core, const rknpu_wait_out *w)
+{
+    printf("  core %u: result %u after %u us, %u of %u tasks, raw 0x%08x (bit 16 %s), reset 0x%08x, mmu 0x%08x/0x%08x%s\n",
+           core, w->result, w->hw_us, w->tasks_done, w->task_count, w->raw_status,
+           w->raw_status & 0x10000u ? "UP" : "clear", w->reset_status, w->mmu_status[0], w->mmu_status[1],
+           w->result == RKNPU_JOB_DONE ? " (ended before the timeout)" : "");
+    fflush(stdout);
+    if (w->result == RKNPU_JOB_DONE) {
+        g_cut.ended++;
+        return 0;
+    }
+    g_cut.cut++;
+    if (w->result != RKNPU_JOB_TIMEOUT || w->reset_status)
+        return 4;
+    if (w->raw_status & 0x10000u)
+        g_cut.bit16++;
+    return 0;
+}
+
 /* stray: canary words changed before the job's output or in the next buffer */
 static int m3_fault_verdict(const rknpu_wait_out *w, unsigned int guard, int held, unsigned int stray)
 {
@@ -598,7 +633,7 @@ static int m3_fault_verdict(const rknpu_wait_out *w, unsigned int guard, int hel
 }
 
 static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned int n, unsigned int iters, int map,
-                     int fault, double *rt_min_out, unsigned int win)
+                     int fault, double *rt_out, unsigned int win)
 {
     const struct m3_shape *s = m3_find_shape_w(k, n, win);
     unsigned int rc_slot, in_slot, out_slot, r, i, it;
@@ -627,7 +662,7 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
     rc_slot = M3_ALIGN((s->count + 1) * 8u, 256u);
     in_slot = (unsigned int)M3_ALIGN(m3_input_row_bytes(k) + 4096u, 4096u);
     out_slot = M3_ALIGN(n * 4u, 4096u) + 4096u;
-    if (fault) {
+    if (fault == 1) {
         if (m != 1)
             return 1;
         out_slot = 4096u;
@@ -669,7 +704,7 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
         fprintf(stderr, "m3: CREATE_BO failed\n");
         goto out;
     }
-    if (fault && bo_create(4096u, &bo[5])) {
+    if (fault == 1 && bo_create(4096u, &bo[5])) {
         fprintf(stderr, "m3: CREATE_BO failed\n");
         goto out;
     }
@@ -688,7 +723,7 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
 
         base[M3_BUF_INPUT] = bo[1].addr + r * in_slot;
         base[M3_BUF_WEIGHT] = bo[2].addr;
-        base[M3_BUF_OUTPUT] = fault ? bo[4].addr + 4096u - 128u : bo[4].addr + r * out_slot;
+        base[M3_BUF_OUTPUT] = fault == 1 ? bo[4].addr + 4096u - 128u : bo[4].addr + r * out_slot;
         base[M3_BUF_COEF] = bo[3].addr;
         m3_build_stream(s, base, rcbuf + (size_t)r * rc_slot / 8);
         if (!m3_stream_ok(rcbuf + (size_t)r * rc_slot / 8, s->count, bo, 5)) {
@@ -720,7 +755,7 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
             fprintf(stderr, "m3: WRITE_BO (output canary) failed\n");
             goto out;
         }
-        if (fault && bo_io(IOCTL_RKNPU_WRITE_BO, &bo[5], 0, obuf, 4096u)) {
+        if (fault == 1 && bo_io(IOCTL_RKNPU_WRITE_BO, &bo[5], 0, obuf, 4096u)) {
             fprintf(stderr, "m3: WRITE_BO (the next buffer) failed\n");
             goto out;
         }
@@ -739,7 +774,7 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
             fprintf(stderr, "m3: SUBMIT refused\n");
             goto out;
         }
-        if (fault) {
+        if (fault == 1) {
             /* before WAIT: a timeout there resets the core and its IOMMUs */
 #ifdef _WIN32
             Sleep(20);
@@ -748,12 +783,16 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
         }
         memset(&wi, 0, sizeof(wi));
         wi.seqno = so.seqno;
-        wi.timeout_ms = M3_TIMEOUT_MS;
+        wi.timeout_ms = fault == 2 ? 1u : M3_TIMEOUT_MS;
         if (m3_call(IOCTL_RKNPU_WAIT, &wi, sizeof(wi), &wo, sizeof(wo))) {
             fprintf(stderr, "m3: WAIT failed\n");
             goto out;
         }
         rt = now_us() - t0;
+        if (fault == 2) {
+            ret = m3_cut_result(core, &wo);
+            goto out;
+        }
         if (fault) {
             unsigned int stray = 0, b;
 
@@ -880,8 +919,8 @@ static int m3_run_ex(unsigned int core, unsigned int m, unsigned int k, unsigned
                m, n, iters, iters > 1 ? "s" : "", hw_min, hw_sum / iters, (double)hw_min / m,
                rt_min, rt_sum / iters, cpu_us, hw_min ? macs / hw_min / 1e3 : 0.0);
     }
-    if (rt_min_out)
-        *rt_min_out = rt_sum / iters;
+    if (rt_out)
+        rt_out[0] = rt_sum / iters, rt_out[1] = rt_min;
     ret = 0;
 out:
     for (i = 0; i < 6; i++)
@@ -1048,7 +1087,7 @@ done:
 struct m6_par {
     unsigned int core, iters, win;
     int rc;
-    double avg_us;
+    double lat[2];      /* m3_run_ex rt_out: average, best */
 };
 
 #ifdef _WIN32
@@ -1059,7 +1098,7 @@ static DWORD WINAPI m6_thread(LPVOID p)
     a->rc = 1;
     if (dev_open())
         return 0;
-    a->rc = m3_run_ex(a->core, 16, 1024, 1024, a->iters, 0, 0, &a->avg_us, a->win);
+    a->rc = m3_run_ex(a->core, 16, 1024, 1024, a->iters, 0, 0, a->lat, a->win);
     CloseHandle(g_dev);
     g_dev = INVALID_HANDLE_VALUE;
     return 0;
@@ -1073,7 +1112,7 @@ static void *m6_thread(void *p)
     a->rc = 1;
     if (dev_open())
         return NULL;
-    a->rc = m3_run_ex(a->core, 16, 1024, 1024, a->iters, 0, 0, &a->avg_us, a->win);
+    a->rc = m3_run_ex(a->core, 16, 1024, 1024, a->iters, 0, 0, a->lat, a->win);
     return NULL;
 }
 #endif
@@ -1137,7 +1176,8 @@ static int cmd_m6(int argc, char **argv)
 {
     unsigned int mb = 768, iters = 200, c, i;
     int fault = 0, parallel = 1, collide = 0, a, rc = 0, r;
-    double lat[RKNPU_NUM_CORES] = { 0, 0 };
+    double lat[RKNPU_NUM_CORES][2] = { { 0, 0 } };     /* average, best */
+    unsigned int faults0[RKNPU_NUM_CORES] = { 0, 0 };
     rknpu_info info;
 
     for (a = 0; a < argc; a++) {
@@ -1168,6 +1208,8 @@ static int cmd_m6(int argc, char **argv)
         fprintf(stderr, "m6: its streams are the RK3576's; on an RK3588 run charsiu's rk3588_gemm_test\n");
         return 1;
     }
+    for (c = 0; c < RKNPU_NUM_CORES; c++)
+        faults0[c] = info.core[c].mmu_faults;   /* the counters run since the driver started */
     printf("rknputest m6: driver m6 version %u, memory %s, buffers %s\n", info.m6_version,
            info.mem_mode == RKNPU_MEM_IOMMU ? "IOMMU" : "bypass", info.bo_cached ? "cached" : "write-combined");
     if (!info.m6_version || info.mem_mode != RKNPU_MEM_IOMMU) {
@@ -1184,7 +1226,7 @@ static int cmd_m6(int argc, char **argv)
 
     for (c = 0; c < M3_CORES && !rc; c++) {
         printf("latency, core %u:\n", c);
-        rc = m3_run_ex(c, 1, 64, 64, iters, 0, 0, &lat[c], c);
+        rc = m3_run_ex(c, 1, 64, 64, iters, 0, 0, lat[c], c);
     }
 
 #if defined(_WIN32) || defined(RKNPU_FAKE_DEVICE)
@@ -1268,13 +1310,14 @@ static int cmd_m6(int argc, char **argv)
                    info.core[c].jobs_completed, info.core[c].jobs_timed_out, info.core[c].resets,
                    info.core[c].mmu_enables, info.core[c].mmu_faults, info.core[c].cbuf_waits,
                    info.core[c].isr_count, info.core[c].isr_unclaimed);
-        if (!rc && !fault && (info.core[0].mmu_faults || info.core[1].mmu_faults)) {
-            printf("an IOMMU fault was counted with no --fault run\n");
+        if (!rc && !fault && (info.core[0].mmu_faults != faults0[0] || info.core[1].mmu_faults != faults0[1])) {
+            printf("an IOMMU fault was counted during a run without --fault\n");
             rc = 5;
         }
     }
     if (!rc)
-        printf("LATENCY: SUBMIT to WAIT return, 1x64x64, avg %.0f us core 0, %.0f us core 1\n", lat[0], lat[1]);
+        printf("LATENCY: SUBMIT to WAIT return, 1x64x64, avg %.0f us core 0, %.0f us core 1; best %.0f, %.0f\n",
+               lat[0][0], lat[1][0], lat[0][1], lat[1][1]);
     printf("%s\n", rc ? "RKNPU M6: FAILED" : "RKNPU M6: PASS");
     return rc;
 }
@@ -1316,6 +1359,77 @@ static int cmd_hang(int argc, char **argv)
     Sleep(stay * 1000);
 #endif
     return 0;
+}
+
+/* --------------------------------------------------------------- cut */
+
+/*
+ * Real jobs cut off in the middle: 64 rows of K = N = 1024, about 7 ms, and a
+ * WAIT of 1 ms. After each, on the same core, a job that must be exact. First
+ * with the other core idle, then with it at work. This is what Linux tried
+ * with "reset before detach" on the RK3576 (jobs no longer started, wrong
+ * results, a board that hung), so it may hang the board: somebody should be
+ * able to switch it off and on. Stops at the first thing that is wrong.
+ */
+static int cmd_cut(int argc, char **argv)
+{
+    unsigned int times = 5, busy, c, i;
+    rknpu_info info;
+    int rc = 0;
+
+    if (argc != 0 && (argc != 2 || strcmp(argv[0], "--times") || parse_u32(argv[1], &times) || !times || times > 1000)) {
+        fprintf(stderr, "cut: --times 1..1000\n");
+        return 1;
+    }
+    if (dev_open() || dev_info(&info))
+        return 1;
+    if (info.soc == RKNPU_SOC_RK3588 || info.mem_mode != RKNPU_MEM_IOMMU) {
+        fprintf(stderr, "cut: an RK3576 in IOMMU mode only\n");
+        return 1;
+    }
+#ifdef _WIN32
+    (void)timeBeginPeriod(1);           /* or a 1 ms timeout is up to 16 */
+#endif
+    for (busy = 0; busy < 2 && !rc; busy++)
+        for (i = 0; i < times * M3_CORES && !rc; i++) {
+#ifdef _WIN32
+            struct m6_par p = { 0 };
+            HANDLE th = NULL;
+#endif
+            c = i % M3_CORES;
+            printf("cut %u, other core %s:\n", busy * times * M3_CORES + i + 1, busy ? "busy" : "idle");
+            fflush(stdout);
+#ifdef _WIN32
+            if (busy) {
+                p.core = p.win = 1 - c;
+                p.iters = 20;
+                p.rc = 1;
+                th = CreateThread(NULL, 0, m6_thread, &p, 0, NULL);
+                Sleep(20);
+            }
+#endif
+            rc = m3_run_ex(c, 64, 1024, 1024, 1, 0, 2, NULL, c);
+            if (!rc)
+                rc = m3_run_ex(c, 16, 1024, 1024, 3, 0, 0, NULL, c);
+#ifdef _WIN32
+            if (th) {
+                WaitForSingleObject(th, INFINITE);
+                CloseHandle(th);
+                if (p.rc) {
+                    printf("  the job on the other core, core %u, went wrong (%d)\n", 1 - c, p.rc);
+                    rc = 5;
+                }
+            }
+#endif
+        }
+#ifdef _WIN32
+    (void)timeEndPeriod(1);
+#endif
+    printf("CUT: %u jobs cut off, %u ended before the timeout, bit 16 up in %u of the cut ones\n", g_cut.cut,
+           g_cut.ended, g_cut.bit16);
+    printf("%s\n", rc ? "RKNPU CUT: FAILED" : g_cut.cut ? "RKNPU CUT: PASS (every job after a cut one exact)" :
+           "RKNPU CUT: NOTHING WAS CUT OFF");
+    return rc ? rc : g_cut.cut ? 0 : 5;
 }
 
 /* ---------------------------------------------------------- selftest */
@@ -1459,6 +1573,7 @@ static void usage(void)
             "       rknputest m3 [--core 0|1|both] [--iters N] [--shape M K N] [--map] [--no-reset]\n"
             "       rknputest m6 [--mb N] [--iters N] [--fault] [--no-parallel] [--collide]\n"
             "       rknputest hang [--core N] [--stay S]\n"
+            "       rknputest cut [--times N]\n"
             "       rknputest submit-stats [--reset]\n");
 }
 
@@ -1478,6 +1593,8 @@ int main(int argc, char **argv)
         rc = cmd_m6(argc - 2, argv + 2);
     else if (argc >= 2 && !strcmp(argv[1], "hang"))
         rc = cmd_hang(argc - 2, argv + 2);
+    else if (argc >= 2 && !strcmp(argv[1], "cut"))
+        rc = cmd_cut(argc - 2, argv + 2);
     else if (argc >= 2 && !strcmp(argv[1], "submit-stats"))
         rc = cmd_submit_stats(argc - 2, argv + 2);
     else {

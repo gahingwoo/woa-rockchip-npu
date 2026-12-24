@@ -226,7 +226,7 @@ $same = (Get-FileHash -Algorithm MD5 (Join-Path $Out 'short-npu.text')).Hash -eq
 $m6 = Get-Content (Join-Path $Out 'm6.txt')
 $sum = New-Object System.Collections.ArrayList
 [void]$sum.Add('M6 bench, ' + (Get-Date -Format o))
-foreach ($k in 'SCATTER', 'PARALLEL:', 'LATENCY:', 'IOMMU FAULT as intended', 'RKNPU M6:') {
+foreach ($k in 'SCATTER', 'PARALLEL:', 'LATENCY:', 'BLOCKED:', 'REPORTED:', 'INTERRUPT:', 'RKNPU M6:') {
     $hit = $m6 | Where-Object { $_ -match [regex]::Escape($k) } | Select-Object -First 1
     if ($hit) { [void]$sum.Add('  ' + $hit.Trim()) }
 }
