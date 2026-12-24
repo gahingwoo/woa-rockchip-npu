@@ -221,6 +221,9 @@ host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fa
 check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake \
        $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm
 	$(B)/host/devtest
+	@# CHARSIU_DEV_STATS: the keys charsiu's device.c prints on Linux, in its order; none without it
+	CHARSIU_DEV_STATS=1 $(B)/host/devtest 2>&1 | grep -Eq '^charsiu devstat os=host driver=fake dev=0 submits=[0-9]+ jobs=[0-9]+ tasks=[0-9]+ submit_us=[0-9]+ waits=[0-9]+ wait_us=[0-9]+ prep_calls=[0-9]+ prep_bytes=[0-9]+ polls=[0-9]+ poll_busy=[0-9]+ poll_us=[0-9]+ finis=[0-9]+ fini_us=[0-9]+ fini_bytes=[0-9]+ allocs=[0-9]+ alloc_bytes=[0-9]+ alloc_us=[0-9]+ '
+	$(B)/host/devtest 2>&1 | grep -c 'charsiu devstat' | grep -qx 0
 	$(B)/host/escapetest
 	$(B)/host/mcdmtest
 	$(B)/host/topotest

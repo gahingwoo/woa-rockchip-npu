@@ -141,6 +141,7 @@ windows 0 and 1 and never wait.
 | environment | `CHARSIU_WIN_SPIN_US` | 0 | a pool waiter spins this long before it sleeps |
 | environment | `CHARSIU_RKNPU_QOS` | 1 | 0: no CPU hold (power throttling off, 1 ms timer) |
 | environment | `CHARSIU_RKNPU_STATS` | 0 | 1: print the per-device SUBMIT phase sums |
+| environment | `CHARSIU_DEV_STATS` | 0 | 1 (or `CHARSIU_RKNPU_STATS=1`): one `charsiu devstat` line per device at close, key=value, with the keys charsiu prints on Linux under the same switch |
 | environment | `CHARSIU_RKNPU_M7SUBMIT` | 0 | 1: ask an M8 driver for M7's SUBMIT checks (a measurement control) |
 | environment | `CHARSIU_NPU_ONEDEV` | 0 | 1: one core only |
 
