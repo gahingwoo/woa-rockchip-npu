@@ -841,6 +841,42 @@ NpuMmuParkLocked(
 }
 
 /*
+ * Before a core reset, NpuResetStall 1: every bank stalled with paging on. The
+ * stall is answered once the accesses under way are done, so the reset does
+ * not cut an AXI transfer in two, and nothing can go out untranslated. A bank
+ * that holds a page fault ignores the stall and needs none. After "reset, then
+ * detach" cores on the RK3576 no longer started and the board hung under Linux
+ * when real jobs were cut off; detach first, which stalls first, did not. That
+ * the stall is what matters is a guess. BoLock held, PASSIVE_LEVEL.
+ */
+VOID
+NpuMmuQuiesceLocked(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ ULONG N
+    )
+{
+    ULONG i, t, st;
+
+    if (!Ctx->ResetStall)
+        return;
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
+        st = MmuRd(Ctx, N, i, RK_MMU_STATUS);
+        if ((st & RK_MMU_STATUS_PAGING) && !(st & RK_MMU_ST_PAGE_FAULT_ACTIVE))
+            MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_ENABLE_STALL);
+    }
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++) {
+        for (t = 0; t <= MMU_POLL_US; t += 10) {
+            st = MmuRd(Ctx, N, i, RK_MMU_STATUS);
+            if (!(st & RK_MMU_STATUS_PAGING) || (st & (RK_MMU_ST_STALL_ACTIVE | RK_MMU_ST_PAGE_FAULT_ACTIVE)))
+                break;
+            KeStallExecutionProcessor(10);
+        }
+        if (t > MMU_POLL_US)
+            RKNPU_LOG("core %u IOMMU %u: no stall before the core's reset, status 0x%08x", N, i, st);
+    }
+}
+
+/*
  * The core was reset with its IOMMUs translating, so nothing is on the bus. If
  * the reset took the IOMMUs with it they are off already. Otherwise one may
  * still say page fault: FORCE_RESET clears it in that state, with DTE_ADDR
@@ -873,6 +909,11 @@ NpuMmuAfterResetLocked(
     }
     if (!MmuPoll(Ctx, N, MMU_ALL_RESET))
         RKNPU_LOG("core %u IOMMU: FORCE_RESET after the core's timed out, status 0x%08x", N, MmuStatusPair(Ctx, N));
+    /* bank by bank: MmuUnstall only acts when all of them are stalled, and the
+     * RK3576's core reset clears one of the two */
+    for (i = 0; i < NpuMmuCount(Ctx, N); i++)
+        if (MmuRd(Ctx, N, i, RK_MMU_STATUS) & RK_MMU_ST_STALL_ACTIVE)
+            MmuWr(Ctx, N, i, RK_MMU_COMMAND, RK_MMU_CMD_DISABLE_STALL);
 }
 
 #ifdef RKNPU_MCDM

@@ -275,6 +275,9 @@ NpuM3DeviceInit(
         RtlInitUnicodeString(&name, L"NpuMmuCheck");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->MmuCheck = v;
+        RtlInitUnicodeString(&name, L"NpuResetStall");
+        if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
+            Ctx->ResetStall = v == 1;
         RtlInitUnicodeString(&name, L"NpuTaskGapUs");
         if (NT_SUCCESS(NpuKeyQueryULong(Ctx->CrumbKey, &name, &v)))
             Ctx->TaskGapUs = v > 50 ? 50 : v;
@@ -692,6 +695,7 @@ NpuResetCore(
         core->MmuBlocked = TRUE;
 #endif
         InterlockedExchange(&core->MmuReady, 0);
+        NpuMmuQuiesceLocked(Ctx, N);
         NpuLockRelease(Ctx->BoLock);
     }
     status = NpuDsmCall(Ctx, NPU_DSM_FN_RESET_CORE, N, DsmRet);

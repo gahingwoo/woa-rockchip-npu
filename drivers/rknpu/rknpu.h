@@ -389,6 +389,8 @@ typedef struct _DEVICE_CONTEXT {
 
     /* M7 */
     ULONG           MmuCheck;       /* Device Parameters\NpuMmuCheck, a test: 1 reads the IOMMU for every job */
+    BOOLEAN         ResetStall;     /* Device Parameters\NpuResetStall = 1: the IOMMUs are stalled before a core
+                                     * reset (iommu.c NpuMmuQuiesceLocked); default 0 */
     ULONG           TaskGapUs;      /* Device Parameters\NpuTaskGapUs, a test: wait before a task starts */
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
 
@@ -570,6 +572,8 @@ VOID NpuMmuDisableLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 /* After the core's reset, with the IOMMUs still translating: they forget what they
  * held, paging off. Reset FALSE (it did not work): they get the empty directory. */
 VOID NpuMmuAfterResetLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_ BOOLEAN Reset);
+/* Before the core's reset, with NpuResetStall 1: paging stays on, nothing new goes out. */
+VOID NpuMmuQuiesceLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 VOID NpuMmuParkLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 BOOLEAN NpuMmuIsr(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 /* A fault an IOMMU of core N holds now, that nobody has been told of. Reads only. */

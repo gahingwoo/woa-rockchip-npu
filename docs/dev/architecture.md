@@ -132,6 +132,7 @@ windows 0 and 1 and never wait.
 | `Device Parameters` | `M7WakeBoost` | 1 | the DPC wakes the waiter with a priority boost |
 | `Device Parameters` | `M4AllowUnlisted` | 0 | 1 lets registers off the allow list through (back-out only) |
 | `Device Parameters` | `NpuPerProcess` | 0 | 1: one IOMMU directory for each process (IOMMU mode only) |
+| `Device Parameters` | `NpuResetStall` | 0 | 1: stall the IOMMUs, paging on, before a core reset (not tested on a board) |
 | `Device Parameters` | `UserAccess` | 0 | 1: interactive users may open the device too (IOMMU mode only) |
 | environment | `CHARSIU_RKNPU_FUSE` | 1 | 0: one IOCTL per PREP and FINI, as M6 |
 | environment | `CHARSIU_WIN_SYSFS` | 1 | 0: do not pin the decode thread to the fast cluster |

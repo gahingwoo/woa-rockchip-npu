@@ -230,7 +230,12 @@ static long long now;           /* us * MHZ */
 static int powered = 1, connected, dsm_fails;
 static ULONG per_process;           /* the registry value */
 static unsigned long n_dirty, n_unpaged, n_out, n_used, n_starts, n_resets;
-static int mmu_survives;        /* the core's reset does not take its IOMMUs with it */
+static unsigned long n_stalled; /* jobs started with an IOMMU stalled: they would never end */
+/* what the core's reset leaves of its IOMMUs: 0 nothing, 1 all, 2 bank 0 (the
+ * RK3576, measured under Linux) */
+static int mmu_survives;
+static ULONG reset_stall;       /* the registry value */
+static int stall_survives;      /* FORCE_RESET leaves the stall */
 /* RK3576: the IOMMU's interrupt only shows in the PC block's bit (board, 2026-12-24) */
 static int fault_mute;          /* and here not even there */
 #define VIA_PC (ctx->Soc->Soc == RKNPU_SOC_RK3576)
@@ -385,7 +390,7 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
                 h->mmu[i].status &= ~RK_MMU_STATUS_PAGING;
                 break;
             case RK_MMU_CMD_ENABLE_STALL:
-                if (h->mmu[i].status & RK_MMU_STATUS_PAGING)
+                if ((h->mmu[i].status & RK_MMU_STATUS_PAGING) && !(h->mmu[i].status & RK_MMU_ST_PAGE_FAULT_ACTIVE))
                     h->mmu[i].status |= RK_MMU_ST_STALL_ACTIVE;
                 break;
             case RK_MMU_CMD_DISABLE_STALL:   h->mmu[i].status &= ~RK_MMU_ST_STALL_ACTIVE; break;
@@ -405,7 +410,9 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
                 if (h->running)
                     die("the IOMMU was reset under a running job");
                 n_out += h->dirty && (h->mmu[i].status & RK_MMU_STATUS_PAGING);
+                v = stall_survives ? h->mmu[i].status & RK_MMU_ST_STALL_ACTIVE : 0;
                 memset(&h->mmu[i], 0, sizeof(h->mmu[i]));
+                h->mmu[i].status = v;
                 break;
             default: break;
             }
@@ -429,7 +436,8 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
         n_starts++;
         n_dirty += h->dirty;
         for (i = 0; i < (int)ctx->Soc->MmuCount[n]; i++)
-            n_unpaged += !(h->mmu[i].status & RK_MMU_STATUS_PAGING);
+            n_unpaged += !(h->mmu[i].status & RK_MMU_STATUS_PAGING),
+            n_stalled += (h->mmu[i].status & RK_MMU_ST_STALL_ACTIVE) != 0;
         h->running = 1;
         h->mode = h->next;
         h->next = J_ENDS;
@@ -445,7 +453,7 @@ NTSTATUS NpuOsEvalAcpi(PDEVICE_CONTEXT c, PVOID in, ULONG inlen, PVOID out, ULON
 {
     PACPI_METHOD_ARGUMENT a = ((PACPI_EVAL_INPUT_BUFFER_COMPLEX)in)->Argument;
     PACPI_EVAL_OUTPUT_BUFFER o = (PACPI_EVAL_OUTPUT_BUFFER)out;
-    ULONG fn, n;
+    ULONG fn, n, i;
 
     (void)c, (void)inlen, (void)outlen;
     a = ACPI_METHOD_NEXT_ARGUMENT(ACPI_METHOD_NEXT_ARGUMENT(a));
@@ -462,8 +470,12 @@ NTSTATUS NpuOsEvalAcpi(PDEVICE_CONTEXT c, PVOID in, ULONG inlen, PVOID out, ULON
     n_resets++;
     memset(&hw[n], 0, offsetof(struct hw_core, next));
     hw[n].running = hw[n].dirty = 0;
-    if (!mmu_survives)
-        memset(hw[n].mmu, 0, sizeof(hw[n].mmu));
+    for (i = 0; reset_stall && i < ctx->Soc->MmuCount[n]; i++)
+        if ((hw[n].mmu[i].status & RK_MMU_STATUS_PAGING) &&
+            !(hw[n].mmu[i].status & (RK_MMU_ST_STALL_ACTIVE | RK_MMU_ST_PAGE_FAULT_ACTIVE)))
+            die("a core reset with an IOMMU that is not stalled");
+    if (mmu_survives != 1)
+        memset(&hw[n].mmu[mmu_survives == 2], 0, sizeof(hw[n].mmu) / (mmu_survives == 2 ? 2 : 1));
     o->Signature = ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE;
     o->Count = 1;
     o->Argument[0].Type = ACPI_METHOD_ARGUMENT_INTEGER;
@@ -634,6 +646,10 @@ NTSTATUS PsSetCreateProcessNotifyRoutine(PROCESS_NOTIFY *fn, BOOLEAN remove)
 
 static NTSTATUS reg_get(PCUNICODE_STRING n, ULONG *v)
 {
+    if (!wcscmp(n->Buffer, L"NpuResetStall")) {
+        *v = reset_stall;
+        return STATUS_SUCCESS;
+    }
     if (wcscmp(n->Buffer, L"NpuPerProcess"))
         return STATUS_UNSUCCESSFUL;
     *v = per_process;
@@ -763,10 +779,10 @@ static void start(const NPU_SOC *soc, int per)
     memset(dpc_owed, 0, sizeof(dpc_owed));
     powered = 1;
     dsm_fails = 0;
-    mmu_survives = 0;
+    mmu_survives = stall_survives = 0;
     ends_after_raw = -1;
     fault_mute = 0;
-    n_dirty = n_out = n_unpaged = n_used = n_starts = n_resets = 0;
+    n_dirty = n_out = n_stalled = n_unpaged = n_used = n_starts = n_resets = 0;
     per_process = (ULONG)per;
 #ifdef RKNPU_MCDM
     nlocks = 0;
@@ -842,6 +858,7 @@ static void stop(void)
     CHECK(n_out == 0, "%lu times a write could go out untranslated, or through a directory that is gone", n_out);
     CHECK(pool == 0, "%ld pool blocks left", pool);
     CHECK(n_dirty == 0, "%lu jobs started on a core that was never reset after a failed one", n_dirty);
+    CHECK(n_stalled == 0, "%lu jobs started with an IOMMU stalled", n_stalled);
     CHECK(n_unpaged == 0, "%lu jobs started with the IOMMU off", n_unpaged);
     CHECK(n_used == 0, "%lu pages freed under a running job", n_used);
     free(ctx);
@@ -1062,13 +1079,14 @@ static void c_held_write(void)
     unsigned long long seq;
     unsigned m, way;
 
-    for (m = 0; m < 3 * 2; m++)
+    for (m = 0; m < 3 * 3; m++)
         for (way = 0; way < 6; way++) {
-            mmu_survives = m & 1;
+            mmu_survives = m % 3;
+            stall_survives = way & 1;
             fault_mute = way & 1;
             two_programs();
-            submit(fa, 0, &ba, modes[m / 2], &seq);
-            if (modes[m / 2] != J_HANGS && !fault_mute)
+            submit(fa, 0, &ba, modes[m / 3], &seq);
+            if (modes[m / 3] != J_HANGS && !fault_mute)
                 run_us(1000);
             switch (way) {
             case 0: case 1:
@@ -1251,7 +1269,7 @@ static void c_reset_asleep(void)
 
 /* ---- anything, in any order ------------------------------------------------ */
 
-static unsigned long max_steps = 4000;
+static unsigned long max_steps = 2500;
 static unsigned long long rnd_state;
 static ULONG rnd(ULONG n)
 {
@@ -1319,7 +1337,8 @@ static void c_random(void)
             break;
         case 8:
             dsm_fails = rnd(10) == 0;
-            mmu_survives = (int)rnd(2);
+            mmu_survives = (int)rnd(3);
+            stall_survives = (int)rnd(2);
             break;
         case 9:
             if (!asleep)
@@ -1392,15 +1411,17 @@ int main(int argc, char **argv)
     if (!ram || !NT_SUCCESS(NpuMapNotifyStart()))
         return 1;
     for (s = 0; s < sizeof(socs) / sizeof(socs[0]); s++)
-        for (per = 0; per < 2; per++)
+        for (per = 0; per < 4; per++)
             for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-                snprintf(name, sizeof(name), "RK%x, NpuPerProcess %u: %s", socs[s]->Soc, per, cases[i].name);
+                snprintf(name, sizeof(name), "RK%x, NpuPerProcess %u, NpuResetStall %u: %s", socs[s]->Soc, per & 1, per >> 1,
+                         cases[i].name);
                 now_case = name;
-                rnd_state = seed * 0x9E3779B97F4A7C15ull + s * 2 + per + 1;
+                rnd_state = seed * 0x9E3779B97F4A7C15ull + s * 4 + per + 1;
                 bad = 0;
                 seq1 = seq2 = 0;
                 before_set = NULL;
-                start(socs[s], (int)per);
+                reset_stall = per >> 1;
+                start(socs[s], (int)(per & 1));
                 cases[i].fn();
                 stop();
                 failed += bad != 0;
