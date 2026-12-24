@@ -50,6 +50,10 @@
  *   RKNPU_FAKE_STALE     N: every Nth PREP_BO misses the buffer's last line
  *   RKNPU_FAKE_WRONG     N: the Nth SUBMIT's first output word has a bit wrong
  *   RKNPU_FAKE_FAIL      N: the Nth SUBMIT and every one after it fails (-EIO)
+ *   RKNPU_FAKE_CUT       1: a WAIT of under 10 ms cuts the job off (a job is
+ *                        over at its SUBMIT here, so only the answer says so);
+ *                        2: and the next SUBMIT's first output word has a bit
+ *                        wrong
  *   RKNPU_FAKE_PER_PROCESS  1: as NpuPerProcess = 1, an IOMMU directory for
  *                        each process; a test says which process opens next
  *                        (rkx_fake_process)
@@ -162,6 +166,7 @@ static int m4, m6, m7;          /* m7: answer as the M7 driver (no M8) */
 static unsigned fake_queue = 1;  /* RKNPU_FAKE_QUEUE */
 static unsigned long long n_queued;
 static unsigned long long fail_at, wrong_at, n_asked;     /* RKNPU_FAKE_FAIL, _WRONG */
+static int fake_cut;
 static unsigned soc = 0x3576u, ncores = 2;      /* RKNPU_FAKE_SOC */
 static const rknpu_rc_rules *rules = &rknpu_rc_rules_rk3576;
 static unsigned dst_reg = RKNPU_RC_DPU_DST_ADDR;
@@ -331,6 +336,8 @@ static void init(void)
 	fail_at = e ? strtoull(e, NULL, 0) : 0;
 	e = getenv("RKNPU_FAKE_WRONG");
 	wrong_at = e ? strtoull(e, NULL, 0) : 0;
+	e = getenv("RKNPU_FAKE_CUT");
+	fake_cut = e ? atoi(e) : 0;
 	e = getenv("RKNPU_FAKE_SOC");
 	if (e && !strcmp(e, "3588")) {
 		soc = RKNPU_SOC_RK3588;
@@ -798,6 +805,12 @@ static int do_wait1(struct rkx *x, const rknpu_wait_in *in, rknpu_wait_out *o)
 		o->task_count = j->tasks;
 		o->tasks_done = j->done;
 		o->fault_addr = j->fault;
+		if (fake_cut && in->timeout_ms && in->timeout_ms < 10) {
+			o->result = RKNPU_JOB_TIMEOUT;
+			o->tasks_done = j->done / 2;
+			if (fake_cut == 2)
+				wrong_at = n_asked + 1;
+		}
 		return 0;
 	}
 	for (h = 0; h < RKNPU_JOB_HISTORY; h++)
