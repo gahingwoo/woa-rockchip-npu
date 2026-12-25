@@ -1,0 +1,14 @@
+name: rows
+on: push
+jobs:
+  rows:
+    runs-on: windows-11-arm
+    permissions: { actions: read, contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: charsiu-windows-arm64, run-id: 51668345097, github-token: "${{ github.token }}" }
+      - shell: powershell
+        run: |
+          Expand-Archive charsiu-windows-arm64.zip -DestinationPath pkg
+          .\rows.ps1
