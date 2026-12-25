@@ -315,6 +315,8 @@ jobs:
           tar -C "$RUNNER_TEMP/pwsh" -xzf "$RUNNER_TEMP/$f"
           chmod +x "$RUNNER_TEMP/pwsh/pwsh"
           echo "PWSH=$RUNNER_TEMP/pwsh/pwsh" >> "$GITHUB_ENV"
+      - name: The context charsiu serve is started with
+        run: sh win/test/context.sh
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/model
