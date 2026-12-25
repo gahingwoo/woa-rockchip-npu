@@ -1105,13 +1105,20 @@ function Invoke-Serve([string[]]$A) {
     if ($env:CHARSIU_MODEL) { $model = $env:CHARSIU_MODEL }
     $model = Select-Model $model
     $bin = Need-Exe 'charsiu_serve'
+    # Only a context somebody chose is passed on: charsiu_serve lowers its own
+    # default of 2048 when the model would not fit on the NPU beside it, and
+    # keeps one it is given. 2048 is what config.ini had written out until
+    # 2026-12, in every user's copy, so that value is nobody's choice; nor is
+    # [run]'s 512. The ready line says the context that came out.
     $ctx = Get-Ini 'serve' 'context'
-    if (-not $ctx) { $ctx = Get-Ini 'run' 'context' }
-    if (-not $ctx) { $ctx = '2048' }
+    if (-not $ctx) { $ctx = Get-Ini 'run' 'context'; if ($ctx -eq '512') { $ctx = '' } }
+    if ($ctx -eq '2048') { $ctx = '' }
     $threads = Get-Ini 'run' 'threads'; if (-not $threads) { $threads = '4' }
     Set-RunEnvironment $model
     $argv = New-Object System.Collections.Generic.List[string]
-    $argv.AddRange([string[]]@($model, '-c', $ctx, '-t', $threads))
+    $argv.Add($model)
+    if ($ctx) { $argv.AddRange([string[]]@('-c', $ctx)) }
+    $argv.AddRange([string[]]@('-t', $threads))
     # charsiu 0.3's charsiu_serve has no weight cache (--cache is charsiu_run's)
     # and wants a real port: --port 0 asks the system for a free one here
     $port = '11434'; $hostA = ''
