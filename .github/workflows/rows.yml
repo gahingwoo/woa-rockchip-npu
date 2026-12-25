@@ -1,0 +1,41 @@
+name: rows
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: true }
+      - run: |
+          curl -fsSL -o l.tar.xz https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz
+          mkdir l; tar -C l --strip-components=1 -xf l.tar.xz
+          make -C port win LLVM_MINGW=$PWD/l > /dev/null 2>&1; sh win/mkpkg.sh port/build/win pkg > /dev/null
+      - uses: actions/upload-artifact@v4
+        with: { name: p, path: pkg/charsiu-windows-arm64.zip }
+  rows:
+    needs: build
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: p }
+      - shell: powershell
+        run: |
+          Expand-Archive charsiu-windows-arm64.zip -DestinationPath pkg
+          .\rows.ps1
+  fill:
+    needs: build
+    runs-on: windows-11-arm
+    strategy: { fail-fast: false, matrix: { include: [ {a: 1343, r: 1120, c: ''}, {a: 1343, r: 1120, c: '2048'}, {a: 1100, r: 880, c: ''} ] } }
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: p }
+      - shell: powershell
+        run: |
+          Expand-Archive charsiu-windows-arm64.zip -DestinationPath pkg
+          $m='Qwen3-0.6B-Q8_0.gguf'
+          curl.exe -fsSL --retry 3 -o $m "https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/$m"
+          curl.exe -fsSL --retry 3 -o "$m.aclip" "https://github.com/gahingwoo/charsiu/releases/download/aclip-1/$m.aclip"
+          .\fill.ps1 -Avail ${{ matrix.a }} -Real ${{ matrix.r }} -Ctx '${{ matrix.c }}' -Model $m
