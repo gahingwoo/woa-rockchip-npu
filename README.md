@@ -4,8 +4,14 @@ English | [简体中文](README.zh-CN.md)
 
 The NPU of Rockchip boards under Windows on Arm: a driver, and a port of
 [charsiu](https://github.com/gahingwoo/charsiu), which runs language models on
-it. It supports the RK3576 (ArmSoM CM5-IO, TaishanPi 3M, Radxa ROCK 4D). The
-RK3588 (TaishanPi 4M) is work in progress.
+it. It supports the RK3576 (ArmSoM CM5-IO, TaishanPi 3M, Radxa ROCK 4D) and the
+RK3588 (TaishanPi 4M).
+
+| | RK3576 | RK3588 |
+|---|---|---|
+| Language models with charsiu, INT8 and INT4 | yes | yes |
+| NPU graph in Task Manager | no | yes, Windows 11 24H2 and later |
+| Copilot, DirectML, Windows ML, WebNN in browsers | no | no |
 
 ![Device Manager with Neural processors, Rockchip RK3576 NPU working properly; an NPU Chat console running Llama-3.2-1B on the NPU; a monitor widget](docs/imgs/tspi3m-2026-11-24-npu-chat.webp)
 

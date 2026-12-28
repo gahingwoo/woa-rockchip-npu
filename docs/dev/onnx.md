@@ -2,7 +2,7 @@
 
 Status 2026-12-24: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives the RK3588 NPU's matrix products to Windows programs that load
-it. **Work in progress**: the first version gave exact
+it. It supports int8 models on the RK3588; the first version gave exact
 results on a TaishanPi 4M and was faster than the CPU only with large weights
 and few rows ([below](#speed)). This version changes how the CPU feeds and
 reads the NPU; it has run on the simulated RK3588 in CI, not on a board. The

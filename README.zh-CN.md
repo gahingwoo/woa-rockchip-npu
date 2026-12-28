@@ -2,7 +2,13 @@
 
 [English](README.md) | 简体中文
 
-让 Rockchip 开发板的 NPU 在 Windows on Arm 上工作：一个驱动，加上 [charsiu](https://github.com/gahingwoo/charsiu) 的移植，用它在 NPU 上运行语言模型。支持 RK3576（ArmSoM CM5-IO、TaishanPi 3M、Radxa ROCK 4D）。RK3588（TaishanPi 4M）仍在开发中。
+让 Rockchip 开发板的 NPU 在 Windows on Arm 上工作：一个驱动，加上 [charsiu](https://github.com/gahingwoo/charsiu) 的移植，用它在 NPU 上运行语言模型。支持 RK3576（ArmSoM CM5-IO、TaishanPi 3M、Radxa ROCK 4D）和 RK3588（TaishanPi 4M）。
+
+| | RK3576 | RK3588 |
+|---|---|---|
+| 用 charsiu 运行语言模型，INT8 和 INT4 | 支持 | 支持 |
+| 任务管理器里的 NPU 图表 | 不支持 | 支持，Windows 11 24H2 及以上 |
+| Copilot、DirectML、Windows ML、浏览器 WebNN | 不支持 | 不支持 |
 
 ![设备管理器的"Neural processors"下 Rockchip RK3576 NPU 工作正常；NPU Chat 控制台在 NPU 上运行 Llama-3.2-1B；监视小组件](docs/imgs/tspi3m-2026-11-24-npu-chat.webp)
 
