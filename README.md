@@ -2,10 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The NPU of Rockchip boards under Windows on Arm: a driver, and a port of
+The NPU of the RK3588 and the RK3576 works under Windows on Arm. This is the
+driver, released and in the driver package, with a port of
 [charsiu](https://github.com/gahingwoo/charsiu), which runs language models on
-it. It supports the RK3576 (ArmSoM CM5-IO, TaishanPi 3M, Radxa ROCK 4D) and the
-RK3588 (TaishanPi 4M).
+the NPU. Boards: TaishanPi 4M (RK3588); ArmSoM CM5-IO, TaishanPi 3M and Radxa
+ROCK 4D (RK3576).
 
 | | RK3576 | RK3588 |
 |---|---|---|
@@ -29,6 +30,11 @@ The driver and charsiu come in the packages of
 this repository has no release of its own.
 
 ## Result
+
+| Board | Model | Answer |
+|---|---|---|
+| TaishanPi 4M (RK3588), NPU at 1 GHz | Qwen3 0.6B, Q4 | 20.1 tokens a second |
+| TaishanPi 3M (RK3576), with a fan | Llama 3.2 1B, Q8 | 16.1 tokens a second |
 
 Llama-3.2-1B-Instruct Q8_0 on the TaishanPi 3M, Windows 11 23H2, 2026-11-26,
 fan on: **16.12 tok/s** decode (62.0 ms a token) with the defaults, 89% of

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-让 Rockchip 开发板的 NPU 在 Windows on Arm 上工作：一个驱动，加上 [charsiu](https://github.com/gahingwoo/charsiu) 的移植，用它在 NPU 上运行语言模型。支持 RK3576（ArmSoM CM5-IO、TaishanPi 3M、Radxa ROCK 4D）和 RK3588（TaishanPi 4M）。
+RK3588 和 RK3576 的 NPU 在 Windows on Arm 上已经能用。这里是它的驱动，已正式发布，包含在驱动包里；还有 [charsiu](https://github.com/gahingwoo/charsiu) 的移植，用它在 NPU 上运行语言模型。支持的板子：TaishanPi 4M（RK3588），ArmSoM CM5-IO、TaishanPi 3M 和 Radxa ROCK 4D（RK3576）。
 
 | | RK3576 | RK3588 |
 |---|---|---|
@@ -22,6 +22,11 @@
 驱动和 charsiu 在 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest) 的驱动包和工具包里，本仓库没有单独的正式版。
 
 ## 结果
+
+| 板子 | 模型 | 回答速度 |
+|---|---|---|
+| TaishanPi 4M（RK3588），NPU 1 GHz | Qwen3 0.6B，Q4 | 每秒 20.1 个 token |
+| TaishanPi 3M（RK3576），带风扇 | Llama 3.2 1B，Q8 | 每秒 16.1 个 token |
 
 JLCLab (LCKFB) TaishanPi 3M，Windows 11 23H2，2026-11-26，风扇开启：Llama-3.2-1B-Instruct Q8_0 默认设置下解码 **16.12 tok/s**（每个 token 62.0 ms），是同一块板子在 Linux 下 18.15 tok/s 的 89%。基准测试的每一组输出文字都相同。更多数据见[性能](docs/dev/performance.md)（英文）。
 
