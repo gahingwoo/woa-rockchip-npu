@@ -1,4 +1,4 @@
-# woa-rockchip-npu
+# woa-rockchip-npu: Windows NPU driver for RK3588 and RK3576
 
 English | [简体中文](README.zh-CN.md)
 

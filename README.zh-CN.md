@@ -1,4 +1,4 @@
-# woa-rockchip-npu
+# woa-rockchip-npu：RK3588、RK3576 的 Windows NPU 驱动
 
 [English](README.md) | 简体中文
 
