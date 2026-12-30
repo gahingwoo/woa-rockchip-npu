@@ -382,6 +382,14 @@ function Set-RunEnvironment([string]$Model = '') {
                 # int4 needs the model's step table: the published one, if
                 # there is one, before charsiu makes its own in minutes
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
+                # Every layer at 4 bits, unless [npu] accurate = yes: then
+                # charsiu keeps the layers it chooses for the model at 8 bits.
+                # That costs 5 to 11 % of the speed, and memory. Charsiu
+                # Desktop asks through CHARSIU_ACCURATE. "none", because
+                # PowerShell cannot pass an empty value on.
+                $acc = $env:CHARSIU_ACCURATE; if (-not $acc) { $acc = "$(Get-Ini 'npu' 'accurate')" }
+                if (-not (Test-Yes $acc)) { Set-EnvDefault CHARSIU_NPU_INT8_LAYERS none }
+                elseif ($env:CHARSIU_NPU_W4V -eq '1') { Say 'rk3576: more accurate and slower, with some layers at 8 bits where charsiu has a choice for the model' }
             }
         } else {
             # ALL THREE CORES, as charsiu-runner sets on Linux. charsiu's own

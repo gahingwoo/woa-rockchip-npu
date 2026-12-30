@@ -113,7 +113,10 @@ own for int4 without a table: with that charsiu pinned, set
 
 Each says what it does on stderr. `[npu] aclip_selfcal = no` leaves out 3,
 `[npu] weights = int8` goes straight to int8, and `[npu] plain_int4 = yes`
-runs int4 without a table. `charsiu_calibrate.exe` is charsiu's own program
+runs int4 without a table. On the RK3576 `charsiu.ps1` sets
+`CHARSIU_NPU_INT8_LAYERS=none`, so every layer is int4;
+`[npu] accurate = yes` (or `CHARSIU_ACCURATE=1`) leaves charsiu's own choice of
+int8 layers. `charsiu_calibrate.exe` is charsiu's own program
 (`port/win/calibrate_win.c` starts its two passes, which are forked children
 on Linux). It ends with charsiu, however charsiu ends. On the RK3588 a model
 without a published table runs int8. There `charsiu.ps1` also sets
