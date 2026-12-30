@@ -114,6 +114,14 @@ int main(void)
 	      !strcmp(buf, "windows\n"));
 	CHECK(rk_cpu_file(&cpus, "/sys/devices/system/cpu/cpu99999999999", buf, sizeof(buf)) <= 0);
 
+	/* one core a thread: the fast four, the prompt's eight, more threads than cores */
+	CHECK(rkx_own_cpu(0xf0, 0xff, 0) == 0x10 && rkx_own_cpu(0xf0, 0xff, 1) == 0x20);
+	CHECK(rkx_own_cpu(0xf0, 0xff, 3) == 0x80 && rkx_own_cpu(0xf0, 0xff, 4) == 0xf0);
+	CHECK(rkx_own_cpu(0xc3, 0xff, 2) == 0x40);
+	CHECK(rkx_own_cpu(0xff, 0xff, 1) == 0xff && rkx_own_cpu(0xf0, 0xf0, 1) == 0xf0);
+	CHECK(rkx_own_cpu(0xf0, 0xff, -1) == 0xf0 && rkx_own_cpu(0xf0, 0, 1) == 0xf0);
+	CHECK(rkx_own_cpu(0x20, 0xff, 0) == 0x20 && rkx_own_cpu(0x20, 0xff, 1) == 0x20);
+
 	printf("topotest: %s\n", fails ? "FAIL" : "PASS");
 	return fails != 0;
 }

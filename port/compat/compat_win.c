@@ -284,6 +284,86 @@ int charsiu_compat_setschedparam(pthread_t t, int policy, const struct sched_par
 
 /* ---------------------------------------------------------- affinity */
 
+/*
+ * ONE CORE A THREAD (CHARSIU_WIN_OWN_CORE, default 1). charsiu gives the thread
+ * that decodes and its pool one mask, the fast cores, and leaves the rest to
+ * the scheduler. Windows parks fast cores it believes are not needed and then
+ * runs the four threads on two of them: 19 tokens a second instead of 35 on a
+ * TaishanPi 4M, in two runs of five (2026-12-30). A thread tied to one core
+ * wakes that core. So the caller gets the first core of its mask and each pool
+ * thread the next (rkx_own_cpu, cpu_topo.h); a mask of every core, the
+ * prompt's, stays as it is. charsiu is told the mask it asked for, because it
+ * reads it back to restore it.
+ */
+static struct { DWORD tid; int idx; unsigned long long mask; } own[64];
+static int nown, nworkers;
+static SRWLOCK own_lock = SRWLOCK_INIT;
+
+static unsigned long long proc_mask(void)
+{
+	DWORD_PTR proc = 0, sys = 0;
+
+	return GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) ? (unsigned long long)proc : 0;
+}
+
+/* the entry of a thread, made if there is room; idx < 0 keeps the one it has. Lock held. */
+static int own_entry(DWORD tid, int idx)
+{
+	int i;
+
+	for (i = 0; i < nown && own[i].tid != tid; i++)
+		;
+	if (i == nown) {
+		if (nown == (int)(sizeof(own) / sizeof(own[0])))
+			return -1;
+		nown++;
+		own[i].tid = tid;
+		own[i].idx = -1;
+	}
+	if (idx >= 0)
+		own[i].idx = idx;
+	return i;
+}
+
+/* th gets mask, or its own core of it; idx: 0 the caller, 1.. the pool, -1 as before */
+static int own_set(HANDLE th, unsigned long long mask, int idx)
+{
+	unsigned long long use = mask;
+	int i;
+
+	if (env_num("CHARSIU_WIN_OWN_CORE", 1)) {
+		AcquireSRWLockExclusive(&own_lock);
+		i = own_entry(GetThreadId(th), idx);
+		if (i >= 0) {
+			own[i].mask = mask;
+			use = rkx_own_cpu(mask, proc_mask(), own[i].idx);
+		}
+		ReleaseSRWLockExclusive(&own_lock);
+	}
+	return SetThreadAffinityMask(th, (DWORD_PTR)use) ? 0 : -1;
+}
+
+/* a thread's own mask, as Linux's calls return it (not the process's) */
+static int thread_mask(HANDLE th, cpu_set_t *set)
+{
+	GROUP_AFFINITY ga;
+	DWORD tid = GetThreadId(th);
+	int i;
+
+	AcquireSRWLockShared(&own_lock);
+	for (i = 0; i < nown && own[i].tid != tid; i++)
+		;
+	set->bits = i < nown ? own[i].mask : 0;
+	ReleaseSRWLockShared(&own_lock);
+	if (set->bits)
+		return 0;
+	memset(&ga, 0, sizeof(ga));
+	if (!GetThreadGroupAffinity(th, &ga) || !ga.Mask)
+		return -1;
+	set->bits = (unsigned long long)ga.Mask;
+	return 0;
+}
+
 int sched_setaffinity(int pid, size_t size, const cpu_set_t *set)
 {
 	(void)size;
@@ -291,19 +371,7 @@ int sched_setaffinity(int pid, size_t size, const cpu_set_t *set)
 		errno = EINVAL;
 		return -1;
 	}
-	return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)set->bits) ? 0 : -1;
-}
-
-/* a thread's own mask, as Linux's calls return it (not the process's) */
-static int thread_mask(HANDLE th, cpu_set_t *set)
-{
-	GROUP_AFFINITY ga;
-
-	memset(&ga, 0, sizeof(ga));
-	if (!GetThreadGroupAffinity(th, &ga) || !ga.Mask)
-		return -1;
-	set->bits = (unsigned long long)ga.Mask;
-	return 0;
+	return own_set(GetCurrentThread(), set->bits, 0);
 }
 
 int sched_getaffinity(int pid, size_t size, cpu_set_t *set)
@@ -326,7 +394,7 @@ int pthread_setaffinity_np(pthread_t t, size_t size, const cpu_set_t *set)
 	(void)size;
 	if (!set->bits)
 		return EINVAL;
-	return SetThreadAffinityMask(pthread_gethandle(t), (DWORD_PTR)set->bits) ? 0 : EINVAL;
+	return own_set(pthread_gethandle(t), set->bits, -1) ? EINVAL : 0;
 }
 
 int pthread_getaffinity_np(pthread_t t, size_t size, cpu_set_t *set)
@@ -339,19 +407,23 @@ int pthread_getaffinity_np(pthread_t t, size_t size, cpu_set_t *set)
  * A Linux thread starts with its creator's CPU mask; a Windows thread starts
  * with the process's. charsiu pins the calling thread and then makes its
  * pool, and on the RK3588 it counts on the workers staying where the caller
- * is (llama.c pool_start, keep_fast), so the mask is handed on here.
+ * is (llama.c pool_start, keep_fast), so the mask is handed on here. The
+ * threads made under a narrowed mask are the pool, counted for their cores.
  */
 int charsiu_compat_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
 {
 	cpu_set_t me;
-	DWORD_PTR proc = 0, sys = 0;
-	int r = pthread_create(t, a, fn, arg);
+	unsigned long long proc = proc_mask();
+	int idx, r = pthread_create(t, a, fn, arg);
 
 	if (r || !env_num("CHARSIU_WIN_SYSFS", 1))
 		return r;
-	if (!sched_getaffinity(0, sizeof(me), &me) &&
-	    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && me.bits != proc)
-		(void)pthread_setaffinity_np(*t, sizeof(me), &me);
+	if (!sched_getaffinity(0, sizeof(me), &me) && proc && me.bits != proc) {
+		AcquireSRWLockExclusive(&own_lock);
+		idx = ++nworkers;
+		ReleaseSRWLockExclusive(&own_lock);
+		(void)own_set(pthread_gethandle(*t), me.bits, idx);
+	}
 	return 0;
 }
 

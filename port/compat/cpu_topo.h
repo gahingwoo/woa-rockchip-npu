@@ -111,4 +111,21 @@ static inline int rk_cpu_file(const struct rk_cpus *t, const char *path, char *b
 	return 0;                       /* online included: absent reads as online */
 }
 
+/*
+ * The CPUs thread idx of a group runs on, when the group was given mask: the
+ * idx-th CPU of it alone. The whole mask for a thread that is none of the
+ * group (idx < 0) or has no CPU left, for a mask of one CPU, and for all the
+ * process has (proc), which is no choice of CPUs.
+ */
+static inline unsigned long long rkx_own_cpu(unsigned long long mask, unsigned long long proc, int idx)
+{
+	unsigned long long m = mask;
+
+	if (idx < 0 || !proc || (mask & proc) == proc)
+		return mask;
+	while (idx-- > 0 && m)
+		m &= m - 1;
+	return m ? m & (0ull - m) : mask;
+}
+
 #endif
