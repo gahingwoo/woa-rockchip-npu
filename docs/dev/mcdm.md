@@ -416,7 +416,7 @@ drivers:
 |---|---|---|
 | `CHARSIU_NPU3588_CPU_SDOT`, `CHARSIU_CPU_SDOT` | 1 | the CPU's share of a decode call without the SDOT instructions |
 | `CHARSIU_WIN_SYSFS` | 1 | charsiu does not see which cores are fast and pins nothing |
-| `CHARSIU_WIN_OWN_CORE` | 1 | the threads share the fast cores, and Windows may run all four on two of them |
+| `CHARSIU_WIN_OWN_CORE` | 1 through `charsiu` on an RK3588, else 0 | the threads share the fast cores, and Windows may run all four on two of them |
 | `CHARSIU_MCDM_CACHED` | 1 | MCDM only: write-combined heaps (the arm `uncached` turns off only this) |
 
 ## One process at a time, and GpuMmu
@@ -460,14 +460,12 @@ reg unload HKLM\OFF
 
 ## Registry breadcrumbs
 
-charsiu writes a breadcrumb for a device's first 16 SUBMITs over the
-escape (`CHARSIU_RKNPU_CRUMBS`): six registry values under
-`Device Parameters`, then `ZwFlushKey`, which writes the SYSTEM hive to the
-eMMC and costs about 2 ms a SUBMIT. Short tests such as `rk3588_gemm_test`
-pay it on most SUBMITs; set `CHARSIU_RKNPU_CRUMBS=off` to measure without
-it. Escaped jobs in the heaps skip them (`CHARSIU_RKNPU_CRUMBS=all` keeps
-them). The Render path writes none; a refused stream, a fault or a timeout
-is still logged.
+With `CHARSIU_RKNPU_CRUMBS=first` charsiu writes a breadcrumb for a device's
+first 16 SUBMITs over the escape, with `all` for every one: six registry values
+under `Device Parameters`, then `ZwFlushKey`, which writes the SYSTEM hive to
+the eMMC and costs about 2 ms a SUBMIT. Set it to find the job a machine dies
+in. By default there are none. A refused stream, a fault or a timeout is always
+logged.
 
 ## Known open points
 

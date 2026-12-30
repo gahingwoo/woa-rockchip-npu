@@ -371,6 +371,10 @@ function Set-RunEnvironment([string]$Model = '') {
             # default is one, and nothing here asked for more: until 2026-12-30
             # every `charsiu` on an RK3588 used a third of the NPU.
             Set-EnvDefault CHARSIU_NPU3588_CORES 3
+            # A core of its own for each of charsiu's threads. Windows parks two
+            # of the four fast cores at will and runs all of them on the other
+            # two, at half the speed (compat_win.c).
+            Set-EnvDefault CHARSIU_WIN_OWN_CORE 1
             # [npu] answer_on = cpu: the CPU computes the answer's layers and
             # the NPU the prompt and the output layer. The same sums, so the
             # same text. The NPU answers unless this says otherwise.

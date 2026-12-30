@@ -65,10 +65,12 @@
  *                         spending 206 us of a CPU on each wait. A blocking
  *                         WAIT is woken by the job's interrupt (ISR, DPC,
  *                         event), so 0 is interrupt-driven completion
- *   CHARSIU_RKNPU_CRUMBS  the driver's registry breadcrumbs: "all" on every
- *                         SUBMIT, "off" never; by default the first 16
- *                         SUBMITs of a device and every 4096th (each one is
- *                         a registry flush, which costs milliseconds)
+ *   CHARSIU_RKNPU_CRUMBS  the driver's registry breadcrumbs, for a machine
+ *                         that dies in a job: "all" on every SUBMIT, "first"
+ *                         on the first 16 of a device and every 4096th. None
+ *                         by default: each is a registry flush, and "first"
+ *                         cost the first prompt 0.7 s on a TaishanPi 3M. A
+ *                         timeout or a refusal is always written
  *   CHARSIU_RKNPU_STATS   1: one line of counters per device at close, and
  *                         (M6) the cache maintenance and the process's page
  *                         faults and peak working set
@@ -1099,12 +1101,12 @@ int charsiu_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
 
 static unsigned crumb_flags(struct charsiu_device *dev)
 {
-	static int mode = -1;   /* 0 default, 1 all, 2 off */
+	static int mode = -1;   /* 0 first, 1 all, 2 none */
 	const char *e;
 
 	if (mode < 0) {
 		e = getenv("CHARSIU_RKNPU_CRUMBS");
-		mode = !e ? 0 : !strcmp(e, "all") ? 1 : !strcmp(e, "off") ? 2 : 0;
+		mode = !e ? 2 : !strcmp(e, "all") ? 1 : !strcmp(e, "first") ? 0 : 2;
 	}
 	if (mode == 1)
 		return 0;

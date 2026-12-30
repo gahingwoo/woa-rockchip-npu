@@ -42,7 +42,7 @@ for m in listed other qwen2.5-x; do : > "$T/home/models/$m.gguf"; done
 
 show 3588 '[npu]\nenable = yes\n' listed.gguf
 [ -f "$T/home/models/listed.gguf.aclip" ] || fail "the published table was not fetched before the run"
-has CHARSIU_NPU3588_CORES=3 "a plain run"; hasnt CHARSIU_NPU_W4V "a model with its table"; hasnt CHARSIU_NPU3588_W4 "a model with its table"
+has CHARSIU_NPU3588_CORES=3 "a plain run"; has CHARSIU_WIN_OWN_CORE=1 "a plain run"; hasnt CHARSIU_NPU_W4V "a model with its table"; hasnt CHARSIU_NPU3588_W4 "a model with its table"
 hasnt CHARSIU_NPU3588_CPU_FRAC "a plain run"; grep -q '4-bit weights if' "$T/out" "$T/err" || fail "nothing says 4-bit"
 echo "ok  3 cores, the table fetched, 4-bit left to charsiu, the NPU answers"
 for m in other qwen2.5-x; do
@@ -57,6 +57,6 @@ show 3588 '[npu]\nanswer_on = cpu\n' listed.gguf; has CHARSIU_NPU3588_CPU_FRAC=1
 show 3588 '[npu]\nanswer_on = gpu\n' listed.gguf; hasnt CHARSIU_NPU3588_CPU_FRAC "answer_on = gpu"
 echo "ok  weights = int8, answer_on = cpu, a wrong value"
 show 3588 '' listed.gguf CHARSIU_NPU3588_CORES=1; hasnt CHARSIU_NPU3588_CORES=3 "a caller's own core count"
-show 3576 '[npu]\nanswer_on = cpu\n' listed.gguf; hasnt CHARSIU_NPU3588 "an RK3576"
+show 3576 '[npu]\nanswer_on = cpu\n' listed.gguf; hasnt CHARSIU_NPU3588 "an RK3576"; hasnt CHARSIU_WIN_OWN_CORE "an RK3576"
 echo "ok  a caller's own value, and nothing of this on an RK3576"
 echo "RK3588 PASS"

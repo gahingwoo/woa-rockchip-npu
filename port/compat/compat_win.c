@@ -285,7 +285,8 @@ int charsiu_compat_setschedparam(pthread_t t, int policy, const struct sched_par
 /* ---------------------------------------------------------- affinity */
 
 /*
- * ONE CORE A THREAD (CHARSIU_WIN_OWN_CORE, default 1). charsiu gives the thread
+ * ONE CORE A THREAD (CHARSIU_WIN_OWN_CORE, default 0; charsiu.ps1 turns it on
+ * for an RK3588, and a TaishanPi 3M gained nothing from it). charsiu gives the thread
  * that decodes and its pool one mask, the fast cores, and leaves the rest to
  * the scheduler. Windows parks fast cores it believes are not needed and then
  * runs the four threads on two of them: 19 tokens a second instead of 35 on a
@@ -333,7 +334,7 @@ static int own_on(void)
 	static int on = -1;
 
 	if (on < 0)
-		on = env_num("CHARSIU_WIN_OWN_CORE", 1) && !getenv("CHARSIU_CPUS") &&
+		on = env_num("CHARSIU_WIN_OWN_CORE", 0) && !getenv("CHARSIU_CPUS") &&
 		     !getenv("CHARSIU_POOL_CPUS") && !getenv("CHARSIU_AFFINITY");
 	return on;
 }
