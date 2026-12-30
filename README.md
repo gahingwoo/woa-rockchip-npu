@@ -28,13 +28,21 @@ newest Windows is 23H2, it is a KMDF driver. [How the MCDM driver works](docs/de
 
 ## Use it
 
+Download the release from
+[woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest): its
+driver package and tools package include the NPU.
+
+1. Open [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest),
+   choose **Update all** on the page Updates, and restart.
+2. In a Command Prompt, run `charsiu pull` for the list of models, then
+   `charsiu pull <name>` to download one.
+3. Run `charsiu` to start a conversation.
+
+More:
+
 - [NPU and AI programs](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/npu.md):
   which boards, turn it on, how fast
 - [Use the NPU with charsiu](docs/use.md): install, commands, problems
-
-The driver and charsiu come in the packages of
-[woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest);
-this repository has no release of its own.
 
 ## Result
 
