@@ -34,6 +34,7 @@
 #define SIZE (512 * MB)
 
 unsigned long long charsiu_compat_mem_available(void);
+FILE *charsiu_compat_fopen(const char *path, const char *mode);
 
 static int bad;
 static volatile unsigned sink;
@@ -130,6 +131,18 @@ int main(int argc, char **argv)
 	memset(q, 1, 300 * MB);
 	check("a 300 MB section that is no file: added stays", added(), a0, 32);
 	UnmapViewOfFile(q);
+
+	/* a look at /proc/meminfo gives the file's pages back (compat_win.c) */
+	touch(p, SIZE);
+	{
+		FILE *mi = charsiu_compat_fopen("/proc/meminfo", "r");
+
+		if (!mi)
+			return 2;
+		fclose(mi);
+	}
+	check("/proc/meminfo read: the file is out of the working set", added(), base, 32);
+	touch(p, SIZE);
 
 	QueryPerformanceFrequency(&f);
 	QueryPerformanceCounter(&t0);

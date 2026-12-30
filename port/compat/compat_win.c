@@ -703,6 +703,27 @@ unsigned long long charsiu_compat_mem_available(void)
 }
 
 /*
+ * The pages of a model file leave the working set once its tensors are on
+ * their way to the NPU: 600 MB for Qwen3-0.6B Q8_0 that Windows counted as in
+ * use, on a board with 4 GB, for a file that is read once. They go to the
+ * standby list, so a page that is wanted again comes back without the disk.
+ * VirtualUnlock on pages nobody locked does exactly that, and "fails".
+ * CHARSIU_WIN_GIVE_BACK=0 leaves them where they are.
+ */
+static void views_give_back(void)
+{
+	int i;
+
+	if (!env_num("CHARSIU_WIN_GIVE_BACK", 1))
+		return;
+	AcquireSRWLockShared(&view_lock);
+	for (i = 0; i < VIEW_MAX; i++)
+		if (views[i].at)
+			VirtualUnlock((void *)views[i].at, views[i].len);
+	ReleaseSRWLockShared(&view_lock);
+}
+
+/*
  * The same for /proc/meminfo, which charsiu reads before every tensor it hands
  * to the NPU, 197 times for Qwen3-0.6B. The walk over the mapped files is 7 ms
  * on a TaishanPi 3M: 1.5 s in front of the first answer. So it is kept for a
@@ -714,6 +735,7 @@ static unsigned long long mem_available_recent(void)
 	LONG64 now = (LONG64)GetTickCount64() + 1, last = walked;
 
 	if (!last || now - last > 250) {
+		views_give_back();
 		InterlockedExchange64(&resident, (LONG64)views_resident());
 		InterlockedExchange64(&walked, now);
 	}
