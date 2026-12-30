@@ -451,6 +451,16 @@ NmTsadcStart(
     MmUnmapIoSpace(cru, PAGE_SIZE);
     NmLog(A, L"TsadcCruGate", gate);
     NmLog(A, L"TsadcCruReset", rst);
+    /* the clock of the bus between every master and the DRAM controllers
+     * (ACLK_CENTER_ROOT, CLKSEL 165 bits 1:0: 0 700 MHz, 1 400, 2 200, 3 24),
+     * the other root clocks' settings, and the gates; only read */
+    NmLog(A, L"CruSel0", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_CLKSEL(0))));
+    NmLog(A, L"CruSel1", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_CLKSEL(1))));
+    NmLog(A, L"CruSel2", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_CLKSEL(2))));
+    NmLog(A, L"CruSel8", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_CLKSEL(8))));
+    NmLog(A, L"CruSel73", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_CLKSEL(73))));
+    NmLog(A, L"CruSel165", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_CLKSEL(165))));
+    NmLog(A, L"CruGate69", READ_REGISTER_ULONG((volatile ULONG *)(A->Npu.Cru + CRU_GATE(69))));
     if ((gate & NM_CRU_TSADC_BITS) != 0 || (rst & NM_CRU_TSADC_BITS) != 0) {
         A->TsadcState = RKNPU_MCDM_TEMP_GATED;
         return;

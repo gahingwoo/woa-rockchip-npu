@@ -17,7 +17,7 @@
 #   memory  the CPU's read rate, and one NPU job at 1 GHz and at 750 MHz. The
 #           job's time follows the clock: the NPU is clock bound. It does not:
 #           something in front of the memory holds it. Restarts the NPU device
-#           twice and puts NpuClock back (needs the MCDM driver's stage line;
+#           four times and puts NpuClock back as it was (needs the MCDM driver's stage line;
 #           on rknpu.sys only the whole round is printed).
 #   round   does Windows take three jobs in one D3DKMTRender (CHARSIU_MCDM_ROUND)
 #   decode  tokens a second, the arms below, interleaved
@@ -46,7 +46,7 @@ param(
     [int]$Reps = 3,
     [int]$Tokens = 128,
     [double]$StartBelow = 60,
-    [double]$StopAt = 85,
+    [double]$StopAt = 80,
     [string[]]$Arms = @(),
     # a test of this script without a board: no device, no clock, no restart
     [switch]$Fake
@@ -190,19 +190,21 @@ if ($Part -eq 'user') {
     )
     $all = @($all | Where-Object { $there = Test-Path -LiteralPath $_.f; if (-not $there) { Say "left out: $($_.n) (no $($_.f))" }; $there })
     if (-not $all.Count) { Stop-Here 'no charsiu.ps1' }
-    # each arm its own home and its own name of the model: no arm reads another's cache or table
+    # each version its own home and its own name of the model: no version reads the
+    # other's weight cache or step table. The first arm of a version runs without a cache.
     foreach ($a in $all) {
-        $a.home = Join-Path $Dir "home-$($a.n)"
+        $a.home = Join-Path $Dir "home-$($a.g)"
         New-Item -ItemType Directory -Force -Path (Join-Path $a.home 'models') | Out-Null
         $cfg = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $a.f) 'config.ini'))
         if ($a.c) { $cfg = $cfg -replace '(?m)^\[npu\]\s*$', "[npu]`n$($a.c)" }
-        [IO.File]::WriteAllText((Join-Path $a.home 'config.ini'), $cfg)
+        $a.cfg = $cfg
         $a.m = Join-Path (Join-Path $a.home 'models') (Split-Path -Leaf $Q4File)
-        New-Item -ItemType HardLink -Path $a.m -Target $Q4File | Out-Null
+        if (-not (Test-Path -LiteralPath $a.m)) { New-Item -ItemType HardLink -Path $a.m -Target $Q4File | Out-Null }
         if (-not (Test-Path -LiteralPath $a.m)) { Stop-Here "no hard link to $Q4File in $($a.home): put -Out on its drive" }
     }
     function Plain($a, [string]$name, [string[]]$more) {
         $e = $a.e.Clone(); $e['CHARSIU_HOME'] = $a.home
+        [IO.File]::WriteAllText((Join-Path $a.home 'config.ini'), $a.cfg)
         return Run '' $Shell (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $a.f, 'run', $a.m, 'Name three colors.') + $more) $e $name
     }
     $what = 'charsiu: rk3588 (?:int4|int8) weights[^\r\n]*|rk3588 NPU per core[^\r\n]*|CPU share of decode calls[^\r\n]*?SDOT\)|\[charsiu\][^\r\n]*'
@@ -214,7 +216,7 @@ if ($Part -eq 'user') {
         foreach ($pass in 'cold', 'warm') {
             $null = Cool
             $r = Plain $a "$($a.n)-$pass" @('--temp', '0', '-n', '96')
-            $body = ("$($r.Stdout)" -replace "`r", '').Trim()
+            $body = (("$($r.Stdout)" -replace "`r", '' -split "`n" | Where-Object { $_ -notmatch '^\[.*tok/s' }) -join "`n").Trim()
             if (-not $texts[$a.g]) { $texts[$a.g] = $body }
             $same = $r.Code -eq 0 -and $body.Length -gt 0 -and $body -ceq $texts[$a.g]
             if (-not $same) { $ok = $false; $script:Bad++ }
@@ -261,6 +263,9 @@ if ($Part -eq 'memory') {
     }
     Say '-- one int8 job a core, K1024 N6144 (6.3 MB of weights a round); Linux: 271 us the whole round'
     $med = @{}
+    $was = $null
+    if (-not $Fake) { $was = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Enum\$Dev\Device Parameters" -ErrorAction SilentlyContinue).NpuClock }
+    Say "NpuClock before: '$was'"
     try {
         foreach ($clk in 1, 0, 1, 0) {
             if (-not (Set-Param 'NpuClock' $clk)) { Stop-Here "NpuClock $clk was not written" }
@@ -275,8 +280,8 @@ if ($Part -eq 'memory') {
             }
         }
     } finally {
-        $ok = (Set-Param 'NpuClock' $null) -and (Restart-Npu)
-        Say "NpuClock removed and the device restarted: $ok"
+        $ok = (Set-Param 'NpuClock' $was) -and (Restart-Npu)
+        Say "NpuClock back to '$was' and the device restarted: $ok"
     }
     $a = Median $med['1']; $b = Median $med['0']
     if ($a -gt 0) {
@@ -310,7 +315,8 @@ if ($Part -eq 'decode' -or $Part -eq 'big') {
     }
     $Table = "$Model.aclip"
     if (-not (Test-Path -LiteralPath $Table)) { Stop-Here "$Table is missing: int4 without its step table is another text" }
-    $W4 = @{ CHARSIU_NPU3588_W4 = '1'; CHARSIU_NPU_W4V = '1'; CHARSIU_NPU_W4_GROUP = '1024'; CHARSIU_NPU_KMAX = '1024'; CHARSIU_NPU_W4_ACLIP = $Table }
+    # charsiu's own rule, as `charsiu` gets it: int4 with the table, eight bits on the layers it names
+    $W4 = @{ CHARSIU_NPU_W4_GROUP = '1024'; CHARSIU_NPU_KMAX = '1024' }
     $W8 = @{ CHARSIU_NPU3588_W4 = '0'; CHARSIU_NPU_W4V = '0' }
     # name, group (one text a group; the first arm of a group is its base), what is changed
     $all = @(
@@ -384,13 +390,14 @@ if ($Part -eq 'decode' -or $Part -eq 'big') {
                 cpu = $c; before = $t; after = Temp
                 refused = Last $r.Text 'rk3588 NPU(?: \(simulated\))?: \d+ calls[^\r\n]*?(\d+) refused to the CPU'
                 same = $body.Trim().Length -gt 0 -and $body -ceq $texts[$a.g]
+                w4 = $a.g -ne 'int4' -or $r.Text -match 'charsiu: rk3588 int4 weights'
                 sent = $a.n -ne 'int4-round' -or $r.Text -match 'rknpumcdm rounds: [1-9]\d* in one'
                 ok = $false
             }
-            $row.ok = $r.Code -eq 0 -and $row.gen -gt 0 -and $row.refused -eq 0 -and $row.same -and $row.sent -and $r.Text -notmatch 'OFF after a failure|TIMED OUT'
+            $row.ok = $r.Code -eq 0 -and $row.gen -gt 0 -and $row.refused -eq 0 -and $row.same -and $row.w4 -and $row.sent -and $r.Text -notmatch 'OFF after a failure|TIMED OUT'
             if (-not $row.ok) { $script:Bad++ }
             $rows += $row
-            Say ('  {0,-12} r{1} {2,6} tok/s  prompt {3} ms  NPU {4} MHz  CPU {5} MHz  {6} to {7} C  text {8}{9}' -f $a.n, $i, (F $row.gen '0.00'), $row.prompt, $row.mhz, $c, (F $t '0.0'), (F $row.after '0.0'), $(if ($row.same) { 'same' } else { 'DIFFERENT' }), $(if ($row.ok) { '' } else { "  FAIL (exit $($r.Code), refused $($row.refused), rounds sent $($row.sent))" }))
+            Say ('  {0,-12} r{1} {2,6} tok/s  prompt {3} ms  NPU {4} MHz  CPU {5} MHz  {6} to {7} C  text {8}{9}' -f $a.n, $i, (F $row.gen '0.00'), $row.prompt, $row.mhz, $c, (F $t '0.0'), (F $row.after '0.0'), $(if ($row.same) { 'same' } else { 'DIFFERENT' }), $(if ($row.ok) { '' } else { "  FAIL (exit $($r.Code), refused $($row.refused), 4-bit $($row.w4), rounds sent $($row.sent))" }))
         }
     }
     $rows | Export-Csv -Path (Join-Path $Dir 'runs.csv') -NoTypeInformation

@@ -67,7 +67,7 @@ WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gem
            $(B)/win/charsiu_calibrate.exe $(B)/win/memavail.exe \
            $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe \
            $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe \
-           $(B)/win/charsiu_membw.exe
+           $(B)/win/charsiu_membw.exe $(B)/win/pagebw.exe
 
 all: win
 
@@ -148,6 +148,10 @@ $(B)/win/rk3588_gemm_bench.exe: $(CHARSIU)/tools/rk3588_gemm_bench.c $(CHARSIU)/
 $(B)/win/charsiu_membw.exe: $(CHARSIU)/tools/charsiu_membw.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c \
                             $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
+# the same read from 4 KB and from 2 MB pages
+$(B)/win/pagebw.exe: $(TOP)/tools/m3/pagebw.c | $(B)/win
+	$(WCC) -O2 -std=c11 -Wall -Wextra -o $@ $< -static -ladvapi32
 
 # MCDM (docs/mcdm.md): the rknpumcdm adapter as D3DKMT and DXCore see it, one
 # escaped GET_INFO, M1's counters, and `npumcdmtest burn`, which runs
