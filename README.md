@@ -39,7 +39,7 @@ this repository has no release of its own.
 
 | Board | Model | Answer |
 |---|---|---|
-| TaishanPi 4M (RK3588), NPU at 1 GHz | Qwen3 0.6B, Q4 | 20.1 tokens a second |
+| TaishanPi 4M (RK3588), NPU at 1 GHz | Qwen3 0.6B, Q4 file run with 8-bit weights | 20.1 tokens a second |
 | TaishanPi 3M (RK3576), with a fan | Llama 3.2 1B, Q8 | 16.1 tokens a second |
 
 Llama-3.2-1B-Instruct Q8_0 on the TaishanPi 3M, Windows 11 23H2, 2026-11-26,
