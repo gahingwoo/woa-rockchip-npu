@@ -10,6 +10,9 @@
 
 #include_next <unistd.h>
 #include <errno.h>
+#include <io.h>
+
+#define fsync(fd) _commit(fd)
 
 #ifndef _SC_NPROCESSORS_ONLN
 #define _SC_NPROCESSORS_CONF    83
@@ -37,7 +40,7 @@ int charsiu_compat_access(const char *path, int mode);
 #endif
 
 /* aclipcal.c finds its calibrator beside /proc/self/exe; there is none here
- * (fork fails first, sys/wait.h), so readlink only has to fail */
+ * (int4_prepare.c starts it, sys/wait.h), so readlink only has to fail */
 static inline long long readlink(const char *path, char *buf, size_t n)
 {
 	(void)path; (void)buf; (void)n;

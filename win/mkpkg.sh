@@ -15,11 +15,12 @@ NAME=charsiu-windows-arm64
 S=$OUT/$NAME
 rm -rf "$S"
 mkdir -p "$S/bin"
-for e in charsiu_run charsiu_serve charsiu_check; do cp "$EXE/$e.exe" "$S/"; done
+for e in charsiu_run charsiu_serve charsiu_check charsiu_calibrate; do cp "$EXE/$e.exe" "$S/"; done
 cp win/charsiu.ps1 win/charsiu-install.ps1 win/config.ini "$S/"
 cp win/charsiu.cmd "$S/bin/"
 cp tools/rknpu-perfcounters.ps1 "$S/"
 sh win/zoo.sh "$CH/scripts/charsiu-get" > "$S/zoo.txt"
+sh win/aclip.sh "$CH/scripts/charsiu-get" > "$S/aclip.txt"
 printf '%s-win-%s\n' "$(git -C "$CH" describe --always --abbrev=12)" "$(git describe --always --dirty --abbrev=12)" > "$S/VERSION"
 cp LICENSE "$S/LICENSE.txt"
 cp port/libm/LICENSE.optimized-routines "$S/"
@@ -35,6 +36,7 @@ The NPU driver: docs/use.md in https://github.com/gahingwoo/woa-rockchip-npu
 TXT
 # CRLF for the files Notepad and cmd read
 for f in README.txt bin/charsiu.cmd; do sed -i 's/\r*$/\r/' "$S/$f"; done
+sh win/test/package.sh "$S"
 (cd "$S" && find . -type f | sort > ../manifest.txt && sha256sum ./*.exe > SHA256SUMS)
 rm -f "$OUT/$NAME.zip"
 (cd "$S" && zip -qr -X "../$NAME.zip" .)

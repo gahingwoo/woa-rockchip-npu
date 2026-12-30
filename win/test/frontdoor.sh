@@ -38,6 +38,8 @@ for e in charsiu_run charsiu_check charsiu_serve; do cp "$B/$e" "$T/bin/$e.exe";
 cp "$HERE/charsiu.ps1" "$HERE/charsiu-install.ps1" "$HERE/config.ini" "$T/bin/"
 cp "$HERE/charsiu.cmd" "$T/bin/bin/"
 sh "$HERE/zoo.sh" "$CHARSIU_SRC/scripts/charsiu-get" > "$T/bin/zoo.txt"
+sh "$HERE/aclip.sh" "$CHARSIU_SRC/scripts/charsiu-get" > "$T/bin/aclip.txt"
+grep -qx 'SmolLM2-135M-Instruct-Q4_0.gguf' "$T/bin/aclip.txt" || fail "aclip.txt does not list the test model"
 echo frontdoor-test > "$T/bin/VERSION"
 [ "$(wc -l < "$T/bin/zoo.txt")" -gt 10 ] || fail "zoo.txt has $(wc -l < "$T/bin/zoo.txt") rows"
 
@@ -74,10 +76,21 @@ PORT=$((20000 + $$ % 20000))
 SRV=$!
 sleep 1
 export HF_ENDPOINT="http://127.0.0.1:$PORT" CHARSIU_NO_PROGRESS=1
+# the model's int4 step table, as charsiu-get's fetch_aclip: the published
+# one, beside the test model. The first place does not answer, the second has
+# a file with the right header and other bytes, the third has the table.
+[ -f "$MODEL.aclip" ] || fail "no $MODEL.aclip (charsiu's release aclip-1)"
+mkdir -p "$T/mirror/aclip" "$T/mirror/badaclip"
+cp "$MODEL.aclip" "$T/mirror/aclip/$F.aclip"
+printf 'CSACLIP2 not that table\n' > "$T/mirror/badaclip/$F.aclip"
+export CHARSIU_ACLIP_URL="http://127.0.0.1:1 http://127.0.0.1:$PORT/badaclip http://127.0.0.1:$PORT/aclip"
 
 cs pull smollm2-135m-q4 > "$T/pull.out" 2>&1 || { cat "$T/pull.out"; fail "pull"; }
 grep -q 'sha256 matches' "$T/pull.out" || { cat "$T/pull.out"; fail "pull did not check the sha256"; }
 [ -f "$T/home/models/$F" ] || fail "pull kept nothing"
+grep -q 'and its int4 step table' "$T/pull.out" || { cat "$T/pull.out"; fail "pull did not say it fetched the step table"; }
+grep -q 'is not the published step table (sha256); not used' "$T/pull.out" || { cat "$T/pull.out"; fail "a wrong step table was not refused"; }
+cmp -s "$T/mirror/aclip/$F.aclip" "$T/home/models/$F.aclip" || fail "pull did not keep the step table beside the model"
 grep -q "^path = $T/home/models/$F$" "$T/home/config.ini" || fail "pull did not record the model in the config"
 cs pull smollm2-135m-q4 2>&1 | grep -q 'already here' || fail "a second pull fetched again"
 cs list | grep -q "$F .* yes " || fail "list"
@@ -174,11 +187,12 @@ pkill -f "$T/bin/charsiu_serve.exe" || true
 cs rm "$F" > /dev/null 2>&1 && fail "rm removed the model in use"
 cs rm -f "$F" | grep -q 'removed' || fail "rm -f"
 [ ! -f "$T/home/models/$F" ] && [ ! -f "$T/home/models/$F.wcache" ] || fail "rm left a file"
+[ ! -f "$T/home/models/$F.aclip" ] || fail "rm left the model's step table"
 
 # ---- a sha256 that does not match deletes the download
 sed -i "s/$SHA/$(printf '%064d' 0)/" "$T/mirror/api/models/$REPO/tree/main"
 cs pull smollm2-135m-q4 > "$T/bad.out" 2>&1 && fail "a wrong sha256 was accepted"
-grep -q 'Hugging Face publishes 0000' "$T/bad.out" || { cat "$T/bad.out"; fail "the mismatch message"; }
+grep -qF "$HF_ENDPOINT publishes 0000" "$T/bad.out" || { cat "$T/bad.out"; fail "the mismatch message"; }
 ls "$T/home/models" | grep -q . && fail "a download with a wrong sha256 was kept"
 
 # ---- the installer's dry run, three ways in

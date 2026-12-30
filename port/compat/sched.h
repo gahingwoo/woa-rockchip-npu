@@ -23,6 +23,12 @@ typedef struct { unsigned long long bits; } cpu_set_t;
 #define CPU_COUNT(s)     __builtin_popcountll((s)->bits)
 #define CPU_EQUAL(a, b)  ((a)->bits == (b)->bits)
 
+/* charsiu 0.4's background thread: Linux's idle class, the lowest thread
+ * priority here (compat_win.c, charsiu_compat_setschedparam) */
+#ifndef SCHED_IDLE
+#define SCHED_IDLE 5
+#endif
+
 /* pid 0 only, as charsiu calls them; on Linux that is the calling thread */
 int sched_setaffinity(int pid, size_t size, const cpu_set_t *set);
 int sched_getaffinity(int pid, size_t size, cpu_set_t *set);
