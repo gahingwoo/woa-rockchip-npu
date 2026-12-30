@@ -116,7 +116,9 @@ Each says what it does on stderr. `[npu] aclip_selfcal = no` leaves out 3,
 runs int4 without a table. `charsiu_calibrate.exe` is charsiu's own program
 (`port/win/calibrate_win.c` starts its two passes, which are forked children
 on Linux). It ends with charsiu, however charsiu ends. On the RK3588 a model
-without a published table runs int8.
+without a published table runs int8. There `charsiu.ps1` also sets
+`CHARSIU_NPU3588_CORES=3` (charsiu's own default is 1), and
+`CHARSIU_NPU3588_CPU_FRAC=1` for `[npu] answer_on = cpu`.
 
 Not the same as Linux: no full-screen setup (a numbered list instead), and
 staging progress is heartbeat lines.

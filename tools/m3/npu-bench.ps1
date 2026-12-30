@@ -15,14 +15,13 @@
 # round. Then one run with charsiu's own profile (not timed).
 #
 # -Weights says which weights the NPU gets (the RK3588 runs both):
-#   int8   the default, and the only mode the hash above belongs to
-#          (Qwen3-0.6B-Q4_0): CHARSIU_NPU3588_W4=0, CHARSIU_NPU_W4V=0
+#   int8   the only mode the hash above belongs to (Qwen3-0.6B-Q4_0): CHARSIU_NPU3588_W4=0, CHARSIU_NPU_W4V=0
 #   int4   W4A8, forced: CHARSIU_NPU3588_W4=1, CHARSIU_NPU_W4V=1, group and
 #          K slice 1024, and the step table MODEL.gguf.aclip when it is
 #          beside the model (without it the steps are plain: the speed is
 #          the same, the text is worse)
-#   auto   neither variable set: charsiu's own rule decides, as a program
-#          that sets nothing gets it
+#   auto   the default, neither variable set: charsiu's own rule decides, as
+#          `charsiu` gets it: int4 where the model has its step table
 # With int4 and auto there is no fixed hash: every arm (and with -Both both
 # drivers) must give ONE logits hash, which is printed with the command that
 # made it, to be compared with the same command on Linux. -Want HASH asks
@@ -70,7 +69,7 @@ param(
     [string]$Bin = '',
     [string]$Out = '.\npu-bench',
     [string[]]$Arms = @(),
-    [ValidateSet('int8', 'int4', 'auto')][string]$Weights = 'int8',
+    [ValidateSet('int8', 'int4', 'auto')][string]$Weights = 'auto',
     [string]$Want = '',
     [switch]$Both,
     [switch]$KeepGoing,

@@ -359,6 +359,8 @@ jobs:
         run: sh win/test/mirror.sh
       - name: The context charsiu serve is started with
         run: sh win/test/context.sh
+      - name: What a plain run sets on an RK3588 (cores, weights, who answers)
+        run: sh win/test/rk3588.sh
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/model

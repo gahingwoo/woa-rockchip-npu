@@ -366,27 +366,38 @@ function Set-RunEnvironment([string]$Model = '') {
                 # there is one, before charsiu makes its own in minutes
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
             }
-        } elseif (-not ((Test-Path Env:CHARSIU_NPU3588_W4) -or (Test-Path Env:CHARSIU_NPU_W4V))) {
-            # RK3588: charsiu chooses the weights as it does on Linux when the
-            # model's step table (MODEL.gguf.aclip, which `charsiu pull`
-            # fetches) is beside it: int4 (W4A8) for the models validated
-            # with their table. Without the table, and with
-            # [npu] weights = int8, it is int8 (w8a8), as before charsiu 0.4.
-            # One line says which. A caller that set either variable itself
-            # is left alone.
+        } else {
+            # ALL THREE CORES, as charsiu-runner sets on Linux. charsiu's own
+            # default is one, and nothing here asked for more: until 2026-12-30
+            # every `charsiu` on an RK3588 used a third of the NPU.
+            Set-EnvDefault CHARSIU_NPU3588_CORES 3
+            # [npu] answer_on = cpu: the CPU computes the answer's layers and
+            # the NPU the prompt and the output layer. The same sums, so the
+            # same text. The NPU answers unless this says otherwise.
+            $on = "$(Get-Ini 'npu' 'answer_on')".Trim().ToLowerInvariant()
+            if ($on -eq 'cpu') {
+                Set-EnvDefault CHARSIU_NPU3588_CPU_FRAC 1
+                Say 'rk3588: the CPU writes the answer, because [npu] answer_on = cpu; the NPU reads the prompt'
+            } elseif ($on -and $on -ne 'npu') { Warn "[npu] answer_on = ${on}: npu or cpu; the NPU answers" }
+        }
+        if ($is3588 -and -not ((Test-Path Env:CHARSIU_NPU3588_W4) -or (Test-Path Env:CHARSIU_NPU_W4V))) {
+            # RK3588: 4-bit weights (W4A8) for a model with its step table
+            # (MODEL.gguf.aclip), by charsiu's own rule. A model that came
+            # without it, by hand or from an older charsiu, gets it here; the
+            # tables are 1 to 15 MB. No table, or [npu] weights = int8: 8-bit
+            # (w8a8). A caller that set either variable itself is left alone.
             $w = "$(Get-Ini 'npu' 'weights')".Trim().ToLowerInvariant()
-            $tab = ''
-            if ($Model) { $tab = "$Model.aclip" }
+            if ($w -ne 'int8' -and $Model) { Get-RunTable $Model }
             if ($w -eq 'int8') {
                 Set-EnvDefault CHARSIU_NPU_W4V 0
                 Set-EnvDefault CHARSIU_NPU3588_W4 0
-                Say 'rk3588: int8 weights (w8a8), because [npu] weights = int8'
-            } elseif ($tab -and (Test-Path -LiteralPath $tab)) {
-                Say "rk3588: int4 weights (W4A8) where charsiu validates $([IO.Path]::GetFileName($tab)); [npu] weights = int8 keeps int8"
+                Say 'rk3588: 8-bit weights, because [npu] weights = int8'
+            } elseif ($Model -and (Test-Path -LiteralPath "$Model.aclip")) {
+                Say "rk3588: 4-bit weights if charsiu accepts $([IO.Path]::GetFileName($Model)).aclip for this model, else 8-bit"
             } else {
                 Set-EnvDefault CHARSIU_NPU_W4V 0
                 Set-EnvDefault CHARSIU_NPU3588_W4 0
-                Say 'rk3588: int8 weights (w8a8), because the model has no step table beside it (charsiu pull fetches it for the models that have one)'
+                Say 'rk3588: 8-bit weights, which are slower: this model has no step table, and 4-bit weights without one give bad answers'
             }
         }
         # KMAX and GROUP MUST BE EQUAL (npudev.c gates int4 on it)
@@ -851,7 +862,7 @@ function Test-Published([string]$Base) {
 
 function Get-AclipDir { return (Join-Path $CharsiuHome 'aclip') }
 
-# Before a run on the RK3576: the published table for a model that has none
+# Before a run: the published table for a model that has none
 # beside it and none of its own, wherever the model file came from.
 function Get-RunTable([string]$Model) {
     $base = [IO.Path]::GetFileName($Model)
@@ -1069,7 +1080,7 @@ function Invoke-Run([string]$Named, [string[]]$A, [switch]$Bench) {
     if ($Bench) {
         Write-Output ''
         Write-Output "  charsiu bench: $(Split-Path -Leaf $model)"
-        $mode = 'CPU'; if ($env:CHARSIU_NPU -eq '1') { $mode = 'NPU int4' }
+        $mode = 'CPU'; if ($env:CHARSIU_NPU -eq '1') { $mode = $(if ($env:CHARSIU_NPU_W4V -eq '0') { 'NPU, 8-bit weights' } else { 'NPU, 4-bit weights where the model has a step table' }) }
         Write-Output "  $mode, $threads threads, context $ctx"
         Write-Output ''
         Write-NpuHint

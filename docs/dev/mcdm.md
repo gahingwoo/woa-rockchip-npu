@@ -5,7 +5,7 @@ cores, Task Manager NPU graphs, per-engine TDR recovery, and charsiu's
 day-one exact over MCDM on 3 cores and on 1. With the `CHARSIU_MCDM_REWAIT`
 fix (2026-12-17, Qwen3-0.6B-Q4_0, medians of 3) prompt was 247.6 against
 176.2 tok/s with KMDF, and decode 17.8 against 19.5, both at 750 MHz. At
-1 GHz (2026-12-22) the board reached 393 tok/s prompt and 20.1 decode, with no wrong
+1 GHz (2026-12-22) the board reached 393 tok/s prompt and 20.1 decode (both int8 weights, from the Q4_0 file), with no wrong
 result in the stress test. "Speed of both drivers" below measures it.
 
 `rknpumcdm.sys` lets Windows see the TaishanPi 4M NPU as a compute-only

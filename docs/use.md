@@ -26,7 +26,15 @@ From the [latest woa-rockchip release](https://github.com/gahingwoo/woa-rockchip
 | `charsiu bench` | tokens a second on this board |
 | `charsiu serve` | an OpenAI-compatible server on `http://127.0.0.1:11434`, for chat programs |
 
-On the RK3588 a model with its step table runs with 4-bit weights, which is faster; without the table, or with `weights = int8` under `[npu]` in `config.ini`, with 8-bit weights. charsiu says which in one line.
+On the RK3588 charsiu uses all three NPU cores, and 4-bit weights for a model
+that has a step table. It downloads the table by itself (1 to 15 MB). A model
+without one runs with 8-bit weights, which are slower; charsiu says which in
+one line. Two settings under `[npu]` in `config.ini`:
+
+- `weights = int8`: 8-bit weights for every model;
+- `answer_on = cpu`: the CPU computes the answer and the NPU reads the prompt.
+  The text is the same. It can be faster with small models, but it keeps the
+  CPU busy.
 
 On the RK3576 a model without a step table runs with 8-bit weights, or on the
 CPU when they do not fit in memory; both are slower, and charsiu says which.

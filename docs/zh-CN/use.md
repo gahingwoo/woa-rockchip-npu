@@ -24,7 +24,10 @@
 | `charsiu bench` | 这块板子每秒多少 token |
 | `charsiu serve` | 在 `http://127.0.0.1:11434` 提供兼容 OpenAI 的接口，给聊天程序用 |
 
-在 RK3588 上，带步长表的模型用 4 位权重运行，更快；没有表，或者在 `config.ini` 的 `[npu]` 下写了 `weights = int8`，就用 8 位权重。charsiu 会用一行说明用的是哪种。
+在 RK3588 上，charsiu 用满 NPU 的三个核；有步长表的模型用 4 位权重。步长表会自动下载（1 到 15 MB）。没有表的模型用 8 位权重，会慢一些，charsiu 会用一行说明用的是哪种。`config.ini` 的 `[npu]` 下有两个设置：
+
+- `weights = int8`：所有模型都用 8 位权重；
+- `answer_on = cpu`：回答由 CPU 计算，NPU 只读提示。文字完全一样。小模型可能更快，但 CPU 会一直很忙。
 
 在 RK3576 上，没有步长表的模型用 8 位权重运行，内存放不下时用 CPU，两种都更慢，charsiu 会说明用的是哪种。`charsiu pull` 列出的模型大多自带步长表，建议优先用这些。其他模型可以由 charsiu 制作一份，只做一次，需要几分钟（1.7B 的模型约 9 分钟）：内存大于 4 GB 的板子会自动做；4 GB 的板子要在 `config.ini` 的 `[npu]` 下写 `aclip_selfcal = yes`。停止 charsiu 就会取消。
 
