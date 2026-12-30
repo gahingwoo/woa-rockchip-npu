@@ -293,7 +293,8 @@ int charsiu_compat_setschedparam(pthread_t t, int policy, const struct sched_par
  * wakes that core. So the caller gets the first core of its mask and each pool
  * thread the next (rkx_own_cpu, cpu_topo.h); a mask of every core, the
  * prompt's, stays as it is. charsiu is told the mask it asked for, because it
- * reads it back to restore it.
+ * reads it back to restore it. When Windows refuses the one core, the thread
+ * gets the whole mask, as before.
  */
 static struct { DWORD tid; int idx; unsigned long long mask; } own[64];
 static int nown, nworkers;
@@ -325,13 +326,25 @@ static int own_entry(DWORD tid, int idx)
 	return i;
 }
 
+/* off, too, when the user chose the CPUs (charsiu's own variables): then the
+ * threads are where the user put them, and Windows moves them in there */
+static int own_on(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = env_num("CHARSIU_WIN_OWN_CORE", 1) && !getenv("CHARSIU_CPUS") &&
+		     !getenv("CHARSIU_POOL_CPUS") && !getenv("CHARSIU_AFFINITY");
+	return on;
+}
+
 /* th gets mask, or its own core of it; idx: 0 the caller, 1.. the pool, -1 as before */
 static int own_set(HANDLE th, unsigned long long mask, int idx)
 {
 	unsigned long long use = mask;
 	int i;
 
-	if (env_num("CHARSIU_WIN_OWN_CORE", 1)) {
+	if (own_on()) {
 		AcquireSRWLockExclusive(&own_lock);
 		i = own_entry(GetThreadId(th), idx);
 		if (i >= 0) {
@@ -340,7 +353,10 @@ static int own_set(HANDLE th, unsigned long long mask, int idx)
 		}
 		ReleaseSRWLockExclusive(&own_lock);
 	}
-	return SetThreadAffinityMask(th, (DWORD_PTR)use) ? 0 : -1;
+	if (SetThreadAffinityMask(th, (DWORD_PTR)use))
+		return 0;
+	/* not that core: the mask that was asked for, as without all this */
+	return use != mask && SetThreadAffinityMask(th, (DWORD_PTR)mask) ? 0 : -1;
 }
 
 /* a thread's own mask, as Linux's calls return it (not the process's) */
