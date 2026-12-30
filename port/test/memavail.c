@@ -35,6 +35,7 @@
 
 unsigned long long charsiu_compat_mem_available(void);
 FILE *charsiu_compat_fopen(const char *path, const char *mode);
+int charsiu_compat_replace(const char *from, const char *to);
 
 static int bad;
 static volatile unsigned sink;
@@ -153,6 +154,26 @@ int main(int argc, char **argv)
 	printf("one read takes %.0f us with 512 MB mapped (charsiu reads it before each tensor)\n", us);
 	munmap(p, SIZE);
 	check("unmapped", added(), base, 16);
+	/* a cache that is written again takes the old file's place */
+	{
+		FILE *o = fopen("replace.old", "wb"), *n = fopen("replace.new", "wb");
+		int size = 0;
+
+		if (!o || !n)
+			return 2;
+		fputs("old", o);
+		fputs("newer", n);
+		fclose(o);
+		fclose(n);
+		check("a file takes another's place", charsiu_compat_replace("replace.new", "replace.old"), 0, 0);
+		o = fopen("replace.old", "rb");
+		while (o && fgetc(o) != EOF)
+			size++;
+		if (o)
+			fclose(o);
+		remove("replace.old");
+		check("and it is the new one", size, 5, 0);
+	}
 	printf(bad ? "memavail: %d checks failed\n" : "memavail: all passed\n", bad);
 	return bad ? 1 : 0;
 }

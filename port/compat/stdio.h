@@ -19,6 +19,12 @@
 
 FILE *charsiu_compat_fopen(const char *path, const char *mode);
 
+/* rename(2) replaces the target, the CRT's refuses to: a weight cache that no
+ * longer matched was written at every start and never took the old one's
+ * place. In compat_win.c. */
+int charsiu_compat_replace(const char *from, const char *to);
+#define rename(a, b)    charsiu_compat_replace(a, b)
+
 /* charsiu 0.3 (chatcmd.c): POSIX getline, in compat_win.c */
 #include <sys/types.h>
 long long charsiu_compat_getline(char **line, size_t *cap, FILE *f);
