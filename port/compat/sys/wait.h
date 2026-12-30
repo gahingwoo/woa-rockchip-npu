@@ -1,9 +1,9 @@
 /*
- * sys/wait.h for charsiu on Windows. charsiu 0.3 forks charsiu_calibrate
- * to make an int4 step table for a model that has none (aclipcal.c); there
- * is no fork here, so fork() fails with ENOSYS and charsiu says it uses the
- * plain int4 steps, which is its own answer to a calibration that cannot
- * run. Make the table on a Linux machine and set CHARSIU_NPU_W4_ACLIP to it.
+ * sys/wait.h for charsiu on Windows. charsiu forks charsiu_calibrate to make
+ * an int4 step table for a model that has none (aclipcal.c); there is no
+ * fork here, so fork() fails with ENOSYS. charsiu never gets that far:
+ * int4_prepare.c makes the table before the model is loaded, in a process of
+ * its own, and win/calibrate_win.c gives the calibrator its two passes.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only

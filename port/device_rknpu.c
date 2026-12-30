@@ -72,6 +72,11 @@
  *   CHARSIU_RKNPU_STATS   1: one line of counters per device at close, and
  *                         (M6) the cache maintenance and the process's page
  *                         faults and peak working set
+ *   CHARSIU_DEV_STATS     1 (or CHARSIU_RKNPU_STATS=1): one "charsiu devstat"
+ *                         line per device at close, key=value, the keys
+ *                         charsiu's device.c prints on Linux under the same
+ *                         switch, so one script reads both systems (see
+ *                         stats_say)
  *   CHARSIU_ACCEL         the device path (default \\.\RKNPU)
  *   CHARSIU_RKNPU_FUSE    M7, default 1 on an M7 driver: FINI_BO is deferred
  *                         to the device's next SUBMIT (RKNPU_SUBMIT_CLEAN)
@@ -188,7 +193,17 @@ struct charsiu_device {
 	pthread_cond_t a_cv;
 	rknpu_submit_m7_in a_req;
 	unsigned long async_n;
+
+	/* CHARSIU_DEV_STATS: what charsiu asked of this layer (stats_say) */
+	int stats;
+	unsigned long long st_jobs, st_waits, st_wait_us, st_prep_bytes;
+	unsigned long long st_polls, st_poll_busy, st_poll_us;
+	unsigned long long st_finis, st_fini_us, st_fini_bytes, st_alloc_bytes;
 };
+
+/* charsiu calls PREP and FINI from its pool as well as from the decode thread */
+#define ST_ADD(dev, field, v) \
+	__atomic_add_fetch(&(dev)->field, (unsigned long long)(v), __ATOMIC_RELAXED)
 
 /* M7, CHARSIU_RKNPU_ASYNC (below, with the submission) */
 static void async_start(struct charsiu_device *dev);
@@ -642,6 +657,7 @@ static struct charsiu_device *open_dev(const char *path)
 	dev->qmax = rkx_queue_depth(x);
 	if (dev->qmax < 1)
 		dev->qmax = 1;
+	dev->stats = env_long("CHARSIU_DEV_STATS", 0) || env_long("CHARSIU_RKNPU_STATS", 0);
 	pthread_mutex_init(&dev->lock, NULL);
 	pthread_mutex_lock(&open_lock);
 	dev->index = dev_count++;
@@ -664,6 +680,57 @@ static struct charsiu_device *open_dev(const char *path)
 	 * burn.
 	 */
 	return dev;
+}
+
+/*
+ * CHARSIU_DEV_STATS: THE LINE charsiu's device.c PRINTS ON LINUX, with the
+ * same keys, so the two systems' runs of one model and prompt can be laid
+ * side by side by a script. The first group is what charsiu asked for and
+ * must be the same number on both systems when the runtime took the same
+ * path; the times and the second group are this system's.
+ *
+ *   submits jobs tasks submit_us    SUBMITs made to the driver (a job list of
+ *                                   more than RKNPU_MAX_TASKS tasks is
+ *                                   several), the job lists and tasks charsiu
+ *                                   handed in, the SUBMIT calls' wall time
+ *   waits wait_us                   charsiu_bo_prep calls and their wall time
+ *   prep_calls prep_bytes           calls made to wait or to prepare (WAITs,
+ *                                   polls, PREP_BOs) and the bytes of the
+ *                                   buffers prepared: whole buffers here too
+ *   polls poll_busy poll_us         charsiu_bo_poll calls
+ *   finis fini_us fini_bytes        charsiu_bo_fini calls; most are deferred
+ *                                   to the next SUBMIT and cost nothing here
+ *   allocs alloc_bytes alloc_us     buffers made (CREATE_BO and MAP_BO)
+ *
+ * and this layer's own: the blocking WAITs, the polls, the PREP_BO and
+ * FINI_BO calls of their own with their time, the FINI_BOs deferred, the
+ * PREP_BOs a WAIT did, the maintenance done in this process.
+ */
+static void stats_say(const struct charsiu_device *dev)
+{
+#ifdef _WIN32
+	static const char os[] = "windows";
+#else
+	static const char os[] = "host";        /* the desk test, on the in-memory driver */
+#endif
+
+	fprintf(stderr,
+		"charsiu devstat os=%s driver=%s dev=%u "
+		"submits=%lu jobs=%llu tasks=%lu submit_us=%llu "
+		"waits=%llu wait_us=%llu prep_calls=%lu prep_bytes=%llu "
+		"polls=%llu poll_busy=%llu poll_us=%llu "
+		"finis=%llu fini_us=%llu fini_bytes=%llu "
+		"allocs=%lu alloc_bytes=%llu alloc_us=%llu "
+		"wait_ioctls=%lu poll_ioctls=%lu sync_ioctls=%lu sync_us=%llu "
+		"deferred=%lu prepped_by_wait=%lu user_sync=%lu\n",
+		os, rkx_name(dev->x), dev->index,
+		dev->chunks, dev->st_jobs, dev->tasks, dev->sub_wall_us,
+		dev->st_waits, dev->st_wait_us, dev->wait_n + dev->polls + dev->preps, dev->st_prep_bytes,
+		dev->st_polls, dev->st_poll_busy, dev->st_poll_us,
+		dev->st_finis, dev->st_fini_us, dev->st_fini_bytes,
+		dev->allocs, dev->st_alloc_bytes, dev->create_us + dev->map_us,
+		dev->wait_n, dev->polls, dev->preps + dev->finis, dev->sync_us,
+		dev->deferred, dev->prepped_by_wait, dev->uc_ops);
 }
 
 void charsiu_close(struct charsiu_device *dev)
@@ -739,6 +806,8 @@ void charsiu_close(struct charsiu_device *dev)
 		fprintf(stderr, "charsiu rknpu dev %u submit phases: us a SUBMIT, %s%s\n", dev->index, buf,
 			dev->m7path ? " (CHARSIU_RKNPU_M7SUBMIT: M7's checks)" : "");
 	}
+	if (dev->stats)
+		stats_say(dev);
 	/* closing the handle frees every buffer it still holds (NpuM3FileCleanup) */
 	rkx_close(dev->x);
 	pthread_mutex_destroy(&dev->lock);
@@ -790,6 +859,7 @@ int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo 
 	bo->map = (void *)(uintptr_t)mb.user_va;
 	dev->bos++;
 	dev->bo_bytes += cb.size;
+	dev->st_alloc_bytes += cb.size;
 	charsiu_bo_count((long long)size);
 	if (dev->bos > dev->bo_peak)
 		dev->bo_peak = dev->bos;
@@ -875,7 +945,7 @@ static void uc_sync(struct charsiu_device *dev, const struct charsiu_bo *bo, int
 	dev->uc_us += rkx_now_us() - t0;
 }
 
-int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo, int64_t timeout_ns)
+static int bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo, int64_t timeout_ns)
 {
 	long long ms = timeout_ns / 1000000;
 	int r, prepped = 0;
@@ -908,6 +978,22 @@ int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo, int64_t t
 	return bo_sync(dev, IOCTL_RKNPU_PREP_BO, bo);
 }
 
+int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo, int64_t timeout_ns)
+{
+	unsigned long long t0;
+	int r;
+
+	if (!dev || !dev->stats)
+		return bo_prep(dev, bo, timeout_ns);
+	t0 = rkx_now_us();
+	r = bo_prep(dev, bo, timeout_ns);
+	ST_ADD(dev, st_wait_us, rkx_now_us() - t0);
+	ST_ADD(dev, st_waits, 1);
+	if (dev->cached && bo && bo->handle)
+		ST_ADD(dev, st_prep_bytes, bo->size);
+	return r;
+}
+
 /*
  * charsiu 0.2: rocket's PREP_BO with a deadline already past. 0 once the
  * device's last job has finished, with the buffer then prepared exactly as
@@ -915,7 +1001,7 @@ int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo, int64_t t
  * (no sleep) when it is still running, so a caller that polls two devices
  * in turn never blocks on either.
  */
-int charsiu_bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
+static int bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
 {
 	rknpu_wait_out o;
 	int r;
@@ -936,10 +1022,28 @@ int charsiu_bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
 	if (r)
 		return r;
 	/* finished: the WAIT returns at once, and does the PREP where it can */
-	return charsiu_bo_prep(dev, bo, (int64_t)DEV_WAIT_MS * 1000000);
+	return bo_prep(dev, bo, (int64_t)DEV_WAIT_MS * 1000000);
 }
 
-int charsiu_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
+int charsiu_bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
+{
+	unsigned long long t0;
+	int r;
+
+	if (!dev || !dev->stats)
+		return bo_poll(dev, bo);
+	t0 = rkx_now_us();
+	r = bo_poll(dev, bo);
+	ST_ADD(dev, st_poll_us, rkx_now_us() - t0);
+	ST_ADD(dev, st_polls, 1);
+	if (r == -EBUSY)
+		ST_ADD(dev, st_poll_busy, 1);
+	else if (!r && dev->cached && bo && bo->handle)
+		ST_ADD(dev, st_prep_bytes, bo->size);
+	return r;
+}
+
+static int bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
 {
 	unsigned i;
 
@@ -972,6 +1076,22 @@ int charsiu_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
 	}
 	/* M6: what the CPU wrote reaches memory before the NPU reads it */
 	return bo_sync(dev, IOCTL_RKNPU_FINI_BO, bo);
+}
+
+int charsiu_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
+{
+	unsigned long long t0;
+	int r;
+
+	if (!dev || !dev->stats)
+		return bo_fini(dev, bo);
+	t0 = rkx_now_us();
+	r = bo_fini(dev, bo);
+	ST_ADD(dev, st_fini_us, rkx_now_us() - t0);
+	ST_ADD(dev, st_finis, 1);
+	if (dev->cached && bo && bo->handle)
+		ST_ADD(dev, st_fini_bytes, bo->size);
+	return r;
 }
 
 
@@ -1241,6 +1361,7 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 	if (r)
 		goto out;
 	dev->submits++;
+	dev->st_jobs += job_count;
 	/* rocket would queue behind the entity's last job; here it runs after
 	 * it, unless the transport queues it in order (M3, rkx_queue_depth) */
 	if (dev->inflight >= dev->qmax) {

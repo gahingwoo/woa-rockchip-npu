@@ -45,9 +45,11 @@ irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsi
 
 ## 命令
 
-`charsiu --help` 列出全部。`charsiu pull` 从 Hugging Face 下载，核对 sha256，再用 `charsiu_check` 检查，跑不了就删掉。网络卡住（30 秒内低于 1 KB/s）时自动断开并从断点续传，连接断开也一样续传；5 分钟内一直没有新数据才放弃（`CHARSIU_GET_GIVEUP_SECS`；两次尝试之间最多等 `CHARSIU_GET_BACKOFF_SECS`，20 秒）。`charsiu serve` 监听 127.0.0.1:11434，提供 `/v1/chat/completions`、`/v1/messages`、`/v1/models`、`/health`。`charsiu doctor` 显示 NPU、驱动、权限和程序版本。
+`charsiu --help` 列出全部。`charsiu pull` 从 Hugging Face 下载；huggingface.co 连不上，或一分钟没有新数据时，改从魔搭（ModelScope）下载同一个文件（404 不算连不上）。用 `CHARSIU_MODEL_SOURCE` 或配置 `[pull] source`（`auto`、`huggingface`、`modelscope`）指定来源，设置了 `HF_ENDPOINT` 则只用它。下载后核对 sha256，再用 `charsiu_check` 检查，跑不了就删掉。网络卡住（30 秒内低于 1 KB/s）时自动断开并从断点续传，连接断开也一样续传；5 分钟内一直没有新数据才放弃（`CHARSIU_GET_GIVEUP_SECS`；两次尝试之间最多等 `CHARSIU_GET_BACKOFF_SECS`，20 秒）。`charsiu serve` 监听 127.0.0.1:11434，提供 `/v1/chat/completions`、`/v1/messages`、`/v1/models`、`/health`。`charsiu doctor` 显示 NPU、驱动、权限和程序版本。
 
 默认走 NPU：`charsiu`、`charsiu serve` 和桌面应用按配置的 `[npu]` 设好 NPU 变量。用不了 NPU 时先说明原因，再用 CPU。
+
+RK3576 上的 int4 需要模型的步长表。依次尝试：模型旁边已发布的 `MODEL.gguf.aclip`；本用户自己的 `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`；内存够时在加载模型之前用 `charsiu_calibrate.exe` 制作（4 GB 的板子只在 `[npu] aclip_selfcal = yes` 时做）；内存放得下的 int8；最后是 CPU。每一步都会在 stderr 说明。`[npu] aclip_selfcal = no` 不制作，`weights = int8` 直接用 int8，`plain_int4 = yes` 不带表运行 int4。关掉 NPU（`CHARSIU_NPU=0` 或 `enable = no`）时 `charsiu.ps1` 不再设置 NPU 变量，否则 CPU 会模拟 NPU，慢好几倍。
 
 ## 谁能用 NPU
 

@@ -13,6 +13,6 @@ repository, with its submodule, at the commits in the package's `VERSION`.
 
 ## Downloaded
 
-The `charsiu` command downloads the models `zoo.txt` names from Hugging Face. Each
+The `charsiu` command downloads the models `zoo.txt` names from Hugging Face or ModelScope. Each
 model has its own licence, on its page there; Llama and Gemma models have
 terms of use of their own. No model is in this repository or its packages.

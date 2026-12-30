@@ -13,6 +13,10 @@
 int pthread_setaffinity_np(pthread_t t, size_t size, const cpu_set_t *set);
 int pthread_getaffinity_np(pthread_t t, size_t size, cpu_set_t *set);
 
+/* SCHED_IDLE for the calling thread is the lowest thread priority (compat_win.c) */
+int charsiu_compat_setschedparam(pthread_t t, int policy, const struct sched_param *param);
+#define pthread_setschedparam(t, pol, par) charsiu_compat_setschedparam(t, pol, par)
+
 /* pthread_create that hands the creator's CPU mask on, as Linux does */
 int charsiu_compat_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg);
 

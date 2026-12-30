@@ -136,6 +136,12 @@ function Get-Curl {
     return ''
 }
 
+function Need-Curl {
+    $c = Get-Curl
+    if (-not $c) { Die 'curl.exe is missing (it ships with Windows 10 1803 and later)' }
+    return $c
+}
+
 # Run a program and hand back what it printed, both streams, as text. NOT
 # `& exe 2>&1`: Windows PowerShell turns every stderr line into an error
 # record, and under ErrorActionPreference Stop the first one ends the script.
@@ -270,10 +276,11 @@ function Test-Admin {
 # "NPU (experimental)" is off in setup), present with a problem (no driver, or
 # the driver failed), or started.
 function Get-NpuDevice {
-    $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Id = ''; Sddl = ''; Mcdm = $false }
+    $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Known = $false; Id = ''; Sddl = ''; Mcdm = $false }
     try {
         $d = Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1
     } catch { return $r }
+    $r.Known = $true
     if (-not $d) { return $r }
     $r.Present = $true
     $r.Id = [string]$d.DeviceID
@@ -321,18 +328,67 @@ function Set-EnvDefault([string]$Name, [string]$Value) {
     Set-Item -Path "Env:$Name" -Value $Value
 }
 
-function Set-RunEnvironment {
+function Set-RunEnvironment([string]$Model = '') {
     $npu = Get-Ini 'npu' 'enable'; if (-not $npu) { $npu = 'yes' }
     $ks = Get-Ini 'npu' 'kslice'; if (-not $ks) { $ks = '1024' }
     $mx = Get-Ini 'npu' 'maxn'; if (-not $mx) { $mx = '262144' }
     $co = Get-Ini 'npu' 'coef_elems'; if (-not $co) { $co = '65536' }
+    # WITH THE NPU OFF, NONE OF ITS SETTINGS. charsiu honours the int4 ones on
+    # the CPU too and imitates the NPU there, at a fraction of the CPU's own
+    # speed: under 1 token a second for Qwen2.5-1.5B on a TaishanPi 3M, with
+    # CHARSIU_NPU=0 in the environment and the rest set here (2026-12-24).
+    # The same for a board whose NPU has no driver, as charsiu's front door
+    # does it on Linux.
+    $dev = $null
+    if ($env:CHARSIU_NPU -eq '0') { $npu = 'no' }
+    elseif (Test-Yes $npu) {
+        $dev = Get-NpuDevice
+        if (-not $env:CHARSIU_NPU -and $dev.Known -and -not $dev.Started) { $npu = 'no'; Set-EnvDefault CHARSIU_NPU 0 }
+    }
     if (Test-Yes $npu) {
         Set-EnvDefault CHARSIU_NPU 1
         Set-EnvDefault CHARSIU_NPU_QUANT 1
-        # The RK3588 backend refuses int4 unless CHARSIU_NPU3588_W4=1 and
-        # then stays on the CPU: w8a8 there (the board measurements' arm)
-        $is3588 = (Get-NpuDevice).Id -like 'ACPI\RKCP3588\*'
-        Set-EnvDefault CHARSIU_NPU_W4V $(if ($is3588) { '0' } else { '1' })
+        # the int4 step tables charsiu makes itself (int4_prepare.c): for this
+        # user, beside the models folder
+        Set-EnvDefault CHARSIU_ACLIP_DIR (Get-AclipDir)
+        $cal = Get-Ini 'npu' 'aclip_selfcal'
+        if ($cal) { Set-EnvDefault CHARSIU_ACLIP_SELFCAL $(if (Test-Yes $cal) { '1' } else { '0' }) }
+        if (Test-Yes (Get-Ini 'npu' 'plain_int4')) { Set-EnvDefault CHARSIU_NPU_W4_ACLIP 0 }
+        $is3588 = $dev.Id -like 'ACPI\RKCP3588\*'
+        if (-not $is3588) {
+            $w = "$(Get-Ini 'npu' 'weights')".Trim().ToLowerInvariant()
+            if ($w -eq 'int8') {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Say 'rk3576: int8 weights, because [npu] weights = int8'
+            } else {
+                Set-EnvDefault CHARSIU_NPU_W4V 1
+                # int4 needs the model's step table: the published one, if
+                # there is one, before charsiu makes its own in minutes
+                if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
+            }
+        } elseif (-not ((Test-Path Env:CHARSIU_NPU3588_W4) -or (Test-Path Env:CHARSIU_NPU_W4V))) {
+            # RK3588: charsiu chooses the weights as it does on Linux when the
+            # model's step table (MODEL.gguf.aclip, which `charsiu pull`
+            # fetches) is beside it: int4 (W4A8) for the models validated
+            # with their table. Without the table, and with
+            # [npu] weights = int8, it is int8 (w8a8), as before charsiu 0.4.
+            # One line says which. A caller that set either variable itself
+            # is left alone.
+            $w = "$(Get-Ini 'npu' 'weights')".Trim().ToLowerInvariant()
+            $tab = ''
+            if ($Model) { $tab = "$Model.aclip" }
+            if ($w -eq 'int8') {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Set-EnvDefault CHARSIU_NPU3588_W4 0
+                Say 'rk3588: int8 weights (w8a8), because [npu] weights = int8'
+            } elseif ($tab -and (Test-Path -LiteralPath $tab)) {
+                Say "rk3588: int4 weights (W4A8) where charsiu validates $([IO.Path]::GetFileName($tab)); [npu] weights = int8 keeps int8"
+            } else {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Set-EnvDefault CHARSIU_NPU3588_W4 0
+                Say 'rk3588: int8 weights (w8a8), because the model has no step table beside it (charsiu pull fetches it for the models that have one)'
+            }
+        }
         # KMAX and GROUP MUST BE EQUAL (npudev.c gates int4 on it)
         Set-EnvDefault CHARSIU_NPU_KMAX $ks
         Set-EnvDefault CHARSIU_NPU_W4_GROUP $ks
@@ -436,6 +492,138 @@ function Get-HfSha256([string]$Repo, [string]$File) {
     return ''
 }
 
+# SOURCES, as in charsiu-get. huggingface.co cannot be reached from mainland
+# China, ModelScope can. With no choice made (auto) Hugging Face is asked first,
+# and when it does not answer (no DNS, no connection, a reset; NOT a 404)
+# ModelScope is used.
+#
+#   CHARSIU_MODEL_SOURCE=auto|huggingface|modelscope, or [pull] source in the
+#   config. HF_ENDPOINT wins over both: that server and no other.
+#
+# These are the zoo files ModelScope has with the same size and sha256
+# (compared with Hugging Face on 2026-12-24). One that is not in the list, or
+# any other repository, is used from ModelScope only if the same repository
+# there has the same file. The list is charsiu-get's (MIRRORS), kept in this
+# file so that a package without it cannot be made; win/test/frontdoor.sh
+# compares the two.
+#
+#   repo | file | bytes | sha256 | repo on ModelScope, when it has another name
+$ModelScope = 'https://modelscope.cn'
+$Mirrors = @'
+bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|91893088|bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03
+bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q8_0.gguf|144811360|5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
+bartowski/SmolLM2-360M-Instruct-GGUF|SmolLM2-360M-Instruct-Q4_0.gguf|229733280|c3608933eb6e5763b87f769bda40c204dc158333668c7af214644fe39da58627
+bartowski/SmolLM2-1.7B-Instruct-GGUF|SmolLM2-1.7B-Instruct-Q4_0.gguf|993874912|99b866e77adee858930244229afa833dbe3372a7bf122905ea506119c6911ae8
+TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF|tinyllama-1.1b-chat-v1.0.Q4_0.gguf|637699456|da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
+bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_0.gguf|773025920|fa0390e7c043f89ae1847bd6682d748041a99d4ef3de0e0b27d33b6af97a8be8
+bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q8_0.gguf|1321083008|432f310a77f4650a88d0fd59ecdd7cebed8d684bafea53cbff0473542964f0c3
+unsloth/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_1.gguf|831746080|a8bfc798acebfbadf78fb90f21ab5e6464f652dca08f32e188ef03c8b96003e9
+bartowski/Llama-3.2-3B-Instruct-GGUF|Llama-3.2-3B-Instruct-Q4_0.gguf|1921909280|4d491003bf6b470e4d04233824c5c939b76d6c81974ba17a3ff207343e1d8e85
+bartowski/Qwen2.5-1.5B-Instruct-GGUF|Qwen2.5-1.5B-Instruct-Q4_0.gguf|937535744|a5ab77ebbd1d6d70250ff415339935bebac619b7acc508f71545f08231369dc1
+bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf|937535776|1165e56fbe4751906354a065e0d1d84e7db0352750929d6fe508fd0565f650a4
+bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2182468896|6e0a4c93fe5db9408348cd2cbd15eee6f448efe6f91255a208c2d28701259b1d
+unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1811456544|7077558daebcbb2b598aef526e420f82517d766084aff0e03950c56b86429622
+ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|428970080|da2572f16c06133561ce56accaa822216f2391ef4d37fba427801cd6736417d4
+ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|804753632|361cc68159042c36ebff7715dc5a2e4612153e88f3e9c9c234820849d6dc9e1d
+unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1056782912|c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5
+unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1834426944|0becaa825564295d82e9af4d008bca5f8b7f5f73bf1c6a0b58f7c53ef26b47fd
+unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_0.gguf|2375773280|e0ba675d86ab277c61701c6793659b2ae801d95e3be791464c321e6fbf613be2
+unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|291546144|d156a5159f2f79c1b1d53c7c1cc20f1ff28ab8d00f17a292620aad13399b9698
+unsloth/gemma-3-1b-it-GGUF|gemma-3-1b-it-Q4_0.gguf|721918496|27ee88e03be02e9ba73def9a819d570d8ad73716e50769e87f374ae394b0276e
+unsloth/gemma-3-4b-it-GGUF|gemma-3-4b-it-Q4_0.gguf|2370065536|a3aa2db653fc95923d76e5d9039861d56f10dfb3c906afe6bcf8f72340ef2cbf
+ggml-org/gemma-4-E2B-it-GGUF|gemma-4-E2B-it-Q4_0.gguf|2841481184|8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
+ggml-org/SmolVLM-256M-Instruct-GGUF|SmolVLM-256M-Instruct-Q8_0.gguf|175054528|2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65
+ggml-org/SmolVLM-256M-Instruct-GGUF|mmproj-SmolVLM-256M-Instruct-Q8_0.gguf|103769856|7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd
+ggml-org/SmolVLM-500M-Instruct-GGUF|SmolVLM-500M-Instruct-Q8_0.gguf|436806912|9d4612de6a42214499e301494a3ecc2be0abdd9de44e663bda63f1152fad1bf4
+ggml-org/SmolVLM-500M-Instruct-GGUF|mmproj-SmolVLM-500M-Instruct-Q8_0.gguf|108783360|d1eb8b6b23979205fdf63703ed10f788131a3f812c7b1f72e0119d5d81295150
+ggerganov/whisper.cpp|ggml-tiny.en.bin|77704715|921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f|cjc1887415157/whisper.cpp
+ggerganov/whisper.cpp|ggml-base.en.bin|147964211|a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002|cjc1887415157/whisper.cpp
+'@
+
+# The size the list's file has, 0 when it is not known.
+function Get-ListedBytes([string]$Repo, [string]$File) {
+    foreach ($l in $Mirrors -split "`r?`n") {
+        $c = $l.Split('|')
+        if ($c.Count -ge 4 -and $c[0] -eq $Repo -and $c[1] -ceq $File) { return [int64]$c[2] }
+    }
+    return [int64]0
+}
+
+function Get-SourceChoice {
+    if ($env:HF_ENDPOINT) { return 'endpoint' }
+    $s = $env:CHARSIU_MODEL_SOURCE
+    if (-not $s) { $s = Get-Ini 'pull' 'source' }
+    if (-not $s) { return 'auto' }
+    if (@('auto', 'huggingface', 'modelscope') -notcontains $s) {
+        Die "CHARSIU_MODEL_SOURCE (or [pull] source) is '$s'; it takes auto, huggingface or modelscope" 2
+    }
+    return $s.ToLowerInvariant()
+}
+
+# ModelScope's file list. Status: ok, absent (no such repository), down.
+function Get-ModelScopeFiles([string]$Repo) {
+    $r = Invoke-Captured (Need-Curl) @('-fsL', '--connect-timeout', '10', '--max-time', '60',
+        "$ModelScope/api/v1/models/$Repo/repo/files?Revision=master")
+    if ($r.Code -eq 22) { return [pscustomobject]@{ Status = 'absent'; Files = @() } }
+    if ($r.Code -ne 0) { return [pscustomobject]@{ Status = 'down'; Files = @() } }
+    try { $files = @((ConvertFrom-Json $r.Out).Data.Files | Where-Object { $_ }) }
+    catch { return [pscustomobject]@{ Status = 'down'; Files = @() } }
+    return [pscustomobject]@{ Status = 'ok'; Files = $files }
+}
+
+# Where ModelScope has a file: Status ok, absent or down. For a file in the
+# list above the sha256 has to be the one listed there.
+function Find-OnModelScope([string]$Repo, [string]$File) {
+    $at = $Repo; $pin = ''
+    foreach ($l in $Mirrors -split "`r?`n") {
+        $c = $l.Split('|')
+        if ($c.Count -ge 4 -and $c[0] -eq $Repo -and $c[1] -eq $File) {
+            $pin = $c[3]
+            if ($c.Count -ge 5) { $at = $c[4] }
+        }
+    }
+    $r = [pscustomobject]@{ Status = ''; Name = 'ModelScope'; Url = "$ModelScope/models/$at/resolve/master/$File"; Size = [int64]0; Sha = '' }
+    $list = Get-ModelScopeFiles $at
+    $r.Status = $list.Status
+    if ($r.Status -ne 'ok') { return $r }
+    $f = $list.Files | Where-Object { $_.Path -ceq $File } | Select-Object -First 1
+    if (-not $f -or -not $f.Sha256) { $r.Status = 'absent'; return $r }
+    $r.Sha = ([string]$f.Sha256).ToLowerInvariant(); $r.Size = [int64]$f.Size
+    if ($pin -and $r.Sha -ne $pin) {
+        Warn "ModelScope's $File is not the file charsiu lists (sha256 $($r.Sha)); not used"
+        $r.Status = 'absent'
+    }
+    return $r
+}
+
+function Stop-NoSource {
+    Die "no model source can be reached: neither huggingface.co nor modelscope.cn answers.`n  Check the network and run the same command again. A model file you already`n  have works too: charsiu run FILE.gguf"
+}
+
+# Where a file of a Hugging Face repository is fetched from: Name, Url, and the
+# Size and Sha it has there when they are known.
+function Select-Source([string]$Url, [string]$Repo, [string]$File) {
+    $face = [pscustomobject]@{ Status = 'ok'; Name = 'Hugging Face'; Url = $Url; Size = [int64]0; Sha = '' }
+    $choice = Get-SourceChoice
+    if ($choice -eq 'endpoint') { $face.Name = $HF }
+    $why = ''
+    if ($choice -eq 'auto') {
+        # HEAD, to the end of the redirects: the files are on another host
+        $h = Invoke-Captured (Need-Curl) @('-sIL', '--connect-timeout', '10', '--max-time', '30', $Url)
+        if ($h.Code -ne 0) { $why = ', because Hugging Face does not answer' }
+        elseif ($h.Out -match '(?im)^x-linked-etag:\s*"?([0-9a-f]{64})"?\s*$') { $face.Sha = $Matches[1] }
+    }
+    if ($choice -ne 'modelscope' -and -not $why) { Say "source: $($face.Name)"; return $face }
+    $ms = Find-OnModelScope $Repo $File
+    if ($ms.Status -eq 'down') {
+        if ($why) { Stop-NoSource }
+        Die 'modelscope.cn cannot be reached (CHARSIU_MODEL_SOURCE=auto tries Hugging Face too)'
+    }
+    if ($ms.Status -ne 'ok') { Die "ModelScope has no $Repo/$File that charsiu can use$why; there is no other source for this one" }
+    Say "source: ModelScope (modelscope.cn)$why"
+    return $ms
+}
+
 function Get-PartBytes([string]$Part) {
     if (Test-Path -LiteralPath $Part) { return [int64](Get-Item -LiteralPath $Part).Length }
     return [int64]0
@@ -456,13 +644,13 @@ function Get-PartBytes([string]$Part) {
 #
 # NOT curl --retry: it throws away what the failed attempt wrote and starts
 # that attempt over. Only options curl 7.55 has: Windows 10 ships that one.
-function Save-Url([string]$Url, [string]$Part) {
-    $curl = Get-Curl
-    if (-not $curl) { Die 'curl.exe is missing (it ships with Windows 10 1803 and later)' }
+function Save-Url([string]$Url, [string]$Part, [int]$AtMost = 0) {
+    $curl = Need-Curl
     $quiet = $env:CHARSIU_NO_PROGRESS -or [Console]::IsErrorRedirected
     $bps = 1024; if ($env:CHARSIU_STALL_BPS) { $bps = [int]$env:CHARSIU_STALL_BPS }
     $secs = 30; if ($env:CHARSIU_STALL_SECS) { $secs = [int]$env:CHARSIU_STALL_SECS }
     $giveup = 300; if ($env:CHARSIU_GET_GIVEUP_SECS) { $giveup = [int]$env:CHARSIU_GET_GIVEUP_SECS }
+    if ($AtMost -gt 0) { $giveup = [math]::Min($giveup, $AtMost) }
     $cap = 20; if ($env:CHARSIU_GET_BACKOFF_SECS) { $cap = [int]$env:CHARSIU_GET_BACKOFF_SECS }
     $a = @('-fL', '--connect-timeout', '15', '--speed-limit', "$bps", '--speed-time', "$secs",
            '-C', '-', '-o', $Part)
@@ -495,6 +683,23 @@ function Save-Url([string]$Url, [string]$Part) {
     }
 }
 
+# Save-Url, and in auto mode a Hugging Face download that has brought nothing
+# new for a minute goes on from ModelScope, where the part stopped. Only when
+# both publish the same sha256: two different files would make one broken one.
+# $Src then says ModelScope.
+function Save-Model($Src, [string]$Part, [string]$Repo, [string]$File) {
+    if ($Src.Name -ne 'Hugging Face' -or -not $Src.Sha -or (Get-SourceChoice) -ne 'auto') { return (Save-Url $Src.Url $Part) }
+    $rc = Save-Url $Src.Url $Part 60
+    # done, or something another server does not mend: a refusal, a full disk
+    if (@(0, 22, 23) -contains $rc) { return $rc }
+    $ms = Find-OnModelScope $Repo $File
+    if ($ms.Status -eq 'ok' -and $ms.Sha -eq $Src.Sha) {
+        Say 'source: ModelScope (modelscope.cn), because Hugging Face stopped sending'
+        $Src.Name = $ms.Name; $Src.Url = $ms.Url
+    }
+    return (Save-Url $Src.Url $Part)
+}
+
 # The config names what was fetched when what it names is not here. A model
 # somebody chose and still has is left alone (charsiu-get's claim_config).
 function Set-ConfigModel([string]$Path) {
@@ -517,6 +722,14 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
     $ck = Need-Exe 'charsiu_check'
 
     if (Test-Path -LiteralPath $out) {
+        # Windows does not tell Qwen's qwen2.5-1.5b-instruct-q4_0.gguf from the
+        # list's Qwen2.5-1.5B-Instruct-Q4_0.gguf, and they are different files
+        $is = Get-Item -LiteralPath $out
+        $size = Get-ListedBytes $Repo $Base
+        if ($size -gt 0 -and $is.Length -ne $size) {
+            $there = @(Get-ChildItem -LiteralPath $Models -File | Where-Object { $_.Name -eq $Base })[0].Name
+            Die "$there in $Models has the name of $Base and is another file ($([int]($is.Length / 1MB)) MB, not $([int]($size / 1MB))).`n  To replace it: charsiu rm -f $there, then the same command again."
+        }
         Say "already here: $out"
         $rc = (Invoke-Captured $ck @('-q', $out)).Code
         if ($rc -eq 0) { Set-ConfigModel $out; return }
@@ -532,24 +745,35 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
             Die "$Models has ${free} MB free and this needs about ${WantMB} MB (and its weight cache about as much again on the first run)"
         }
     }
-    Say "fetching $Base$(if ($WantMB) { ", about $WantMB MB" })"
-    $rc = Save-Url $Url $part
+    $src = [pscustomobject]@{ Name = ''; Url = $Url; Size = [int64]0; Sha = '' }
+    if ($Repo) { $src = Select-Source $Url $Repo $Base }
+    # a part as long as the file is the file; a server answers 416 to the rest of it
+    if ($src.Size -gt 0 -and (Get-PartBytes $part) -gt $src.Size) { Remove-Item -LiteralPath $part -Force }
+    if ($src.Size -gt 0 -and (Get-PartBytes $part) -eq $src.Size) {
+        Say 'the whole file is already here; checking it'
+        $rc = 0
+    } else {
+        Say "fetching $Base$(if ($WantMB) { ", about $WantMB MB" })"
+        $rc = Save-Model $src $part $Repo $Base
+    }
     if ($rc -ne 0) {
         $got = 0
         if (Test-Path -LiteralPath $part) { $got = [int]((Get-Item -LiteralPath $part).Length / 1MB) }
         Die "the download stopped after $got MB of about $WantMB MB (curl $rc).`n  It does not start over: the part that arrived is kept in`n    $part`n  and running the same command again picks up where it stopped."
     }
     if ($Repo) {
-        $want = Get-HfSha256 $Repo $Base
+        $want = ''
+        if ($src.Name -ne 'ModelScope') { $want = Get-HfSha256 $Repo $Base }
+        if (-not $want) { $want = $src.Sha }
         if (-not $want) {
             Warn "could not read the published sha256 for $Base; the gate alone decides"
         } else {
             $got = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($got -ne $want.ToLowerInvariant()) {
                 Remove-Item -LiteralPath $part -Force
-                Die "sha256 of $Base is $got, and Hugging Face publishes $want.`n  The download was deleted; running the same command again fetches it fresh."
+                Die "sha256 of $Base is $got, and $($src.Name) publishes $want.`n  The download was deleted; running the same command again fetches it fresh."
             }
-            Say "sha256 matches what Hugging Face publishes ($($want.Substring(0, 12))...)"
+            Say "sha256 matches what $($src.Name) publishes ($($want.Substring(0, 12))...)"
         }
     } else {
         Say 'no published hash for a plain URL; the gate alone decides'
@@ -565,6 +789,115 @@ function Get-Model([string]$Url, [string]$Base, [int]$WantMB, [string]$Repo) {
     }
     Remove-Item -LiteralPath $part -Force
     Die "charsiu cannot run that file, so it was deleted rather than left in $Models"
+}
+
+# THE INT4 STEP TABLES, as charsiu-get's fetch_aclip. With MODEL.gguf.aclip
+# beside a model charsiu chooses each row's int4 step by its error under
+# calibration activations, and on the RK3588 it takes int4 weights (W4A8) at
+# all only with the table. aclip.txt is charsiu's own list of the files a
+# table is published for (scripts/charsiu-get, ACLIP_FILES), extracted when
+# the package is built, as zoo.txt is. A table that does not come down is not
+# an error: the model runs without it (int8 on the RK3588).
+#
+#   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
+$AclipUrl = if ($env:CHARSIU_ACLIP_URL) { $env:CHARSIU_ACLIP_URL.TrimEnd('/') } else { 'https://github.com/gahingwoo/charsiu/releases/download/aclip-1' }
+
+# The sha256 of each table of release aclip-1, so that a copy from anywhere
+# is that table or is not used. CHARSIU_ACLIP_URL may name several places, with
+# a space between them; they are tried in order.
+$AclipSha = @'
+gemma-3-1b-it-Q4_0.gguf.aclip|d65e0379ac72fdbd8fbc1291a8853ce89ebba6a667e8590b5994c7744d0092a2
+gemma-3-270m-it-Q8_0.gguf.aclip|2b2eacb7443bcba2b705ff54812e43049c1ece5d33aa06bb1e7a655a32c83d60
+gemma-3-4b-it-Q4_0.gguf.aclip|6858e603f12520c934ce633aa3cdf7c98b3848b025693b45fd7f9f915c7370c6
+gemma-4-E2B-it-Q4_0.gguf.aclip|4bf3e7f0ae2256ddb0d88e4f133d794570a9e9c088098e3776b5d545a323573c
+Llama-3.2-1B-Instruct-Q4_0.gguf.aclip|47cbe36f27b95d82fb74af75cbb2bd190f204497e90da78fdf68dc06f1b86509
+Llama-3.2-1B-Instruct-Q4_1.gguf.aclip|782f2a88051a69bf1dbdb9bb330ef75dd03cc3d92a1b2b1ed91f800e7fe335aa
+Llama-3.2-1B-Instruct-Q8_0.gguf.aclip|9e4bc5d7e0581609b3b27039f1604bad7d5221eff77ab9b8ce1f395b06b4a88e
+Llama-3.2-3B-Instruct-Q4_0.gguf.aclip|c58d01a18075a2f8b38cb80e3ef18dcfa169d6f07e887b0dde8403a232a85312
+Phi-3.5-mini-instruct-Q4_0.gguf.aclip|cdf3566e001b5cc3b24c2c233650f5625c3fb5bd07d1c65841b817375f2e9e0b
+Qwen2.5-1.5B-Instruct-Q4_0.gguf.aclip|aeb56f45543bb70a1858e61f56f1f27bd5752f8d7571eb4d71615287bb23baa9
+Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf.aclip|fa2dc74db0f57d0d1984161dbdd31a192659d5a26df17d1872d89b7be454075e
+Qwen3-0.6B-Q4_0.gguf.aclip|e8b77ec430a4ef9b691d86f0a123f2d4be187909a17915dd069dce403879b353
+Qwen3-0.6B-Q8_0.gguf.aclip|4b7ef7c9abcf109459ae4b971f2c05160811feee41e17ab58ca8d9fd7bedf0ee
+Qwen3-1.7B-Q4_0.gguf.aclip|1e25b1648d22ebca497b1eab4d65109da3a18e59f939e45ce0e8b9e95135dcdb
+Qwen3-1.7B-Q8_0.gguf.aclip|23787be0ef9cd08255ca787729f1e26761e3466bb936bea59652784af91a28a2
+Qwen3-4B-Instruct-2507-Q4_0.gguf.aclip|8f1a95a0225ce969df89ca251f379dde14ecd71789b37febbf3f4d946b5bb26a
+SmolLM2-1.7B-Instruct-Q4_0.gguf.aclip|80eb41c37a8b2d18d94ddfe47ab2041cf07943dde71a6adc5e6361be5485490f
+SmolLM2-135M-Instruct-Q4_0.gguf.aclip|52a055ab73d91cda06cf5a12360390e9d916836f6dee9e903d69b640bd38296a
+SmolLM2-135M-Instruct-Q8_0.gguf.aclip|fcdfcc6e26d99dc5befca693c52fd69e4bfdca24f453e658f79db5df9c9177c5
+SmolLM2-360M-Instruct-Q4_0.gguf.aclip|bfd3b69590d5bb4d71a77bf15caa4405ce757c8b4e23188ec8fb84b7c225a8dc
+SmolLM3-3B-Q4_0.gguf.aclip|094a40e829b918a837199a22cfefe23bf034fff009c00e06ba894c85c8b6d6e4
+SmolVLM-256M-Instruct-Q8_0.gguf.aclip|3cb0de69ee6eb750f710d31755eacbdfbd159b3825f52468174fd3a1821d8ef9
+SmolVLM-500M-Instruct-Q8_0.gguf.aclip|c30875b03b925f8641ade2229c76f0d559b8210404a3b52fd5108abf4198f798
+tinyllama-1.1b-chat-v1.0.Q4_0.gguf.aclip|6fd58055155b48ea6d7a1c8b43678dad1d0fbd6102c1d4f8c5661cc896eb92f1
+'@
+
+function Get-AclipSha([string]$Base) {
+    foreach ($l in $AclipSha -split "`r?`n") {
+        $c = $l.Split('|')
+        if ($c.Count -eq 2 -and $c[0] -eq "$Base.aclip") { return $c[1] }
+    }
+    return ''
+}
+
+function Test-Published([string]$Base) {
+    $list = Join-Path $Here 'aclip.txt'
+    if (-not (Test-Path -LiteralPath $list)) { return $false }
+    $names = @([IO.File]::ReadAllLines($list) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+    # by case: qwen2.5-1.5b-instruct-q4_0.gguf (Qwen's own) and
+    # Qwen2.5-1.5B-Instruct-Q4_0.gguf (the list's) are two files
+    return ($names -ccontains $Base)
+}
+
+function Get-AclipDir { return (Join-Path $CharsiuHome 'aclip') }
+
+# Before a run on the RK3576: the published table for a model that has none
+# beside it and none of its own, wherever the model file came from.
+function Get-RunTable([string]$Model) {
+    $base = [IO.Path]::GetFileName($Model)
+    if (Test-Path -LiteralPath "$Model.aclip") { return }
+    if (@(Get-ChildItem -Path (Join-Path $env:CHARSIU_ACLIP_DIR '*') -Filter "$base.*.aclip" -File -ErrorAction SilentlyContinue).Count) { return }
+    $dir = Split-Path -Parent ([IO.Path]::GetFullPath($Model))
+    if (-not (Test-Published $base) -or -not (Test-DirWritable $dir)) { return }
+    Get-Aclip $base $dir 60
+}
+
+function Get-Aclip([string]$Base, [string]$Dir = $Models, [int]$Seconds = 300) {
+    if (-not (Test-Published $Base)) { return }
+    $a = Join-Path $Dir "$Base.aclip"
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir $Base))) { return }
+    if (Test-Path -LiteralPath $a) { return }
+    $curl = Get-Curl
+    if (-not $curl) { return }
+    $part = "$a.part"
+    $want = Get-AclipSha $Base
+    $ok = $false
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    foreach ($from in @("$AclipUrl".Split(' ') | Where-Object { $_ })) {
+        for ($try = 1; $try -le 3 -and -not $ok; $try++) {
+            $left = [int]($until - [DateTime]::UtcNow).TotalSeconds
+            if ($left -lt 5) { break }
+            $rc = (Invoke-Captured $curl @('-fsSL', '--connect-timeout', '10', '--speed-limit', '1024', '--speed-time', '15', '--max-time', "$left", '-o', $part, "$($from.TrimEnd('/'))/$Base.aclip")).Code
+            if ($rc -eq 22) { break }                       # it answers, and has no such file
+            if ($rc -ne 0 -or -not (Test-Path -LiteralPath $part)) { continue }
+            $head = New-Object byte[] 8
+            $fs = [IO.File]::OpenRead($part)
+            try { $n = $fs.Read($head, 0, 8) } finally { $fs.Close() }
+            $ok = ($n -eq 8 -and [Text.Encoding]::ASCII.GetString($head) -eq 'CSACLIP2')
+            if ($ok -and $want -and (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant() -ne $want) {
+                Warn "$Base.aclip from $from is not the published step table (sha256); not used"
+                $ok = $false; break
+            }
+        }
+        if ($ok) { break }
+    }
+    if ($ok) {
+        Move-Item -LiteralPath $part -Destination $a -Force
+        Say "and its int4 step table: $a"
+    } else {
+        if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+        Warn "no int4 step table came down for $Base; charsiu tries again when the model starts"
+    }
 }
 
 function Show-Zoo {
@@ -610,6 +943,7 @@ function Invoke-Pull([string[]]$A) {
     $z = Get-Zoo | Where-Object { $_.Name -eq $arg } | Select-Object -First 1
     if ($z) {
         Get-Model "$HF/$($z.Repo)/resolve/main/$($z.File)" $z.File $z.MB $z.Repo
+        Get-Aclip $z.File
         if ($z.Mmproj) {
             Write-Output ''
             Write-Output '  and its vision tower, which is the other half of this model:'
@@ -621,12 +955,27 @@ function Invoke-Pull([string[]]$A) {
     }
     if ($arg -match '^https?://') { Get-Model $arg ([IO.Path]::GetFileName(([Uri]$arg).AbsolutePath)) 0 ''; return }
     if ($arg -match '^[^/\\]+/[^/\\]+$') {
-        if ($A.Count -ge 2) { Get-Model "$HF/$arg/resolve/main/$($A[1])" $A[1] 0 $arg; return }
+        if ($A.Count -ge 2) { Get-Model "$HF/$arg/resolve/main/$($A[1])" $A[1] 0 $arg; Get-Aclip $A[1]; return }
         Say "listing $arg"
-        try {
-            $tree = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Uri "$HF/api/models/$arg/tree/main"
-            $tree | Where-Object { $_.path -like '*.gguf' } | ForEach-Object { Write-Output "  $($_.path)" }
-        } catch { Die "could not list $arg ($($_.Exception.Message))" }
+        $choice = Get-SourceChoice
+        $ms = ($choice -eq 'modelscope')
+        if (-not $ms) {
+            try {
+                $tree = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Uri "$HF/api/models/$arg/tree/main"
+                $tree | Where-Object { $_.path -like '*.gguf' } | ForEach-Object { Write-Output "  $($_.path)" }
+            } catch {
+                # an answer, such as a 404, is an answer; ModelScope is for none
+                if ($choice -ne 'auto' -or $_.Exception.Response) { Die "could not list $arg ($($_.Exception.Message))" }
+                $ms = $true
+            }
+        }
+        if ($ms) {
+            $list = Get-ModelScopeFiles $arg
+            if ($list.Status -eq 'down') { if ($choice -eq 'auto') { Stop-NoSource } else { Die 'modelscope.cn cannot be reached' } }
+            if ($list.Status -ne 'ok') { Die "ModelScope has no repo $arg" }
+            Say 'source: ModelScope (modelscope.cn)'
+            $list.Files | Where-Object { $_.Path -like '*.gguf' } | ForEach-Object { Write-Output "  $($_.Path)" }
+        }
         Write-Output ''
         Write-Output "  charsiu pull $arg <file>   downloads, checks, and keeps it only if it runs."
         return
@@ -709,7 +1058,7 @@ function Invoke-Run([string]$Named, [string[]]$A, [switch]$Bench) {
     $run = Need-Exe 'charsiu_run'
     $threads = Get-Ini 'run' 'threads'; if (-not $threads) { $threads = '4' }
     $ctx = Get-Ini 'run' 'context'; if (-not $ctx) { $ctx = '512' }
-    Set-RunEnvironment
+    Set-RunEnvironment $model
 
     $argv = New-Object System.Collections.Generic.List[string]
     $argv.Add($model)
@@ -756,13 +1105,20 @@ function Invoke-Serve([string[]]$A) {
     if ($env:CHARSIU_MODEL) { $model = $env:CHARSIU_MODEL }
     $model = Select-Model $model
     $bin = Need-Exe 'charsiu_serve'
+    # Only a context somebody chose is passed on: charsiu_serve lowers its own
+    # default of 2048 when the model would not fit on the NPU beside it, and
+    # keeps one it is given. 2048 is what config.ini had written out until
+    # 2026-12, in every user's copy, so that value is nobody's choice; nor is
+    # [run]'s 512. The ready line says the context that came out.
     $ctx = Get-Ini 'serve' 'context'
-    if (-not $ctx) { $ctx = Get-Ini 'run' 'context' }
-    if (-not $ctx) { $ctx = '2048' }
+    if (-not $ctx) { $ctx = Get-Ini 'run' 'context'; if ($ctx -eq '512') { $ctx = '' } }
+    if ($ctx -eq '2048') { $ctx = '' }
     $threads = Get-Ini 'run' 'threads'; if (-not $threads) { $threads = '4' }
-    Set-RunEnvironment
+    Set-RunEnvironment $model
     $argv = New-Object System.Collections.Generic.List[string]
-    $argv.AddRange([string[]]@($model, '-c', $ctx, '-t', $threads))
+    $argv.Add($model)
+    if ($ctx) { $argv.AddRange([string[]]@('-c', $ctx)) }
+    $argv.AddRange([string[]]@('-t', $threads))
     # charsiu 0.3's charsiu_serve has no weight cache (--cache is charsiu_run's)
     # and wants a real port: --port 0 asks the system for a free one here
     $port = '11434'; $hostA = ''
@@ -826,6 +1182,11 @@ function Invoke-Rm([string[]]$A) {
         Remove-Item -LiteralPath $t -Force
         Write-Output "removed $t"
         if (Test-Path -LiteralPath "$t.wcache") { Remove-Item -LiteralPath "$t.wcache" -Force; Write-Output "removed $t.wcache" }
+        # its int4 step table (charsiu pull) belongs to that file and no other
+        if (Test-Path -LiteralPath "$t.aclip") { Remove-Item -LiteralPath "$t.aclip" -Force; Write-Output "removed $t.aclip" }
+        foreach ($own in @(Get-ChildItem -Path (Join-Path (Get-AclipDir) '*') -Filter "$([IO.Path]::GetFileName($t)).*.aclip" -File -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $own.FullName -Force; Write-Output "removed $($own.FullName)"
+        }
         $uc = Get-UserCachePath $t
         if (Test-Path -LiteralPath $uc) { Remove-Item -LiteralPath $uc -Force; Write-Output "removed $uc" }
     }
@@ -910,7 +1271,7 @@ function Invoke-Doctor {
         if (Get-NpuCounters) { Row $true 'counters' 'NPU performance counters (rknpu, or the MCDM engines) are there' }
         else { Row $null 'counters' 'not registered; tools\rknpu-perfcounters.ps1 registers them (charsiu ps, the desktop app)' }
     }
-    foreach ($e in 'charsiu_run', 'charsiu_serve', 'charsiu_check') {
+    foreach ($e in 'charsiu_run', 'charsiu_serve', 'charsiu_check', 'charsiu_calibrate') {
         $p = Find-Exe $e
         if (-not $p) { Row $false $e 'missing'; continue }
         $v = (Invoke-Captured $p @('--version')).Out.Trim()

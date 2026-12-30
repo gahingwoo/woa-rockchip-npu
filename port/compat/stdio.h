@@ -23,6 +23,7 @@ FILE *charsiu_compat_fopen(const char *path, const char *mode);
 #include <sys/types.h>
 long long charsiu_compat_getline(char **line, size_t *cap, FILE *f);
 #define getline(l, c, f) charsiu_compat_getline(l, c, f)
+int dprintf(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #ifndef CHARSIU_COMPAT_NO_FOPEN
 #define fopen(p, m) charsiu_compat_fopen(p, m)
 #endif

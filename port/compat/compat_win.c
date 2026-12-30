@@ -25,6 +25,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <powerbase.h>
+#include <psapi.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -143,6 +144,80 @@ __attribute__((constructor)) static void compat_binary_stdio(void)
 
 /* -------------------------------------------------------------- mmap */
 
+/*
+ * charsiu 0.4's CPU kernels (src/cpukern.c) keep their repacked weights in
+ * anonymous mappings of 64 MiB and more. Here that is VirtualAlloc; the
+ * pages are committed at once (MAP_NORESERVE has no meaning to Windows) and
+ * take memory as they are written. munmap has to know such a region from a
+ * file view, so their addresses are kept.
+ */
+#define ANON_MAX 256
+static void *anon_at[ANON_MAX];
+static SRWLOCK anon_lock = SRWLOCK_INIT;
+
+static void *anon_map(size_t len)
+{
+	void *p = VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	int i;
+
+	if (!p) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	AcquireSRWLockExclusive(&anon_lock);
+	for (i = 0; i < ANON_MAX && anon_at[i]; i++)
+		;
+	if (i < ANON_MAX)
+		anon_at[i] = p;
+	ReleaseSRWLockExclusive(&anon_lock);
+	if (i == ANON_MAX) {            /* nowhere to remember it: not mapped */
+		VirtualFree(p, 0, MEM_RELEASE);
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	return p;
+}
+
+/* 1 if addr was an anonymous mapping, which is now released */
+static int anon_unmap(void *addr)
+{
+	int i, hit = 0;
+
+	AcquireSRWLockExclusive(&anon_lock);
+	for (i = 0; i < ANON_MAX; i++)
+		if (anon_at[i] == addr && addr) {
+			anon_at[i] = NULL;
+			hit = 1;
+			break;
+		}
+	ReleaseSRWLockExclusive(&anon_lock);
+	if (hit)
+		VirtualFree(addr, 0, MEM_RELEASE);
+	return hit;
+}
+
+/*
+ * The views of files, for charsiu_compat_mem_available(): a model, its vision
+ * tower, weight caches. One too many is only not counted there.
+ */
+#define VIEW_MAX 32
+static struct { const char *at; size_t len; } views[VIEW_MAX];
+static SRWLOCK view_lock = SRWLOCK_INIT;
+
+static void view_note(void *addr, size_t len)
+{
+	int i;
+
+	AcquireSRWLockExclusive(&view_lock);
+	for (i = 0; i < VIEW_MAX && views[i].at != (len ? NULL : addr); i++)
+		;
+	if (i < VIEW_MAX) {
+		views[i].at = len ? addr : NULL;
+		views[i].len = len;
+	}
+	ReleaseSRWLockExclusive(&view_lock);
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 {
 	HANDLE fh, mh;
@@ -150,6 +225,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 	void *p;
 
 	(void)addr;
+	if ((flags & MAP_ANONYMOUS) && len)
+		return anon_map(len);
 	if (fd < 0 || len == 0) {
 		errno = EINVAL;
 		return MAP_FAILED;
@@ -177,13 +254,32 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
 		errno = ENOMEM;
 		return MAP_FAILED;
 	}
+	view_note(p, len);
 	return p;
 }
 
 int munmap(void *addr, size_t len)
 {
 	(void)len;
+	if (anon_unmap(addr))
+		return 0;
+	view_note(addr, 0);
 	return UnmapViewOfFile(addr) ? 0 : -1;
+}
+
+/* ------------------------------------------------- an idle-class thread */
+
+/*
+ * charsiu 0.4's background repack thread (src/cpukern.c, bg_main) asks for
+ * SCHED_IDLE, so that it never takes a core from a decode. Here that is the
+ * lowest thread priority; any other policy goes to winpthreads as before.
+ */
+#undef pthread_setschedparam
+int charsiu_compat_setschedparam(pthread_t t, int policy, const struct sched_param *param)
+{
+	if (policy == SCHED_IDLE && pthread_equal(t, pthread_self()))
+		return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) ? 0 : EPERM;
+	return pthread_setschedparam(t, policy, param);
 }
 
 /* ---------------------------------------------------------- affinity */
@@ -460,11 +556,87 @@ static int cpu_file(const char *path, char *buf, size_t n)
 	return rk_cpu_file(&cpus.t, path, buf, n);
 }
 
+/* ------------------------------------------------------- /proc/meminfo */
+
+/*
+ * What a program can still use without paging, as Linux's MemAvailable means
+ * it. ullAvailPhys counts free pages and the standby list, which is the file
+ * cache, but not the pages of a mapped file while they are in some process's
+ * working set, and charsiu reads the whole model through a mapping: 1 GB of
+ * clean pages that Windows takes back when it needs them would look used.
+ *
+ * So the pages of our own file views that are in our working set are added.
+ * Only those: a page Windows took out of it is on the standby list and in
+ * ullAvailPhys already, and private memory, the NPU's buffers and shared
+ * sections that are no file do not give way. Every 16th page is asked about.
+ * test/memavail.c checks all of it on Windows.
+ */
+#define VIEW_STEP 16
+
+static unsigned long long views_resident(void)
+{
+	PSAPI_WORKING_SET_EX_INFORMATION w[512];
+	unsigned long long pages = 0;
+	int i;
+
+	AcquireSRWLockShared(&view_lock);
+	for (i = 0; i < VIEW_MAX; i++) {
+		size_t at = 0;
+
+		while (views[i].at && at < views[i].len) {
+			int n = 0, k;
+
+			for (; n < 512 && at < views[i].len; n++, at += VIEW_STEP * 4096)
+				w[n].VirtualAddress = (void *)(views[i].at + at);
+			if (!K32QueryWorkingSetEx(GetCurrentProcess(), w, (DWORD)(n * sizeof(w[0]))))
+				break;
+			for (k = 0; k < n; k++)
+				pages += w[k].VirtualAttributes.Valid && w[k].VirtualAttributes.Shared;
+		}
+	}
+	ReleaseSRWLockShared(&view_lock);
+	return pages * VIEW_STEP * 4096;
+}
+
+unsigned long long charsiu_compat_mem_available(void)
+{
+	MEMORYSTATUSEX ms;
+	unsigned long long mapped = views_resident();
+
+	ms.dwLength = sizeof(ms);
+	if (!GlobalMemoryStatusEx(&ms))
+		return 0;
+	return ms.ullAvailPhys + mapped < ms.ullTotalPhys ? ms.ullAvailPhys + mapped : ms.ullTotalPhys;
+}
+
+/*
+ * charsiu decides from this file what fits (src/membudget.c): whether its own
+ * copy of the weights is given back once they are in NPU memory, how many
+ * layers go to the NPU, when to stop. Without the file it keeps everything,
+ * and Qwen2.5-1.5B Q4_0 used up a TaishanPi 3M's 4 GB (2026-12-25).
+ * CHARSIU_MEM_BUDGET=0 turns the plan off, as on Linux.
+ */
+static int meminfo_file(const char *path, char *buf, size_t n)
+{
+	MEMORYSTATUSEX ms;
+
+	if (strcmp(path, "/proc/meminfo"))
+		return 0;
+	ms.dwLength = sizeof(ms);
+	if (!GlobalMemoryStatusEx(&ms))
+		return 0;
+	snprintf(buf, n, "MemTotal:       %llu kB\nMemAvailable:   %llu kB\n",
+		 (unsigned long long)ms.ullTotalPhys >> 10, charsiu_compat_mem_available() >> 10);
+	return 1;
+}
+
 FILE *charsiu_compat_fopen(const char *path, const char *mode)
 {
-	char buf[64];
+	char buf[128];
 	int r = cpu_file(path, buf, sizeof(buf));
 
+	if (r < 0 && meminfo_file(path, buf, sizeof(buf)))
+		return text_file(buf);
 	if (r < 0)
 		return fopen(path, mode);
 	if (!r || !buf[0]) {
@@ -1075,4 +1247,72 @@ int charsiu_compat_shutdown(int fd, int how)
 		return -1;
 	}
 	return 0;
+}
+
+/* ------------------------- charsiu_calibrate: flock, dprintf, rename, peak */
+
+#include <sys/file.h>
+
+/* the lock goes with the descriptor, as on Linux */
+int flock(int fd, int op)
+{
+	HANDLE h = (HANDLE)_get_osfhandle(fd);
+	OVERLAPPED o;
+
+	memset(&o, 0, sizeof(o));
+	if (h == INVALID_HANDLE_VALUE) {
+		errno = EBADF;
+		return -1;
+	}
+	if (op & LOCK_UN)
+		return UnlockFileEx(h, 0, 1, 0, &o) ? 0 : -1;
+	if (LockFileEx(h, (op & LOCK_EX ? LOCKFILE_EXCLUSIVE_LOCK : 0) |
+			  (op & LOCK_NB ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, 1, 0, &o))
+		return 0;
+	errno = EWOULDBLOCK;
+	return -1;
+}
+
+int dprintf(int fd, const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return n;
+	if (n > (int)sizeof(buf) - 1)
+		n = (int)sizeof(buf) - 1;
+	return _write(fd, buf, (unsigned)n);
+}
+
+/* rename(2): the target may exist */
+int charsiu_compat_replace(const char *from, const char *to)
+{
+	if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING))
+		return 0;
+	errno = EACCES;
+	return -1;
+}
+
+/* CALIBRATE_PEAK=FILE: what a pass of the calibrator held at most,
+ * a line a pass; int4_prepare.c's numbers come from it */
+void charsiu_compat_peak_memory(const char *model, int pass)
+{
+	const char *out = getenv("CALIBRATE_PEAK");
+	PROCESS_MEMORY_COUNTERS pc;
+	FILE *f;
+
+	if (!out || !*out || !K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof(pc)))
+		return;
+	f = fopen(out, "ab");
+	if (!f)
+		return;
+	fprintf(f, "pass %d: commit %llu MB, working set %llu MB at most (%s)\n", pass,
+		(unsigned long long)pc.PeakPagefileUsage >> 20,
+		(unsigned long long)pc.PeakWorkingSetSize >> 20, model);
+	fclose(f);
 }

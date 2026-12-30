@@ -23,6 +23,14 @@ What CI checks, and how a board run is done.
   (WDK, test-signed): the `charsiu-m7-arm64`, `rknpu-m7-arm64`,
   `charsiu-windows-arm64` and `rknpu-windows-arm64` artifacts.
 - The `charsiu` front door and installer under pwsh on Linux.
+- `make -C port int4-check` on Linux: which of table, int8 and CPU a model on
+  an RK3576 gets, and what is said (`port/int4_prepare.c`).
+- `port/test/calibrate.ps1` with the package on Windows on Arm:
+  `charsiu_calibrate.exe` makes the step table the same charsiu makes on
+  Linux, byte for byte, the front door makes one by itself and answers with it
+  as with the Linux one, and stopping charsiu stops the calibration. Run the workflow by hand
+  with `calibrate_url` for another model's time and memory.
+- `win/test/package.sh`: every file `charsiu.ps1` uses is in the package.
 - Performance counters: `tools/perfcheck` checks `rknpu.man` against the
   driver's structures; the Windows job checks the names are linked into
   `rknpu.sys`.
