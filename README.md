@@ -14,10 +14,11 @@ ROCK 4D (RK3576).
 | NPU graph in Task Manager | no | yes, Windows 11 24H2 and later |
 | Copilot, DirectML, Windows ML, WebNN in browsers | no | no |
 
-![Device Manager with Neural processors, Rockchip RK3576 NPU working properly; an NPU Chat console running Llama-3.2-1B on the NPU; a monitor widget](docs/imgs/tspi3m-2026-11-24-npu-chat.webp)
+![Task Manager's NPU page for the Rockchip RK3588 NPU (MCDM) with the graphs of its three cores, all busy; next to it Charsiu Desktop answers a question](docs/imgs/tspi4m-2026-12-30-npu-mcdm.png)
 
-*TaishanPi 3M, 2026-11-24: the NPU under "Neural processors", a chat with
-Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
+*TaishanPi 4M (RK3588), Windows 11 26H2: Llama 3.2 1B answers in Charsiu
+Desktop, and Task Manager shows the load of the three NPU cores. Taken on
+2026-12-30 with a development build of charsiu.*
 
 On the RK3588 the driver is an **MCDM** driver (Microsoft Compute Driver Model),
 the kind Windows expects for an NPU: Windows lists the NPU as a compute device
