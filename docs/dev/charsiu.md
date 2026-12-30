@@ -116,7 +116,7 @@ Each says what it does on stderr. `[npu] aclip_selfcal = no` leaves out 3,
 runs int4 without a table. On the RK3576 `charsiu.ps1` sets
 `CHARSIU_NPU_INT8_LAYERS=none`, so every layer is int4;
 `[npu] accurate = yes` (or `CHARSIU_ACCURATE=1`) leaves charsiu's own choice of
-int8 layers. `charsiu_calibrate.exe` is charsiu's own program
+int8 layers, and so do the models in `$NeedsAccurate`, unless it is `no`. `charsiu_calibrate.exe` is charsiu's own program
 (`port/win/calibrate_win.c` starts its two passes, which are forked children
 on Linux). It ends with charsiu, however charsiu ends. On the RK3588 a model
 without a published table runs int8. There `charsiu.ps1` also sets

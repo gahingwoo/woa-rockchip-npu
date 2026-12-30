@@ -66,6 +66,17 @@ show 3576 '[npu]\naccurate = yes\n' listed.gguf CHARSIU_ACCURATE=0; has CHARSIU_
 show 3576 '' listed.gguf CHARSIU_NPU_INT8_LAYERS=0-1; hasnt CHARSIU_NPU_INT8_LAYERS=none "a caller's own layers"
 show 3588 '' listed.gguf; hasnt CHARSIU_NPU_INT8_LAYERS "an RK3588"
 echo "ok  RK3576: all 4-bit, accurate = yes, the caller's own"
+# the models charsiu's chat check fails at all 4-bit keep the 8-bit layers, and the user wins both ways
+for f in gemma-3-1b-it-Q4_0 Qwen3-0.6B-Q8_0 smollm2-1.7b-instruct-q4_0; do
+	: > "$T/home/models/$f.gguf"
+	show 3576 '' $f.gguf; hasnt CHARSIU_NPU_INT8_LAYERS "$f"; has CHARSIU_NPU_W4V=1 "$f"
+	show 3576 '[npu]\naccurate = no\n' $f.gguf; has CHARSIU_NPU_INT8_LAYERS=none "$f, accurate = no"
+	show 3576 '' $f.gguf CHARSIU_ACCURATE=0; has CHARSIU_NPU_INT8_LAYERS=none "$f, CHARSIU_ACCURATE=0"
+	show 3576 '[npu]\naccurate = no\n' $f.gguf CHARSIU_ACCURATE=1; hasnt CHARSIU_NPU_INT8_LAYERS "$f, CHARSIU_ACCURATE=1 over the config"
+done
+f=Llama-3.2-1B-Instruct-Q4_0; : > "$T/home/models/$f.gguf"
+show 3576 '' $f.gguf; has CHARSIU_NPU_INT8_LAYERS=none "$f"
+echo "ok  RK3576: the models that need the 8-bit layers, and one that does not"
 # Windows has no HOME, or one without .cache: charsiu needs a folder to remember a model's checksum in
 show 3576 '' listed.gguf XDG_CACHE_HOME=; has "XDG_CACHE_HOME=$T/home/cache" "whatever HOME is"; [ -d "$T/home/cache/charsiu" ] || fail "no folder for the checksums"
 show 3576 '' listed.gguf XDG_CACHE_HOME=/tmp/mine; has XDG_CACHE_HOME=/tmp/mine "a caller's own XDG_CACHE_HOME"

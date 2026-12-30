@@ -337,6 +337,23 @@ function Set-EnvDefault([string]$Name, [string]$Value) {
     Set-Item -Path "Env:$Name" -Value $Value
 }
 
+# RK3576: the models that keep charsiu's 8-bit layers unless the user says
+# otherwise: charsiu's chat check (tests/chat_quality.sh, 30 replies) fails
+# them with every layer at 4 bits and passes them with its mix. Better answers
+# are worth about 10 % of the speed. Good replies at 4 bits and with the mix
+# (docs/rk3576-notes.md there), and tokens a second on a TaishanPi 3M with
+# charsiu c42e2f3, the one before, and with the mix:
+#   gemma-3-1b    26 -> 28   14.9 -> 16.8
+#   Qwen3-0.6B    26 -> 30   25.5 -> 23.1
+#   SmolLM2-1.7B  26 -> 28   11.9 -> 10.9
+# By file name: the check ran on these files, and charsiu's mix for Qwen3-0.6B
+# is for this one only.
+$NeedsAccurate = @(
+    'gemma-3-1b-it-Q4_0.gguf'
+    'Qwen3-0.6B-Q8_0.gguf'
+    'SmolLM2-1.7B-Instruct-Q4_0.gguf'
+)
+
 function Set-RunEnvironment([string]$Model = '') {
     # Where charsiu remembers the checksum of a model that has a step table. It
     # looks in XDG_CACHE_HOME, or in .cache under HOME; Windows has neither, or
@@ -382,14 +399,14 @@ function Set-RunEnvironment([string]$Model = '') {
                 # int4 needs the model's step table: the published one, if
                 # there is one, before charsiu makes its own in minutes
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
-                # Every layer at 4 bits, unless [npu] accurate = yes: then
-                # charsiu keeps the layers it chooses for the model at 8 bits.
-                # That costs 5 to 11 % of the speed, and memory. Charsiu
-                # Desktop asks through CHARSIU_ACCURATE. "none", because
-                # PowerShell cannot pass an empty value on.
+                # Every layer at 4 bits, or some at 8 bits where charsiu has a
+                # choice for the model: more accurate, slower, more memory.
+                # [npu] accurate = yes or no decides, and CHARSIU_ACCURATE from
+                # Charsiu Desktop before it; without either, $NeedsAccurate.
+                # "none", because PowerShell cannot pass an empty value on.
                 $acc = $env:CHARSIU_ACCURATE; if (-not $acc) { $acc = "$(Get-Ini 'npu' 'accurate')" }
-                if (-not (Test-Yes $acc)) { Set-EnvDefault CHARSIU_NPU_INT8_LAYERS none }
-                elseif ($env:CHARSIU_NPU_W4V -eq '1') { Say 'rk3576: more accurate and slower, with some layers at 8 bits where charsiu has a choice for the model' }
+                $mix = if ($acc) { Test-Yes $acc } else { $Model -and $NeedsAccurate -contains [IO.Path]::GetFileName($Model) }
+                if (-not $mix) { Set-EnvDefault CHARSIU_NPU_INT8_LAYERS none }
             }
         } else {
             # ALL THREE CORES, as charsiu-runner sets on Linux. charsiu's own
