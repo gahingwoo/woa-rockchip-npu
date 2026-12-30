@@ -689,9 +689,20 @@ static unsigned long long views_resident(void)
 
 unsigned long long charsiu_compat_mem_available(void)
 {
+	/* charsiu asks before every tensor it hands to the NPU, 197 times for
+	 * Qwen3-0.6B, and a walk over the mapped files is 7 ms on a TaishanPi
+	 * 3M: 1.5 s in front of the first answer. The walk is kept for a
+	 * quarter of a second; what Windows has free is read every time. */
+	static volatile LONG64 walked, resident;
+	LONG64 now = (LONG64)GetTickCount64() + 1, last = walked;
 	MEMORYSTATUSEX ms;
-	unsigned long long mapped = views_resident();
+	unsigned long long mapped;
 
+	if (!last || now - last > 250) {
+		InterlockedExchange64(&resident, (LONG64)views_resident());
+		InterlockedExchange64(&walked, now);
+	}
+	mapped = (unsigned long long)resident;
 	ms.dwLength = sizeof(ms);
 	if (!GlobalMemoryStatusEx(&ms))
 		return 0;

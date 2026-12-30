@@ -59,4 +59,8 @@ echo "ok  weights = int8, answer_on = cpu, a wrong value"
 show 3588 '' listed.gguf CHARSIU_NPU3588_CORES=1; hasnt CHARSIU_NPU3588_CORES=3 "a caller's own core count"
 show 3576 '[npu]\nanswer_on = cpu\n' listed.gguf; hasnt CHARSIU_NPU3588 "an RK3576"; hasnt CHARSIU_WIN_OWN_CORE "an RK3576"
 echo "ok  a caller's own value, and nothing of this on an RK3576"
+# Windows has no HOME: charsiu needs a folder to remember a model's checksum in
+show 3576 '' listed.gguf HOME= XDG_CACHE_HOME=; has "XDG_CACHE_HOME=$T/home/cache" "no HOME"; [ -d "$T/home/cache/charsiu" ] || fail "no folder for the checksums"
+show 3576 '' listed.gguf HOME= XDG_CACHE_HOME=/tmp/mine; has XDG_CACHE_HOME=/tmp/mine "a caller's own XDG_CACHE_HOME"
+echo "ok  a folder for the checksums"
 echo "RK3588 PASS"

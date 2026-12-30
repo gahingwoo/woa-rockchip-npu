@@ -275,7 +275,15 @@ function Test-Admin {
 # What PnP says about ACPI\RKCP3576: absent (the firmware does not publish it:
 # "NPU (experimental)" is off in setup), present with a problem (no driver, or
 # the driver failed), or started.
-function Get-NpuDevice {
+# Asked once a start: the device list takes Windows a second, and the list of
+# signed drivers, which only doctor and config show, five.
+$script:NpuDevice = $null
+function Get-NpuDevice([switch]$WithDriver) {
+    if ($script:NpuDevice -and ($script:NpuDevice.Driver -or -not $WithDriver)) { return $script:NpuDevice }
+    $script:NpuDevice = Read-NpuDevice $WithDriver
+    return $script:NpuDevice
+}
+function Read-NpuDevice([bool]$WithDriver) {
     $r = [pscustomobject]@{ Present = $false; Started = $false; Problem = 0; Status = ''; Driver = ''; UserAccess = $false; Iommu = $true; Known = $false; Id = ''; Sddl = ''; Mcdm = $false }
     try {
         $d = Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1
@@ -290,7 +298,8 @@ function Get-NpuDevice {
     $r.Started = ($r.Problem -eq 0 -and $d.Status -eq 'OK')
     $r.Status = $d.Status
     try {
-        $s = Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1
+        $s = $null
+        if ($WithDriver) { $s = Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { ($_.DeviceID -like 'ACPI\RKCP3576\*' -or $_.DeviceID -like 'ACPI\RKCP3588\*') } -ErrorAction Stop | Select-Object -First 1 }
         if ($s) { $r.Driver = "$($s.DriverVersion)  $($s.InfName)" }
         # rknpumcdm (the RK3588's MCDM driver): any user may open it, through D3DKMT
         try { if ((Get-PnpDeviceProperty -InstanceId $r.Id -KeyName 'DEVPKEY_Device_Service' -ErrorAction Stop).Data -eq 'rknpumcdm') { $r.Mcdm = $true } } catch { }
@@ -329,6 +338,13 @@ function Set-EnvDefault([string]$Name, [string]$Value) {
 }
 
 function Set-RunEnvironment([string]$Model = '') {
+    # Where charsiu remembers the checksum of a model that has a step table. It
+    # looks for XDG_CACHE_HOME or HOME, and Windows has neither: it then read
+    # the whole file at every start, 18 s for 800 MB from an eMMC.
+    if (-not $env:XDG_CACHE_HOME -and -not $env:HOME) {
+        $sums = Join-Path $CharsiuHome 'cache'
+        try { New-Item -ItemType Directory -Force -Path (Join-Path $sums 'charsiu') | Out-Null; $env:XDG_CACHE_HOME = $sums } catch { }
+    }
     $npu = Get-Ini 'npu' 'enable'; if (-not $npu) { $npu = 'yes' }
     $ks = Get-Ini 'npu' 'kslice'; if (-not $ks) { $ks = '1024' }
     $mx = Get-Ini 'npu' 'maxn'; if (-not $mx) { $mx = '262144' }
@@ -1102,7 +1118,7 @@ function Invoke-Run([string]$Named, [string[]]$A, [switch]$Bench) {
     if ($interactive) { $argv.Add('-i') }
     if ($A.Count) { $argv.AddRange([string[]]$A) }
     if ($show) {
-        $envs = Get-ChildItem Env: | Where-Object { $_.Name -like 'CHARSIU_*' -and $script:Inherited -notcontains $_.Name } |
+        $envs = Get-ChildItem Env: | Where-Object { ($_.Name -like 'CHARSIU_*' -or $_.Name -eq 'XDG_CACHE_HOME') -and $script:Inherited -notcontains $_.Name } |
                 ForEach-Object { "$($_.Name)=$($_.Value)" }
         Write-Output ("env " + ($envs -join ' ') + " ``")
         Write-Output ("  " + (Quote-Arg $run) + ' ' + (($argv | ForEach-Object { Quote-Arg $_ }) -join ' '))
@@ -1238,7 +1254,7 @@ function Invoke-Ps {
     foreach ($x in $p) { Write-Output ('{0,-8} {1,-14} {2} MB' -f $x.Id, $x.ProcessName, [int]($x.WorkingSet64 / 1MB)) }
     if ($p.Count -eq 0) { Write-Output '(nothing running)' }
     Write-Output ''
-    $d = Get-NpuDevice
+    $d = Get-NpuDevice -WithDriver
     if (-not $d.Present) { Write-Output '  npu              not present (firmware setup: NPU (experimental))' }
     elseif ($d.Started) { Write-Output "  npu              started   $($d.Driver)" }
     else { Write-Output "  npu              problem $($d.Problem)" }
@@ -1272,7 +1288,7 @@ function Invoke-Doctor {
     # PROCESSOR_ARCHITEW6432 there (charsiu-install.ps1 does the same)
     if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
     Row ($arch -eq 'ARM64') 'machine' "$arch, Windows $($os.Major).$($os.Minor).$($os.Build)"
-    $d = Get-NpuDevice
+    $d = Get-NpuDevice -WithDriver
     if (-not $d.Present) { Row $false 'npu device' 'ACPI\RKCP3576 / RKCP3588 is not there: enable "NPU (experimental)" in the firmware setup' }
     elseif (-not $d.Started) { Row $false 'npu driver' "problem code $($d.Problem): charsiu-install.ps1 -Driver stages rknpu.sys (then restart)" }
     else { Row $true 'npu driver' "started, $($d.Driver)" }
