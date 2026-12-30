@@ -1282,6 +1282,9 @@ NmRender(
     NTSTATUS status;
     LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart, t1;
     int why;
+    /* the job's bytes: the whole command buffer, or this node's part of a round */
+    const UCHAR *cmd = (const UCHAR *)Arg->pCommand;
+    ULONG cmdLen = Arg->CommandLength;
 
     if (Arg->pDmaBuffer == NULL || Arg->DmaSize < sizeof(ULONG))
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
@@ -1298,16 +1301,56 @@ NmRender(
         return STATUS_INVALID_PARAMETER;
     q = &a->Node[ctx->Node];
 
+    /*
+     * A round (rknpu_mcdm.h): one command buffer with a job for each of
+     * several cores, which dxgkrnl hands to every context it was broadcast
+     * to. This context takes the job of its node; a round with none for it
+     * is an empty render. The header is read once, into the driver's own
+     * memory, and the job found is then copied and checked as any job is.
+     * With Rounds 0 the buffer is not looked at here and fails the job's
+     * check below, as it does in a driver without rounds.
+     */
+    if (a->Rounds) {
+        rknpu_mcdm_round rnd;
+        ULONG have = cmdLen < sizeof(rnd) ? cmdLen : (ULONG)sizeof(rnd);
+        unsigned int off = 0, sub = 0;
+        int found;
+
+        RtlZeroMemory(&rnd, sizeof(rnd));
+        __try {
+            RtlCopyMemory(&rnd, cmd, have);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            InterlockedIncrement(&q->Refused);
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        found = rknpu_mcdm_round_find(&rnd, have, cmdLen, ctx->Node, &off, &sub);
+        if (found == RKNPU_MCDM_ROUND_BAD) {
+            InterlockedIncrement(&q->Refused);
+            NmLog(a, L"RenderRefusedRound", rnd.count);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (found == RKNPU_MCDM_ROUND_OTHER) {
+            InterlockedIncrement(&q->EmptyRenders);
+            NmMarkDmaBuffer(Arg);
+            return STATUS_SUCCESS;
+        }
+        if (found == RKNPU_MCDM_ROUND_FOUND) {
+            cmd += off;
+            cmdLen = sub;
+            InterlockedIncrement(&a->RoundJobs);
+        }
+    }
+
     /* pCommand is the caller's buffer, mapped in its process */
-    len = Arg->CommandLength < sizeof(job) ? Arg->CommandLength : (ULONG)sizeof(job);
+    len = cmdLen < sizeof(job) ? cmdLen : (ULONG)sizeof(job);
     RtlZeroMemory(&job, sizeof(job));
     __try {
-        RtlCopyMemory(&job, Arg->pCommand, len);
+        RtlCopyMemory(&job, cmd, len);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         InterlockedIncrement(&q->Refused);
         return STATUS_INVALID_USER_BUFFER;
     }
-    why = rknpu_mcdm_job_check(&job, Arg->CommandLength, ctx->Node, NM_CORE_NODES, NM_SLOT_BYTES);
+    why = rknpu_mcdm_job_check(&job, cmdLen, ctx->Node, NM_CORE_NODES, NM_SLOT_BYTES);
     if (why != RKNPU_MCDM_JOB_OK) {
         InterlockedIncrement(&q->Refused);
         NmLog(a, L"RenderRefused", (ULONG)why);
@@ -1316,13 +1359,13 @@ NmRender(
     sync.cleans = sync.invals = 0;
     if (job.flags & RKNPU_MCDM_JOB_SYNC) {
         /* the list follows the job's tasks; read once, checked as copied */
-        ULONG at = rknpu_mcdm_job_bytes(job.task_count), have = Arg->CommandLength - at;
+        ULONG at = rknpu_mcdm_job_bytes(job.task_count), have = cmdLen - at;
 
         if (have > sizeof(sync))
             have = (ULONG)sizeof(sync);
         RtlZeroMemory(&sync, sizeof(sync));
         __try {
-            RtlCopyMemory(&sync, (const UCHAR *)Arg->pCommand + at, have);
+            RtlCopyMemory(&sync, cmd + at, have);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             InterlockedIncrement(&q->Refused);
             return STATUS_INVALID_USER_BUFFER;
@@ -2405,7 +2448,7 @@ NmMcdmInfo(
     RtlZeroMemory(Info, sizeof(*Info));
     Info->version = RKNPU_MCDM_VERSION;
     Info->caps = ((A->Npu.Mmu.On && !A->Npu.Soc->Rules->shared_cbuf) ? RKNPU_MCDM_CAP_RENDER : 0) |
-                 RKNPU_MCDM_CAP_TDR;
+                 RKNPU_MCDM_CAP_TDR | (A->Rounds ? RKNPU_MCDM_CAP_ROUND : 0);
     Info->cores = NM_CORE_NODES;
     Info->paging_node = NM_NODE_PAGING;
     Info->job_size = (unsigned int)sizeof(rknpu_mcdm_job);

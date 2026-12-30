@@ -66,7 +66,8 @@ WIN_EXE := $(B)/win/charsiu_run.exe $(B)/win/charsiu_matmul.exe $(B)/win/npu_gem
            $(B)/win/charsiu_serve.exe $(B)/win/charsiu_check.exe $(B)/win/charsiu_ppl.exe \
            $(B)/win/charsiu_calibrate.exe $(B)/win/memavail.exe \
            $(B)/win/rk3588_gemm_test.exe $(B)/win/rk3588_gemm_bench.exe $(B)/win/npumcdmtest.exe \
-           $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe
+           $(B)/win/npu_cache_test.exe $(B)/win/npu_cut_test.exe \
+           $(B)/win/charsiu_membw.exe
 
 all: win
 
@@ -141,6 +142,11 @@ $(B)/win/rk3588_gemm_test.exe: $(CHARSIU)/tools/rk3588_gemm_test.c $(CHARSIU)/sr
 
 $(B)/win/rk3588_gemm_bench.exe: $(CHARSIU)/tools/rk3588_gemm_bench.c $(CHARSIU)/src/job_rk3588.c \
                                 $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
+	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
+
+# what the CPU reads from DRAM, the number the NPU's weight rate is held against
+$(B)/win/charsiu_membw.exe: $(CHARSIU)/tools/charsiu_membw.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c \
+                            $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # MCDM (docs/mcdm.md): the rknpumcdm adapter as D3DKMT and DXCore see it, one

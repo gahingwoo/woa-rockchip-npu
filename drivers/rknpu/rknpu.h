@@ -297,6 +297,7 @@ typedef struct _CORE_STATE {
     volatile LONG   MmuFaults;
     volatile LONG   MmuEnables;
     volatile LONG   CbufWaits;      /* SUBMITs that waited for the other core's same-window job */
+    volatile LONG   WaitsSpun;      /* WAITs that saw the job end in their spin (WaitSpinUs) */
 
     /* performance counters (perf.c) */
     CORE_PERF       Perf;
@@ -391,6 +392,10 @@ typedef struct _DEVICE_CONTEXT {
     ULONG           MmuCheck;       /* Device Parameters\NpuMmuCheck, a test: 1 reads the IOMMU for every job */
     ULONG           TaskGapUs;      /* Device Parameters\NpuTaskGapUs, a test: wait before a task starts */
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
+#define RKNPU_WAIT_SPIN_MAX_US  1000u
+    ULONG           WaitSpinUs;     /* Device Parameters\WaitSpinUs: a WAIT looks for its job's end this
+                                     * long before it sleeps (m3.c NpuJobSpin); 0, the default, is off;
+                                     * at most RKNPU_WAIT_SPIN_MAX_US */
 
     NPU_CLK         Clk;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;

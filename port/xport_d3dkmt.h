@@ -342,6 +342,77 @@ static inline unsigned int rkx_mcdm_sync_put(rknpu_mcdm_job *job, unsigned int l
 }
 
 /*
+ * CHARSIU_MCDM_ROUND=1 (off by default): the jobs of a round, one a core,
+ * are held back and go out in ONE D3DKMTRender, broadcast to the other
+ * cores' contexts (rknpu_mcdm.h, rknpu_mcdm_round). On only when the driver
+ * says RKNPU_MCDM_CAP_ROUND.
+ */
+static inline int rkx_mcdm_round_of(const char *v, unsigned int caps)
+{
+    return v && *v && strcmp(v, "0") != 0 && (caps & RKNPU_MCDM_CAP_ROUND) != 0;
+}
+
+#define RKX_ROUND_BLOB  (sizeof(rknpu_mcdm_job) + sizeof(rknpu_mcdm_sync_list))
+
+struct rkx_round_job {
+    unsigned int core, len, slot;
+    unsigned long long seq;
+    union {
+        rknpu_mcdm_job job;             /* and its sync list behind the tasks */
+        unsigned char b[RKX_ROUND_BLOB];
+        unsigned long long align;
+    } u;
+};
+
+struct rkx_round {
+    unsigned int n;                     /* held jobs, each for another core */
+    struct rkx_round_job j[RKNPU_NUM_CORES];
+};
+
+static inline int rkx_round_has(const struct rkx_round *r, unsigned int core)
+{
+    unsigned int i;
+
+    for (i = 0; i < r->n; i++)
+        if (r->j[i].core == core)
+            return 1;
+    return 0;
+}
+
+/* The next free place for a job, or NULL when every place is taken. */
+static inline struct rkx_round_job *rkx_round_next(struct rkx_round *r)
+{
+    return r->n < RKNPU_NUM_CORES ? &r->j[r->n] : NULL;
+}
+
+/* The held jobs as one command buffer of at most `size` bytes: its length,
+ * or 0 when there is nothing held or it does not fit. Job 0's core owns the
+ * buffer; the others are the contexts to broadcast to, in order. */
+static inline unsigned int rkx_round_pack(const struct rkx_round *r, void *cmd, unsigned int size)
+{
+    rknpu_mcdm_round h;
+    unsigned int i, at = (unsigned int)sizeof(h);
+
+    if (r->n == 0 || r->n > RKNPU_MCDM_ROUND_MAX)
+        return 0;
+    memset(&h, 0, sizeof(h));
+    h.magic = RKNPU_MCDM_ROUND_MAGIC;
+    h.version = RKNPU_MCDM_VERSION;
+    h.count = r->n;
+    for (i = 0; i < r->n; i++) {
+        if (r->j[i].len == 0 || r->j[i].len > RKX_ROUND_BLOB || at > size || r->j[i].len > size - at)
+            return 0;
+        h.job[i].core = r->j[i].core;
+        h.job[i].offset = at;
+        h.job[i].length = r->j[i].len;
+        memcpy((unsigned char *)cmd + at, r->j[i].u.b, r->j[i].len);
+        at += (r->j[i].len + 7u) & ~7u;
+    }
+    memcpy(cmd, &h, sizeof(h));
+    return at > size ? size : at;
+}
+
+/*
  * PREP_BO of a cached buffer: 1 if the CPU's caches hold nothing older than
  * the NPU's last write to it. True when the device's newest job invalidated
  * it when it ended and is known to have ended well (done_seq); any other

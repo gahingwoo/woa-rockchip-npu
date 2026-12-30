@@ -133,6 +133,82 @@ static void test_job(void)
 
 /* ---- the status record and the WAIT ------------------------------------- */
 
+/* A round of three cores' jobs in one command buffer: every node finds its
+ * own job, which passes the job's check where it lies; a node with none
+ * renders nothing; a plain job is not a round; a malformed header is refused. */
+static void test_round(void)
+{
+    union { rknpu_mcdm_round r; unsigned char b[4096]; unsigned long long align; } u;
+    rknpu_mcdm_round r, bad;
+    rknpu_submit_in s;
+    rknpu_mcdm_job j;
+    unsigned core, at = sizeof(r), off = 0, sub = 0, len;
+
+    memset(&u, 0, sizeof(u));
+    memset(&r, 0, sizeof(r));
+    r.magic = RKNPU_MCDM_ROUND_MAGIC;
+    r.version = RKNPU_MCDM_VERSION;
+    r.count = 3;
+    for (core = 0; core < 3; core++) {
+        submit_of(&s, core, 1 + core);
+        len = rkx_mcdm_pack(&j, &s, 500 + core, 0x00200040u + core * 64u);
+        r.job[core].core = core;
+        r.job[core].offset = at;
+        r.job[core].length = len;
+        memcpy(u.b + at, &j, len);
+        at += (len + 7u) & ~7u;
+    }
+    memcpy(u.b, &r, sizeof(r));
+    for (core = 0; core < 3; core++) {
+        CHECK(rknpu_mcdm_round_find(&u.r, sizeof(r), at, core, &off, &sub) == RKNPU_MCDM_ROUND_FOUND);
+        CHECK(off == r.job[core].offset && sub == rknpu_mcdm_job_bytes(1 + core));
+        memcpy(&j, u.b + off, sub);
+        CHECK(rknpu_mcdm_job_check(&j, sub, core, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_OK);
+        CHECK(j.seq == 500 + core && j.core == core && j.task_count == 1 + core);
+        /* and not as another node's */
+        CHECK(rknpu_mcdm_job_check(&j, sub, (core + 1) % 3, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_NODE);
+    }
+    CHECK(rknpu_mcdm_round_find(&u.r, sizeof(r), at, 3, &off, &sub) == RKNPU_MCDM_ROUND_OTHER);
+
+    /* a plain job is not a round, whatever follows its magic */
+    submit_of(&s, 1, 2);
+    len = rkx_mcdm_pack(&j, &s, 9, 0x00200000u);
+    memset(&bad, 0, sizeof(bad));
+    memcpy(&bad, &j, len < sizeof(bad) ? len : sizeof(bad));
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), len, 1, &off, &sub) == RKNPU_MCDM_ROUND_NONE);
+    CHECK(rknpu_mcdm_round_find(&r, 2, at, 0, &off, &sub) == RKNPU_MCDM_ROUND_NONE);
+
+    /* each malformed header */
+    CHECK(rknpu_mcdm_round_find(&r, sizeof(r) - 4, at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    CHECK(rknpu_mcdm_round_find(&r, sizeof(r), sizeof(r) - 8, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.version++;
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.reserved = 1;
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.count = 0;
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.count = RKNPU_MCDM_ROUND_MAX + 1;
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[1].core = 0;                       /* a core twice */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[0].offset = sizeof(r) - 8;         /* inside the header */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[1].offset = r.job[0].offset;       /* over the job before */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[2].offset += 4;                    /* not a multiple of 8 */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[2].length = at;                    /* past the end */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[2].offset = 0xFFFFFFF8u; bad.job[2].length = 64;      /* wraps */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[2].length = 8;                     /* shorter than any job */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[0].reserved = 1;
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+    bad = r; bad.job[3].length = 40;                    /* an entry past count */
+    CHECK(rknpu_mcdm_round_find(&bad, sizeof(bad), at, 0, &off, &sub) == RKNPU_MCDM_ROUND_BAD);
+}
+
 static void test_status(void)
 {
     rknpu_mcdm_status st;
@@ -665,6 +741,230 @@ static unsigned int fq_reset(nmq_node *q, struct fake_core *c, const nmq_ops *op
     fq_notes(v, n, count);
     v->completed = q->LastCompleted;    /* dxgkrnl takes the returned fence as done or aborted */
     return fence;
+}
+
+/*
+ * A round through three cores' queues. One D3DKMTRender carries a job for
+ * each core; dxgkrnl renders it on the owning context and on every context
+ * it was broadcast to, so each core's queue gets a submission with a fence
+ * of its own, as with three renders. The transport's packing
+ * (rkx_round_pack) and the driver's choice (rknpu_mcdm_round_find, then the
+ * job's own check) are the real ones; the cores and dxgkrnl's fence rules
+ * are test_queue's stand-ins.
+ */
+struct fake_round {
+    struct fake_core c[3];
+    struct fake_vidsch v[3];
+    nmq_node q[3];
+    nmq_ops ops[3];
+    unsigned int fence[3];          /* the last fence dxgkrnl gave each node */
+    nmq_job last[3];                /* the last job queued on each node, as dxgkrnl keeps its DMA buffer */
+    unsigned long long seq;
+};
+
+static void fr_init(struct fake_round *f)
+{
+    unsigned n;
+
+    memset(f, 0, sizeof(*f));
+    for (n = 0; n < 3; n++) {
+        f->ops[n].Drv = &f->c[n];
+        f->ops[n].CoreBusy = fq_busy;
+        f->ops[n].Start = fq_start;
+        f->ops[n].SlotFree = fq_free;
+        nmq_init(&f->q[n], n);
+    }
+}
+
+/* What DxgkDdiRender does with the command buffer on node's context: 1 a
+ * job was taken and queued, 0 an empty render, -1 refused. Every context
+ * gets a submission either way, so its fences stay in order. */
+static int fr_render(struct fake_round *f, const unsigned char *cmd, unsigned len, unsigned node)
+{
+    rknpu_mcdm_round h;
+    rknpu_mcdm_job j;
+    nmq_job qj;
+    unsigned off = 0, sub = len, have = len < sizeof(h) ? len : (unsigned)sizeof(h);
+    int found;
+
+    memset(&h, 0, sizeof(h));
+    memcpy(&h, cmd, have);
+    found = rknpu_mcdm_round_find(&h, have, len, node, &off, &sub);
+    if (found == RKNPU_MCDM_ROUND_BAD)
+        return -1;
+    if (found == RKNPU_MCDM_ROUND_OTHER) {
+        memset(&qj, 0, sizeof(qj));
+        qj.Fence = ++f->fence[node];
+        fq_push(&f->q[node], &f->ops[node], &f->v[node], &qj);
+        return 0;
+    }
+    memset(&j, 0, sizeof(j));
+    memcpy(&j, cmd + off, sub < sizeof(j) ? sub : sizeof(j));
+    if (rknpu_mcdm_job_check(&j, sub, node, 3, RKNPU_COPY_ARENA_BYTES) != RKNPU_MCDM_JOB_OK)
+        return -1;
+    qj = fq_job(&f->c[node], ++f->fence[node]);
+    qj.TaskCount = j.task_count;
+    f->last[node] = qj;
+    fq_push(&f->q[node], &f->ops[node], &f->v[node], &qj);
+    return 1;
+}
+
+/* A round of one job for each core in `cores`, held, packed and rendered on
+ * every one of those contexts: the jobs taken. */
+static unsigned fr_round(struct fake_round *f, const unsigned *cores, unsigned n)
+{
+    union { unsigned char b[3 * RKX_ROUND_BLOB + sizeof(rknpu_mcdm_round)]; unsigned long long align; } cmd;
+    struct rkx_round r;
+    rknpu_submit_in s;
+    unsigned i, len, taken = 0;
+
+    memset(&r, 0, sizeof(r));
+    for (i = 0; i < n; i++) {
+        struct rkx_round_job *hj = rkx_round_next(&r);
+
+        CHECK(hj != NULL && !rkx_round_has(&r, cores[i]));
+        if (hj == NULL)
+            return 0;
+        submit_of(&s, cores[i], 1 + i);
+        f->seq++;
+        hj->len = rkx_mcdm_pack(&hj->u.job, &s, f->seq, 0x00200040u + 64u * (unsigned)(f->seq % 16));
+        hj->core = cores[i];
+        hj->seq = f->seq;
+        r.n++;
+    }
+    len = rkx_round_pack(&r, cmd.b, sizeof(cmd.b));
+    CHECK(len != 0);
+    for (i = 0; i < n; i++) {
+        int got = fr_render(f, cmd.b, len, cores[i]);
+
+        CHECK(got == 1);
+        taken += got == 1;
+    }
+    return taken;
+}
+
+static void test_round_queues(void)
+{
+    static const unsigned all[3] = { 0, 1, 2 }, back[3] = { 2, 0, 1 }, two[2] = { 1, 2 };
+    union { unsigned char b[3 * RKX_ROUND_BLOB + sizeof(rknpu_mcdm_round)]; unsigned long long align; } cmd;
+    struct fake_round f;
+    struct rkx_round r;
+    rknpu_submit_in s;
+    rknpu_mcdm_job j;
+    unsigned n, len, fence;
+
+    /* the switch: asked for and offered, or off */
+    CHECK(!rkx_mcdm_round_of(NULL, RKNPU_MCDM_CAP_ROUND) && !rkx_mcdm_round_of("", RKNPU_MCDM_CAP_ROUND));
+    CHECK(!rkx_mcdm_round_of("0", RKNPU_MCDM_CAP_ROUND) && rkx_mcdm_round_of("1", RKNPU_MCDM_CAP_ROUND));
+    CHECK(!rkx_mcdm_round_of("1", RKNPU_MCDM_CAP_RENDER | RKNPU_MCDM_CAP_CACHED));   /* a driver without rounds */
+
+    /* a driver without rounds refuses the buffer as a job with a wrong
+     * magic, on every context, and queues nothing */
+    memset(&r, 0, sizeof(r));
+    for (n = 0; n < 3; n++) {
+        submit_of(&s, n, 2);
+        r.j[n].len = rkx_mcdm_pack(&r.j[n].u.job, &s, 40 + n, 0x00200040u);
+        r.j[n].core = n;
+        r.n++;
+    }
+    len = rkx_round_pack(&r, cmd.b, sizeof(cmd.b));
+    CHECK(len != 0 && rkx_round_next(&r) == NULL && rkx_round_has(&r, 2) && !rkx_round_has(&r, 3));
+    memset(&j, 0, sizeof(j));
+    memcpy(&j, cmd.b, len < sizeof(j) ? len : sizeof(j));
+    for (n = 0; n < 3; n++)
+        CHECK(rknpu_mcdm_job_check(&j, len, n, 3, RKNPU_COPY_ARENA_BYTES) == RKNPU_MCDM_JOB_MAGIC_BAD);
+    /* a buffer too small for the round: nothing packed, the jobs go one by one */
+    CHECK(rkx_round_pack(&r, cmd.b, (unsigned)sizeof(rknpu_mcdm_round) + r.j[0].len) == 0);
+    CHECK(rkx_round_pack(&r, cmd.b, 8) == 0);
+    r.n = 0;
+    CHECK(rkx_round_pack(&r, cmd.b, sizeof(cmd.b)) == 0);
+
+    /* 1. fences: three rounds queued on every core, ended in another order
+     * on each; every core completes its own fences in order, starts each
+     * job once and frees each slot once */
+    fr_init(&f);
+    CHECK(fr_round(&f, all, 3) == 3 && fr_round(&f, back, 3) == 3 && fr_round(&f, all, 3) == 3);
+    for (n = 0; n < 3; n++)
+        CHECK(f.c[n].starts == 1 && f.q[n].Running && f.q[n].Count == 3 && f.v[n].completed == 0);
+    fq_end(&f.q[2], &f.c[2], &f.ops[2], &f.v[2], 1, 0);
+    fq_end(&f.q[2], &f.c[2], &f.ops[2], &f.v[2], 1, 0);
+    CHECK(f.v[2].completed == 2 && f.v[0].completed == 0 && f.v[1].completed == 0);
+    fq_end(&f.q[0], &f.c[0], &f.ops[0], &f.v[0], 1, 0);
+    fq_end(&f.q[1], &f.c[1], &f.ops[1], &f.v[1], 1, 0);
+    fq_end(&f.q[1], &f.c[1], &f.ops[1], &f.v[1], 1, 0);
+    fq_end(&f.q[1], &f.c[1], &f.ops[1], &f.v[1], 1, 0);
+    fq_end(&f.q[0], &f.c[0], &f.ops[0], &f.v[0], 1, 0);
+    fq_end(&f.q[0], &f.c[0], &f.ops[0], &f.v[0], 1, 0);
+    fq_end(&f.q[2], &f.c[2], &f.ops[2], &f.v[2], 1, 0);
+    for (n = 0; n < 3; n++)
+        CHECK(f.v[n].completed == 3 && f.c[n].starts == 3 && !f.q[n].Running && f.q[n].Count == 0 &&
+              fq_slots_busy(&f.c[n]) == 0 && f.c[n].frees == 3);
+
+    /* a round for two of the three cores: the third is not broadcast to and
+     * gets nothing; rendered on it all the same, it is an empty submission */
+    CHECK(fr_round(&f, two, 2) == 2);
+    CHECK(!f.q[0].Running && f.q[1].Running && f.q[2].Running);
+    memset(&r, 0, sizeof(r));
+    submit_of(&s, 1, 1);
+    r.j[0].len = rkx_mcdm_pack(&r.j[0].u.job, &s, 900, 0x00200040u);
+    r.j[0].core = 1;
+    r.n = 1;
+    len = rkx_round_pack(&r, cmd.b, sizeof(cmd.b));
+    CHECK(len != 0 && fr_render(&f, cmd.b, len, 0) == 0);
+    CHECK(f.v[0].completed == 4 && !f.q[0].Running && f.c[0].starts == 3);
+    fq_end(&f.q[1], &f.c[1], &f.ops[1], &f.v[1], 1, 0);
+    fq_end(&f.q[2], &f.c[2], &f.ops[2], &f.v[2], 1, 0);
+    CHECK(f.v[1].completed == 4 && f.v[2].completed == 4);
+
+    /* 2. a job cut off inside a round: core 1 hangs and dxgkrnl resets that
+     * engine only. Its fence is the aborted one, the round's other two jobs
+     * end as if nothing had happened, and the next round's job for core 1,
+     * handed back by the reset, is resubmitted with a new fence and its slot */
+    fr_init(&f);
+    CHECK(fr_round(&f, all, 3) == 3 && fr_round(&f, all, 3) == 3);
+    fq_end(&f.q[0], &f.c[0], &f.ops[0], &f.v[0], 1, 0);
+    fence = fq_reset(&f.q[1], &f.c[1], &f.ops[1], &f.v[1], 0);
+    CHECK(fence == 1 && f.q[1].LastAborted == 1 && f.q[1].EngineResets == 1 && f.q[1].Aborted == 1);
+    CHECK(f.q[0].EngineResets == 0 && f.q[2].EngineResets == 0 && f.q[0].Aborted == 0 && f.q[2].Aborted == 0);
+    fq_end(&f.q[2], &f.c[2], &f.ops[2], &f.v[2], 1, 0);
+    CHECK(f.v[0].completed == 1 && f.v[2].completed == 1 && f.q[0].Running && f.q[2].Running && !f.q[1].Running);
+    f.last[1].Fence = ++f.fence[1];
+    fq_push(&f.q[1], &f.ops[1], &f.v[1], &f.last[1]);
+    CHECK(f.q[1].Running);
+    for (n = 0; n < 3; n++)
+        fq_end(&f.q[n], &f.c[n], &f.ops[n], &f.v[n], 1, 0);
+    CHECK(f.v[0].completed == 2 && f.v[2].completed == 2 && f.v[1].completed == 3);
+    for (n = 0; n < 3; n++)
+        CHECK(f.c[n].starts == 2 && !f.q[n].Running && f.q[n].Count == 0 && fq_slots_busy(&f.c[n]) == 0);
+    CHECK(fr_round(&f, all, 3) == 3);
+    for (n = 0; n < 3; n++) {
+        CHECK(f.q[n].Running);
+        fq_end(&f.q[n], &f.c[n], &f.ops[n], &f.v[n], 1, 0);
+        CHECK(f.v[n].completed == f.fence[n] && f.q[n].Count == 0 && fq_slots_busy(&f.c[n]) == 0);
+    }
+
+    /* 3. the whole device reset in the middle of a round, another round
+     * queued behind it: on every core every submitted fence counts as done,
+     * what was queued is cancelled and never runs, no slot is lost, and a
+     * round afterwards completes on all three */
+    fr_init(&f);
+    CHECK(fr_round(&f, all, 3) == 3 && fr_round(&f, back, 3) == 3);
+    fq_end(&f.q[1], &f.c[1], &f.ops[1], &f.v[1], 1, 0);     /* core 1 is in the second round already */
+    for (n = 0; n < 3; n++) {
+        fence = fq_reset(&f.q[n], &f.c[n], &f.ops[n], &f.v[n], 1);
+        CHECK(fence == (n == 1 ? 2u : 1u));
+        CHECK(f.q[n].LastCompleted == 2 && f.q[n].AdapterResets == 1 && f.q[n].Count == 0 && !f.q[n].Running);
+        /* the second round's job: aborted on core 1, where it ran; on the
+         * others never resubmitted, so dxgkrnl cancels it */
+        CHECK(nm_slot_free(f.c[n].slots, NM_SLOTS, f.last[n].Slot, f.last[n].SlotGen) == (n != 1));
+        CHECK(fq_slots_busy(&f.c[n]) == 0 && f.c[n].starts == (n == 1 ? 2u : 1u));
+    }
+    CHECK(fr_round(&f, all, 3) == 3);
+    for (n = 0; n < 3; n++) {
+        CHECK(f.q[n].Running);
+        fq_end(&f.q[n], &f.c[n], &f.ops[n], &f.v[n], 1, 0);
+        CHECK(f.v[n].completed == 3 && f.fence[n] == 3 && f.q[n].Count == 0 && fq_slots_busy(&f.c[n]) == 0);
+    }
 }
 
 static void test_queue(void)
@@ -1444,10 +1744,12 @@ int main(void)
     test_clk();
     test_cached();
     test_job();
+    test_round();
     test_priv();
     test_status();
     test_heap();
     test_queue();
+    test_round_queues();
     test_paging();
     test_temp();
     test_m3();

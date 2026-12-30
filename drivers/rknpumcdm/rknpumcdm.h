@@ -205,6 +205,8 @@ struct _NM_ADAPTER {
      * the switch; PageAsync says the worker runs, so packets wait for it. */
     ULONG PagingOnNode;
     ULONG PatchList;        /* PatchList: 1 a patch location per allocation (M1), 0 none (M3 A/B) */
+    ULONG Rounds;           /* Rounds: 1 a command buffer may be a round (rknpu_mcdm.h), 0 refuse them */
+    volatile LONG RoundJobs;    /* jobs taken out of a round */
     BOOLEAN PageAsync;
     nmp_node PageQ;                 /* dxgkrnl's interrupt lock */
     KSPIN_LOCK PageRingLock;        /* PageRing, PageOps */

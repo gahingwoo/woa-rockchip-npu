@@ -598,6 +598,10 @@ typedef struct rknpu_reset_out {
 #define RKNPU_WAIT_OUT_SLEPT    0x00000001u /* WAIT blocked on the job (dpc_wake_us is a wake-up);
                                              * otherwise it arrived after the DPC (a late caller) */
 #define RKNPU_WAIT_OUT_PREPPED  0x00000002u /* RKNPU_WAIT_PREP was done */
+#define RKNPU_WAIT_OUT_SPUN     0x00000004u /* the job ended while WAIT looked for its end without
+                                             * sleeping (Device Parameters\WaitSpinUs); never with
+                                             * RKNPU_WAIT_OUT_SLEPT. A driver without the setting
+                                             * never says it */
 
 typedef struct rknpu_submit_m7_in {
     rknpu_submit_in base;

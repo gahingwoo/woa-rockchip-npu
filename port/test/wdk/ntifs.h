@@ -147,6 +147,8 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v);
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f);
 ULONG64 KeQueryInterruptTime(void);
 void KeStallExecutionProcessor(ULONG us);
+/* a spin's pause: the other processors and the hardware go on meanwhile (drvtest.c) */
+void YieldProcessor(void);
 KIRQL KeGetCurrentIrql(void);
 enum { NotificationEvent, SynchronizationEvent };
 enum { Executive };

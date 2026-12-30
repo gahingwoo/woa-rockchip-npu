@@ -229,6 +229,8 @@ static struct hw_core {
 static long long now;           /* us * MHZ */
 static int powered = 1, connected, dsm_fails;
 static ULONG per_process;           /* the registry value */
+static ULONG wait_spin_us;          /* and WaitSpinUs */
+static unsigned long n_sleeps;      /* waits for an event (a job's Done) that had to block */
 static unsigned long n_dirty, n_unpaged, n_out, n_used, n_starts, n_resets;
 static int mmu_survives;        /* the core's reset does not take its IOMMUs with it */
 /* RK3576: the IOMMU's interrupt only shows in the PC block's bit (board, 2026-12-24) */
@@ -552,6 +554,15 @@ LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f)
 
 ULONG64 KeQueryInterruptTime(void) { return (ULONG64)now * 10 / MHZ; }
 void KeStallExecutionProcessor(ULONG us) { now += (long long)us * MHZ; }
+/* A processor that spins: a tick passes, and what the hardware and the other
+ * processors do in it (the interrupt, its DPC) is done before the next look. */
+void YieldProcessor(void)
+{
+    if (int_held)
+        die("a spin inside the interrupt lock");
+    now++;
+    deliver();
+}
 KIRQL KeGetCurrentIrql(void) { return PASSIVE_LEVEL; }
 void KeInitializeEvent(KEVENT *e, int type, BOOLEAN s) { e->Signalled = s; e->Manual = type == NotificationEvent; }
 
@@ -589,6 +600,7 @@ NTSTATUS KeWaitForSingleObject(void *o, int why, int mode, BOOLEAN alertable, LA
         spins = 0;
         e->Signalled = 0;
     }
+    n_sleeps += e->Manual && !e->Signalled;
     while (!e->Signalled) {
         long long next = timeout ? end : now + 1000000ll * MHZ;
         ULONG n;
@@ -634,6 +646,10 @@ NTSTATUS PsSetCreateProcessNotifyRoutine(PROCESS_NOTIFY *fn, BOOLEAN remove)
 
 static NTSTATUS reg_get(PCUNICODE_STRING n, ULONG *v)
 {
+    if (!wcscmp(n->Buffer, L"WaitSpinUs") && wait_spin_us) {
+        *v = wait_spin_us;
+        return STATUS_SUCCESS;
+    }
     if (wcscmp(n->Buffer, L"NpuPerProcess"))
         return STATUS_UNSUCCESSFUL;
     *v = per_process;
@@ -1214,6 +1230,89 @@ static void c_disabled_in_a_job(void)
     close_file(fb);
 }
 
+/*
+ * Device Parameters\WaitSpinUs: a WAIT looks for its job's end before it
+ * sleeps. A job here takes 100 us. Without the value nothing changes; with
+ * more than the job takes, the WAIT never sleeps and says so; with less, it
+ * sleeps after the look; a job that never ends is still stopped at the
+ * timeout and its core reset; a job that was over before its WAIT came is
+ * neither.
+ */
+static ULONG wait_how(struct test_file *f, unsigned long long seq, ULONG ms, ULONG *flags)
+{
+    union { rknpu_wait_in in; rknpu_wait_out out; } u;
+
+    memset(&u, 0, sizeof(u));
+    u.in.seqno = seq;
+    u.in.timeout_ms = ms;
+    *flags = 0;
+    if (!NT_SUCCESS(call(f, IOCTL_RKNPU_WAIT, &u, sizeof(u.in), &u, sizeof(u.out))))
+        return 99;
+    *flags = u.out.m7_flags;
+    return u.out.result;
+}
+
+static void c_wait_spin(void)
+{
+    static const ULONG us[] = { 0, 500, 20, 5000 };
+    const NPU_SOC *soc = ctx->Soc;
+    int per = (int)per_process;
+    unsigned long long seq;
+    unsigned long sleeps, resets;
+    ULONG i, r, fl, want;
+
+    for (i = 0; i < sizeof(us) / sizeof(us[0]); i++) {
+        int in_spin = us[i] > 100;
+
+        /* the value is read when the device starts */
+        stop();
+        wait_spin_us = us[i];
+        start(soc, per);
+        want = us[i] > 1000 ? 1000 : us[i];
+        CHECK(ctx->WaitSpinUs == want, "WaitSpinUs %u was read as %u", us[i], ctx->WaitSpinUs);
+        two_programs();
+
+        CHECK(NT_SUCCESS(submit(fa, 0, &ba, J_ENDS, &seq)), "SUBMIT");
+        sleeps = n_sleeps;
+        r = wait_how(fa, seq, 1000, &fl);
+        CHECK(r == RKNPU_JOB_DONE, "spin %u: WAIT says %u for a job that ends", us[i], r);
+        if (in_spin)
+            CHECK(n_sleeps == sleeps && (fl & RKNPU_WAIT_OUT_SPUN) && !(fl & RKNPU_WAIT_OUT_SLEPT) &&
+                  ctx->Core[0].WaitsSpun == 1,
+                  "spin %u: %lu sleeps, flags 0x%x, %d counted", us[i], n_sleeps - sleeps, fl, (int)ctx->Core[0].WaitsSpun);
+        else
+            CHECK(n_sleeps == sleeps + 1 && (fl & RKNPU_WAIT_OUT_SLEPT) && !(fl & RKNPU_WAIT_OUT_SPUN) &&
+                  ctx->Core[0].WaitsSpun == 0,
+                  "spin %u: %lu sleeps, flags 0x%x, %d counted", us[i], n_sleeps - sleeps, fl, (int)ctx->Core[0].WaitsSpun);
+
+        /* over before its WAIT came */
+        CHECK(NT_SUCCESS(submit(fa, 0, &ba, J_ENDS, &seq)), "SUBMIT");
+        run_us(200);
+        sleeps = n_sleeps;
+        r = wait_how(fa, seq, 1000, &fl);
+        CHECK(r == RKNPU_JOB_DONE && n_sleeps == sleeps && !(fl & (RKNPU_WAIT_OUT_SPUN | RKNPU_WAIT_OUT_SLEPT)),
+              "spin %u, a job that was over: WAIT %u, %lu sleeps, flags 0x%x", us[i], r, n_sleeps - sleeps, fl);
+
+        /* never ends: the look, the sleep, the stop and the reset, as without */
+        resets = n_resets;
+        CHECK(NT_SUCCESS(submit(fa, 0, &ba, J_HANGS, &seq)), "SUBMIT");
+        sleeps = n_sleeps;
+        r = wait_how(fa, seq, 100, &fl);
+        CHECK(r == RKNPU_JOB_TIMEOUT && n_resets == resets + 1 && n_sleeps > sleeps && !(fl & RKNPU_WAIT_OUT_SPUN),
+              "spin %u, a job that hangs: WAIT %u, %lu resets, %lu sleeps, flags 0x%x", us[i], r, n_resets - resets,
+              n_sleeps - sleeps, fl);
+        one_good(fa, 0, &ba);
+
+        /* the other program's job on the next core while this one is looked for */
+        CHECK(NT_SUCCESS(submit(fa, 0, &ba, J_ENDS, &seq)), "SUBMIT");
+        one_good(fb, 1, &bb);
+        r = wait_how(fa, seq, 1000, &fl);
+        CHECK(r == RKNPU_JOB_DONE, "spin %u: WAIT %u after the other core's job", us[i], r);
+        close_file(fa);
+        close_file(fb);
+    }
+}
+
 #ifdef RKNPU_MCDM
 /* a dxgkrnl job, started as command.c's queue starts one */
 static int dxg_start(struct test_file *f, ULONG core)
@@ -1244,6 +1343,74 @@ static void c_reset_asleep(void)
         CHECK(dxg_start(fa, n), "core %u takes no job after the sleep", n);
         run_us(1000);
     }
+    close_file(fa);
+    close_file(fb);
+}
+
+/* dxgkrnl's engine reset of one core: the job stopped where it is, then the
+ * core's reset, as command.c does it */
+static void dxg_cut(ULONG core)
+{
+    BOOLEAN was;
+
+    NpuIntLock(&ctx->Core[core]);
+    was = NpuMcdmJobStopLocked(ctx, core);
+    NpuIntUnlock(&ctx->Core[core]);
+    CHECK(was, "core %u had no job to stop", core);
+    CHECK(NT_SUCCESS(NpuMcdmResetCore(ctx, core)), "core %u: its reset failed", core);
+}
+
+static void dxg_all_done(const char *when)
+{
+    ULONG n;
+
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(!ctx->Core[n].Job.InFlight && ctx->Core[n].Job.Result == RKNPU_JOB_DONE,
+              "%s: core %u's job is %u", when, n, ctx->Core[n].Job.Result);
+}
+
+/*
+ * The jobs of a round, one a core, started as the cores' queues start them:
+ * a round in one D3DKMTRender (CHARSIU_MCDM_ROUND) leaves every core a
+ * submission of its own, so this is what the driver's core code sees of it.
+ * One job is cut off in the middle and its core reset while the other two
+ * end; the next round runs on all three; then all three are cut off at
+ * once, as when the device is reset in the middle of a round, and every
+ * core takes a job again. No job may start on what a stopped one left, with
+ * the IOMMU off, or reach a freed page: stop() counts those.
+ */
+static void c_round_cut(void)
+{
+    ULONG n;
+
+    two_programs();
+    /* paging on, on every core: the render does that before a job is queued */
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        one_good(fa, n, &ba);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job of the round", n);
+    run_us(40);
+    dxg_cut(1);
+    run_us(1000);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(!ctx->Core[n].Job.InFlight &&
+              ctx->Core[n].Job.Result == (n == 1 ? RKNPU_JOB_TIMEOUT : RKNPU_JOB_DONE),
+              "one job cut off: core %u's job is %u", n, ctx->Core[n].Job.Result);
+
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job of the next round", n);
+    run_us(1000);
+    dxg_all_done("the round after a cut");
+
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job", n);
+    run_us(40);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        dxg_cut(n);
+    for (n = 0; n < ctx->Soc->Cores; n++)
+        CHECK(dxg_start(fa, n), "core %u takes no job after the device's reset", n);
+    run_us(1000);
+    dxg_all_done("the round after the device's reset");
     close_file(fa);
     close_file(fb);
 }
@@ -1370,8 +1537,10 @@ int main(int argc, char **argv)
         { "a DPC that is late, then killed", c_late_dpc_killed },
         { "sleep", c_sleep },
         { "disabled and enabled in a job", c_disabled_in_a_job },
+        { "a WAIT that looks before it sleeps", c_wait_spin },
 #ifdef RKNPU_MCDM
         { "a reset while asleep", c_reset_asleep },
+        { "a round's jobs, one cut off, then all of them", c_round_cut },
 #endif
         { "random steps", c_random },
     };
@@ -1400,6 +1569,7 @@ int main(int argc, char **argv)
                 bad = 0;
                 seq1 = seq2 = 0;
                 before_set = NULL;
+                wait_spin_us = 0;
                 start(socs[s], (int)per);
                 cases[i].fn();
                 stop();
