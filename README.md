@@ -19,6 +19,12 @@ ROCK 4D (RK3576).
 *TaishanPi 3M, 2026-11-24: the NPU under "Neural processors", a chat with
 Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
 
+On the RK3588 the driver is an **MCDM** driver (Microsoft Compute Driver Model),
+the kind Windows expects for an NPU: Windows lists the NPU as a compute device
+of its own, Task Manager shows the load of each of its three cores, its memory and
+its temperature, and a job that hangs resets its core and not the PC. On the RK3576, whose
+newest Windows is 23H2, it is a KMDF driver. [How the MCDM driver works](docs/dev/mcdm.md).
+
 ## Use it
 
 - [NPU and AI programs](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/npu.md):

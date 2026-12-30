@@ -14,6 +14,8 @@ RK3588 和 RK3576 的 NPU 在 Windows on Arm 上已经能用。这里是它的�
 
 *TaishanPi 3M，2026-11-24："Neural processors"下的 NPU、在 NPU 上用 Llama-3.2-1B 对话，以及显示 CPU、GPU、NPU 负载的 rk-monitor。*
 
+在 RK3588 上，它是一个 **MCDM** 驱动（Microsoft Compute Driver Model，微软为 NPU 这类计算设备定义的驱动模型）：Windows 把 NPU 列为单独的计算设备，任务管理器能看到三个核各自的负载、内存和温度，某个任务卡住时只复位那个核，不用重启电脑。RK3576 最高只能装 Windows 11 23H2，用的是 KMDF 驱动。[MCDM 驱动的原理](docs/dev/mcdm.md)（英文）。
+
 ## 使用
 
 - [NPU 和 AI 程序](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/npu.zh-CN.md)：哪些板子能用、怎么打开、有多快
