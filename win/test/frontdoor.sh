@@ -157,6 +157,13 @@ grep -q 'nothing new for [0-9]* s (curl 28): giving up' "$T/dead.out" || { cat "
 # ---- a question, the quoting, bench
 CHARSIU_NO_NPU_HINT=1 cs 'Name one color.' -n 8 > "$T/q.out" 2> "$T/q.err" || { cat "$T/q.err"; fail "a question"; }
 [ -s "$T/q.out" ] || fail "a question printed nothing"
+# without -n an answer goes on until the model ends it or the context is full,
+# and says so when it is cut; it stopped at token 64 until 2026-12-30
+CHARSIU_NO_NPU_HINT=1 cs 'Write a long story about the sea, in many chapters.' > "$T/q.out" 2> "$T/q.err" || { cat "$T/q.err"; fail "a long answer"; }
+n=$(cat "$T/q.out" "$T/q.err" | sed -n 's/.*gen \([0-9]*\) tok in.*/\1/p' | tail -1)
+[ "${n:-0}" -gt 64 ] || { cat "$T/q.out" "$T/q.err"; fail "a long answer: ${n:-no} tokens"; }
+CHARSIU_NO_NPU_HINT=1 cs 'Write a long story about the sea, in many chapters.' -c 128 > "$T/q.out" 2> "$T/q.err" || { cat "$T/q.err"; fail "a small context"; }
+grep -q 'the answer was cut off at [0-9]* tokens, where the context is full' "$T/q.err" || { cat "$T/q.out" "$T/q.err"; fail "a cut answer does not say so"; }
 cs --show 'say "hi" now' > "$T/show.out"
 grep -q -- '-p "say \\"hi\\" now" --chat -q' "$T/show.out" || { cat "$T/show.out"; fail "--show quoting"; }
 grep -q -- '--cache' "$T/show.out" || fail "the weight cache is not on by default"

@@ -20,7 +20,7 @@ From the [latest woa-rockchip release](https://github.com/gahingwoo/woa-rockchip
 |---|---|
 | `charsiu pull` | lists the models; `charsiu pull <name>` downloads one, with its step table (`.aclip`) when it has one |
 | `charsiu` | starts a conversation; Ctrl+C ends it |
-| `charsiu "question"` | one answer |
+| `charsiu "question"` | one answer, to its end (at most 1024 tokens, or what the context has room for) |
 | `charsiu list`, `charsiu rm <name>` | the models you have, delete one |
 | `charsiu doctor` | what works and what is missing |
 | `charsiu bench` | tokens a second on this board |
