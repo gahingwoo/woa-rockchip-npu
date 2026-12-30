@@ -687,26 +687,37 @@ static unsigned long long views_resident(void)
 	return pages * VIEW_STEP * 4096;
 }
 
+static unsigned long long mem_available(unsigned long long mapped)
+{
+	MEMORYSTATUSEX ms;
+
+	ms.dwLength = sizeof(ms);
+	if (!GlobalMemoryStatusEx(&ms))
+		return 0;
+	return ms.ullAvailPhys + mapped < ms.ullTotalPhys ? ms.ullAvailPhys + mapped : ms.ullTotalPhys;
+}
+
 unsigned long long charsiu_compat_mem_available(void)
 {
-	/* charsiu asks before every tensor it hands to the NPU, 197 times for
-	 * Qwen3-0.6B, and a walk over the mapped files is 7 ms on a TaishanPi
-	 * 3M: 1.5 s in front of the first answer. The walk is kept for a
-	 * quarter of a second; what Windows has free is read every time. */
+	return mem_available(views_resident());
+}
+
+/*
+ * The same for /proc/meminfo, which charsiu reads before every tensor it hands
+ * to the NPU, 197 times for Qwen3-0.6B. The walk over the mapped files is 7 ms
+ * on a TaishanPi 3M: 1.5 s in front of the first answer. So it is kept for a
+ * quarter of a second; what Windows has free is read every time.
+ */
+static unsigned long long mem_available_recent(void)
+{
 	static volatile LONG64 walked, resident;
 	LONG64 now = (LONG64)GetTickCount64() + 1, last = walked;
-	MEMORYSTATUSEX ms;
-	unsigned long long mapped;
 
 	if (!last || now - last > 250) {
 		InterlockedExchange64(&resident, (LONG64)views_resident());
 		InterlockedExchange64(&walked, now);
 	}
-	mapped = (unsigned long long)resident;
-	ms.dwLength = sizeof(ms);
-	if (!GlobalMemoryStatusEx(&ms))
-		return 0;
-	return ms.ullAvailPhys + mapped < ms.ullTotalPhys ? ms.ullAvailPhys + mapped : ms.ullTotalPhys;
+	return mem_available((unsigned long long)resident);
 }
 
 /*
@@ -726,7 +737,7 @@ static int meminfo_file(const char *path, char *buf, size_t n)
 	if (!GlobalMemoryStatusEx(&ms))
 		return 0;
 	snprintf(buf, n, "MemTotal:       %llu kB\nMemAvailable:   %llu kB\n",
-		 (unsigned long long)ms.ullTotalPhys >> 10, charsiu_compat_mem_available() >> 10);
+		 (unsigned long long)ms.ullTotalPhys >> 10, mem_available_recent() >> 10);
 	return 1;
 }
 
