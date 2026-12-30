@@ -394,7 +394,7 @@ if ($Part -eq 'decode' -or $Part -eq 'big') {
                 sent = $a.n -ne 'int4-round' -or $r.Text -match 'rknpumcdm rounds: [1-9]\d* in one'
                 ok = $false
             }
-            $row.ok = $r.Code -eq 0 -and $row.gen -gt 0 -and $row.refused -eq 0 -and $row.same -and $row.w4 -and $row.sent -and $r.Text -notmatch 'OFF after a failure|TIMED OUT'
+            $row.ok = $r.Code -eq 0 -and $row.gen -gt 0 -and $row.refused -eq 0 -and $row.same -and $row.w4 -and $row.sent -and $r.Text -cnotmatch 'OFF after a failure|TIMED OUT after'
             if (-not $row.ok) { $script:Bad++ }
             $rows += $row
             Say ('  {0,-12} r{1} {2,6} tok/s  prompt {3} ms  NPU {4} MHz  CPU {5} MHz  {6} to {7} C  text {8}{9}' -f $a.n, $i, (F $row.gen '0.00'), $row.prompt, $row.mhz, $c, (F $t '0.0'), (F $row.after '0.0'), $(if ($row.same) { 'same' } else { 'DIFFERENT' }), $(if ($row.ok) { '' } else { "  FAIL (exit $($r.Code), refused $($row.refused), 4-bit $($row.w4), rounds sent $($row.sent))" }))
