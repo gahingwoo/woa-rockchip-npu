@@ -339,9 +339,10 @@ function Set-EnvDefault([string]$Name, [string]$Value) {
 
 function Set-RunEnvironment([string]$Model = '') {
     # Where charsiu remembers the checksum of a model that has a step table. It
-    # looks for XDG_CACHE_HOME or HOME, and Windows has neither: it then read
-    # the whole file at every start, 18 s for 800 MB from an eMMC.
-    if (-not $env:XDG_CACHE_HOME -and -not $env:HOME) {
+    # looks in XDG_CACHE_HOME, or in .cache under HOME; Windows has neither, or
+    # a HOME (SSH, Git) with no .cache in it. It then read the whole file at
+    # every start, 18 s for 800 MB from an eMMC.
+    if (-not $env:XDG_CACHE_HOME) {
         $sums = Join-Path $CharsiuHome 'cache'
         try { New-Item -ItemType Directory -Force -Path (Join-Path $sums 'charsiu') | Out-Null; $env:XDG_CACHE_HOME = $sums } catch { }
     }
