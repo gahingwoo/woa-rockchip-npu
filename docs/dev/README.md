@@ -13,7 +13,7 @@ For people who change the driver or charsiu's port. User pages:
 | [Manual install](manual-install.md) | a CI build on an RK3576 board, step by step |
 | [charsiu](charsiu.md) | the installer script, files, who may open the NPU, board test |
 | [Testing](testing.md) | what CI checks, how a board run is done |
-| [Performance](performance.md) | measurements and what moved them |
+| [Performance](performance.md) ([中文](performance.zh-CN.md)) | measurements and what moved them |
 | [Performance counters](perfcounters.md) | the "RK3576 NPU" counters |
 | [tools/m0](../../tools/m0/README.md) | the Linux measurement kit |
 

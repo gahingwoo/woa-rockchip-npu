@@ -1,10 +1,58 @@
 # Performance
 
-Decode speed against Linux, where the time goes, and the switches. JLCLab (LCKFB) TaishanPi
-3M, Windows 11 23H2, NPU at 594 MHz, Llama-3.2-1B-Instruct Q8_0 run as
-charsiu w4a16, `tools/m7/m7-bench.ps1`. One run per arm per bench.
+English | [简体中文](performance.zh-CN.md)
 
-## Results
+What a user gets, then decode speed against Linux, where the time goes, and
+the switches.
+
+## A question at the prompt, 2026-12-31
+
+`charsiu run MODEL "question"` with the default settings and a fan. One start
+that is not counted, then 5; the middle one is in the table. "First word" is
+from Enter to the first word, with the model's prepared weights already on
+disk. The first start of a model takes 0.5 to 2 minutes.
+
+TaishanPi 4M (RK3588), Windows 11 26H2 (26300.10251), firmware v1.1-woa.2, NPU
+driver 8.12.15.369, NPU at 988 MHz (the 1 GHz setting), 49 to 56 C, a question
+of about 150 tokens, 128 tokens of answer:
+
+| Model | Weights | tok/s | the 5 runs | question, tok/s | first word |
+|---|---|---|---|---|---|
+| Qwen3 0.6B, Q4_0 file | 8-bit, the default | **27.9** | 28.2 27.8 27.9 28.1 26.9 | 474 | 6.7 s |
+| Qwen3 0.6B, Q4_0 file | 4-bit, `weights = int4` | 34.5 | 34.7 34.9 34.2 34.5 33.2 | 451 | 7.4 s |
+| Llama 3.2 1B, Q4_0 file | 4-bit, the default | **25.9** | 25.8 25.9 27.2 25.1 27.1 | 300 | 8.1 s |
+| Qwen3 0.6B, version before (c42e2f3) | 8-bit, one NPU core | 17.8 | 17.5 17.8 17.5 17.8 17.8 | 296 | 24.7 s |
+| Llama 3.2 1B, version before (c42e2f3) | 8-bit, one NPU core | 10.3 | 10.2 10.3 10.3 10.3 10.4 | 175 | 25.3 s |
+
+TaishanPi 3M (RK3576, 4 GB), Windows 11 23H2 (22631.6199), firmware
+0.7.4-rc1, NPU driver 1.10.58.447, 47 to 51 C, a short question, 64 tokens of
+answer:
+
+| Model | Weights | tok/s | the 5 runs | first word | version before (c42e2f3) |
+|---|---|---|---|---|---|
+| Qwen3 0.6B, Q8_0 file | 4-bit, some layers 8-bit, the default | **22.8** | 22.6 22.8 23.1 23.7 22.1 | 7.5 s | 25.7 tok/s, 26.8 s |
+| Qwen3 0.6B, Q8_0 file | 4-bit, `accurate = no` | 24.9 | 25.5 24.9 22.7 24.9 25.3 | 7.0 s | |
+| Llama 3.2 1B, Q4_0 file | 4-bit, the default | **18.6** | 18.5 18.7 18.6 17.6 19.3 | 7.8 s | 16.3 tok/s, 29.6 s |
+| Gemma 3 1B, Q4_0 file | 4-bit, some layers 8-bit, the default | **16.9** | 16.6 16.9 17.0 16.4 17.5 | 7.6 s | 14.0 tok/s, 27.6 s |
+| SmolLM2 1.7B, Q4_0 file | 4-bit, some layers 8-bit, the default | **11.0** | 11.2 11.5 10.1 11.0 10.9 | 14.0 s | 11.7 tok/s, 33.2 s |
+
+Why some models keep 8-bit layers, or 8-bit weights: they answer better.
+30 short questions with one right answer ("What is the capital of Japan?"),
+asked once each on the TaishanPi 4M and marked by a script:
+
+| Model | 4-bit | 8-bit |
+|---|---|---|
+| Qwen3 0.6B, Q4_0 file | 16 of 30 | 22 of 30 |
+| Llama 3.2 1B, Q4_0 file | 30 of 30 | 27 of 30 |
+
+A model this small also gets easy questions wrong. For the RK3576 the choice
+follows charsiu's own chat check.
+
+## Against Linux
+
+JLCLab (LCKFB) TaishanPi 3M, Windows 11 23H2, NPU at 594 MHz,
+Llama-3.2-1B-Instruct Q8_0 run as charsiu w4a16, `tools/m7/m7-bench.ps1`. One
+run per arm per bench.
 
 | Run | tok/s | ms a token | of Linux |
 |---|---|---|---|
