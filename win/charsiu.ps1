@@ -407,12 +407,11 @@ function Set-RunEnvironment([string]$Model = '') {
                 # int4 needs the model's step table: the published one, if
                 # there is one, before charsiu makes its own in minutes
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
-                # Windows pages other programs out for a model. So a model that
-                # needs up to 768 MB more than is free still runs whole on the
-                # NPU. Without this SmolLM2 1.7B ran on the CPU with a few
-                # programs open, at 3 tokens a second and not 10 (TaishanPi 3M,
-                # 4 GB). Not more: about 1 GB short, the board stopped answering.
-                Set-EnvDefault CHARSIU_MEM_PAGEABLE_MB 768
+                # Windows pages other programs out for a model. When one does
+                # not fit in what is free, charsiu asks Windows for the room
+                # first and decides by what it got, instead of using the CPU,
+                # a quarter as fast, because a browser is open.
+                Set-EnvDefault CHARSIU_MEM_MAKE_ROOM 1
                 # Every layer at 4 bits, or some at 8 bits where charsiu has a
                 # choice for the model: more accurate, slower, more memory.
                 # [npu] accurate = yes or no decides, and CHARSIU_ACCURATE from
