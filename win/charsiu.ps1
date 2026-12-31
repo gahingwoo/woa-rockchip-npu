@@ -400,10 +400,10 @@ function Set-RunEnvironment([string]$Model = '') {
                 # there is one, before charsiu makes its own in minutes
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
                 # Windows pages other programs out for a model, so charsiu's
-                # memory plan may count on 512 MB more than is free, and needs
+                # memory plan may count on 768 MB more than is free, and needs
                 # no margin. Without this a 4 GB board with a few programs open
                 # ran SmolLM2 1.7B on the CPU, at 3 tokens a second, not 12.
-                Set-EnvDefault CHARSIU_WIN_PAGEABLE_MB 512
+                Set-EnvDefault CHARSIU_WIN_PAGEABLE_MB 768
                 Set-EnvDefault CHARSIU_MEM_MARGIN_MB 0
                 # Every layer at 4 bits, or some at 8 bits where charsiu has a
                 # choice for the model: more accurate, slower, more memory.
