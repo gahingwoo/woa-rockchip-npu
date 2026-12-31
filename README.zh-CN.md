@@ -36,12 +36,12 @@ RK3588 和 RK3576 的 NPU 在 Windows on Arm 上已经能用。这里是它的�
 | TaishanPi 4M（RK3588），NPU 1 GHz，2026-12-31 | Qwen3 0.6B，Q4 文件，按 8 位权重运行 | 每秒 27.9 个 token |
 | 同上 | Qwen3 0.6B，Q4，4 位权重：更快，但没那么准 | 每秒 34.5 个 token |
 | 同上 | Llama 3.2 1B，Q4，4 位权重 | 每秒 25.9 个 token |
-| TaishanPi 3M（RK3576），2026-12-31 | Qwen3 0.6B，Q8 | 每秒 22.8 个 token |
-| 同上 | Llama 3.2 1B，Q4 | 每秒 18.6 个 token |
+| TaishanPi 3M（RK3576），2026-12-31 | Qwen3 0.6B，Q8 | 每秒 22.7 个 token |
+| 同上 | Llama 3.2 1B，Q4 | 每秒 18.2 个 token |
 | TaishanPi 4M，NPU 1 GHz，2026-12-22 | Qwen3 0.6B，Q4 文件，按 8 位权重运行 | 每秒 20.1 个 token |
 | TaishanPi 3M，2026-11-26 | Llama 3.2 1B，Q8 | 每秒 16.1 个 token |
 
-都带风扇。2026-12-31 的数字是 5 次运行的中位数，按下回车后 7 到 8 秒出第一个字。怎么测的见[性能](docs/dev/performance.zh-CN.md)。
+都带风扇。2026-12-31 的数字是 5 次运行的中位数，按下回车后 7 到 9 秒出第一个字。怎么测的见[性能](docs/dev/performance.zh-CN.md)。
 
 JLCLab (LCKFB) TaishanPi 3M，Windows 11 23H2，2026-11-26，风扇开启：Llama-3.2-1B-Instruct Q8_0 默认设置下解码 **16.12 tok/s**（每个 token 62.0 ms），是同一块板子在 Linux 下 18.15 tok/s 的 89%。基准测试的每一组输出文字都相同。更多数据见[性能](docs/dev/performance.zh-CN.md)。
 

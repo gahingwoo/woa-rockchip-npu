@@ -30,11 +30,26 @@ answer:
 
 | Model | Weights | tok/s | the 5 runs | first word | version before (c42e2f3) |
 |---|---|---|---|---|---|
-| Qwen3 0.6B, Q8_0 file | 4-bit, some layers 8-bit, the default | **22.8** | 22.6 22.8 23.1 23.7 22.1 | 7.5 s | 25.7 tok/s, 26.8 s |
+| Qwen3 0.6B, Q8_0 file | 4-bit, some layers 8-bit, the default | **22.7** | 22.5 22.7 23.2 21.3 23.1 | 8.1 s | 25.7 tok/s, 26.8 s |
 | Qwen3 0.6B, Q8_0 file | 4-bit, `accurate = no` | 24.9 | 25.5 24.9 22.7 24.9 25.3 | 7.0 s | |
-| Llama 3.2 1B, Q4_0 file | 4-bit, the default | **18.6** | 18.5 18.7 18.6 17.6 19.3 | 7.8 s | 16.3 tok/s, 29.6 s |
-| Gemma 3 1B, Q4_0 file | 4-bit, some layers 8-bit, the default | **16.9** | 16.6 16.9 17.0 16.4 17.5 | 7.6 s | 14.0 tok/s, 27.6 s |
-| SmolLM2 1.7B, Q4_0 file | 4-bit, some layers 8-bit, the default | **11.0** | 11.2 11.5 10.1 11.0 10.9 | 14.0 s | 11.7 tok/s, 33.2 s |
+| Llama 3.2 1B, Q4_0 file | 4-bit, the default | **18.2** | 18.2 17.8 18.8 17.7 18.7 | 8.6 s | 16.3 tok/s, 29.6 s |
+| Gemma 3 1B, Q4_0 file | 4-bit, some layers 8-bit, the default | **16.9** | 16.5 16.4 16.9 17.0 17.3 | 8.3 s | 14.0 tok/s, 27.6 s |
+| SmolLM2 1.7B, Q4_0 file | 4-bit, some layers 8-bit, the default | **11.0** | 11.0 10.9 10.8 11.2 11.1 | 12.3 s | 11.7 tok/s, 33.2 s |
+
+The TaishanPi 3M rows are charsiu e3447da, except `accurate = no`, which is
+2cd52d8 like the TaishanPi 4M rows; nothing between the two changes those.
+
+With a browser open: SmolLM2 1.7B on the TaishanPi 3M, Edge freshly opened with
+ordinary web pages, 3 runs of each version in turn, tokens a second and first
+word. It needs 1.5 GB for the NPU, and Windows pages the browser out for it.
+
+| Edge | Before (c42e2f3) | Now |
+|---|---|---|
+| 6 windows, 0.8 GB | 11.8 12.1 12.6, about 38 s | 10.4 10.1 10.6, 16 to 33 s |
+| 14 windows, 2.6 GB | 10.2 11.6 12.0, 39 to 72 s | 6.2 9.3 9.7, 16 to 18 s |
+
+The first of the last three also wrote the model's prepared weights: 455 s to
+the first word. That happens once, better with the browser closed.
 
 Why some models keep 8-bit layers, or 8-bit weights: they answer better.
 30 short questions with one right answer ("What is the capital of Japan?"),
