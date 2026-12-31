@@ -410,10 +410,10 @@ function Set-RunEnvironment([string]$Model = '') {
                 # Windows pages other programs out for a model. When one does
                 # not fit in what is free, charsiu asks Windows for the room
                 # first, instead of using the CPU, a quarter as fast, because a
-                # browser is open. It may then still be 512 MB short: Windows
+                # browser is open. It may then still be 640 MB short: Windows
                 # goes on while the model loads. About 1 GB short, a TaishanPi
                 # 3M stopped answering.
-                Set-EnvDefault CHARSIU_MEM_MAKE_ROOM 512
+                Set-EnvDefault CHARSIU_MEM_MAKE_ROOM 640
                 # Every layer at 4 bits, or some at 8 bits where charsiu has a
                 # choice for the model: more accurate, slower, more memory.
                 # [npu] accurate = yes or no decides, and CHARSIU_ACCURATE from
