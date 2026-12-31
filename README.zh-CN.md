@@ -10,18 +10,24 @@ RK3588 和 RK3576 的 NPU 在 Windows on Arm 上已经能用。这里是它的�
 | 任务管理器里的 NPU 图表 | 不支持 | 支持，Windows 11 24H2 及以上 |
 | Copilot、DirectML、Windows ML、浏览器 WebNN | 不支持 | 不支持 |
 
-![设备管理器的"Neural processors"下 Rockchip RK3576 NPU 工作正常；NPU Chat 控制台在 NPU 上运行 Llama-3.2-1B；监视小组件](docs/imgs/tspi3m-2026-11-24-npu-chat.webp)
+![任务管理器的 NPU 页显示 Rockchip RK3588 NPU (MCDM) 三个核的曲线，都在工作；旁边的 Charsiu Desktop 正在回答问题](docs/imgs/tspi4m-2026-12-30-npu-mcdm.png)
 
-*TaishanPi 3M，2026-11-24："Neural processors"下的 NPU、在 NPU 上用 Llama-3.2-1B 对话，以及显示 CPU、GPU、NPU 负载的 rk-monitor。*
+*TaishanPi 4M（RK3588），Windows 11 26H2：Charsiu Desktop 用 Llama 3.2 1B 回答问题，任务管理器显示三个 NPU 核的负载。2026-12-30 用 charsiu 的开发版拍摄。*
 
 在 RK3588 上，它是一个 **MCDM** 驱动（Microsoft Compute Driver Model，微软为 NPU 这类计算设备定义的驱动模型）：Windows 把 NPU 列为单独的计算设备，任务管理器能看到三个核各自的负载、内存和温度，某个任务卡住时只复位那个核，不用重启电脑。RK3576 最高只能装 Windows 11 23H2，用的是 KMDF 驱动。[MCDM 驱动的原理](docs/dev/mcdm.md)（英文）。
 
 ## 使用
 
+正式版在 [woa-rockchip 的发布页](https://github.com/gahingwoo/woa-rockchip/releases/latest)下载，驱动包和工具包都包含 NPU 支持。
+
+1. 打开 [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest)，在“更新”页点**全部更新**，然后重启。
+2. 打开命令提示符，运行 `charsiu pull` 查看模型列表，再运行 `charsiu pull <名字>` 下载一个。
+3. 运行 `charsiu`，开始对话。
+
+更多说明：
+
 - [NPU 和 AI 程序](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/npu.zh-CN.md)：哪些板子能用、怎么打开、有多快
 - [用 charsiu 使用 NPU](docs/zh-CN/use.md)：安装、命令、问题
-
-驱动和 charsiu 在 [woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest) 的驱动包和工具包里，本仓库没有单独的正式版。
 
 ## 结果
 

@@ -14,10 +14,11 @@ ROCK 4D (RK3576).
 | NPU graph in Task Manager | no | yes, Windows 11 24H2 and later |
 | Copilot, DirectML, Windows ML, WebNN in browsers | no | no |
 
-![Device Manager with Neural processors, Rockchip RK3576 NPU working properly; an NPU Chat console running Llama-3.2-1B on the NPU; a monitor widget](docs/imgs/tspi3m-2026-11-24-npu-chat.webp)
+![Task Manager's NPU page for the Rockchip RK3588 NPU (MCDM) with the graphs of its three cores, all busy; next to it Charsiu Desktop answers a question](docs/imgs/tspi4m-2026-12-30-npu-mcdm.png)
 
-*TaishanPi 3M, 2026-11-24: the NPU under "Neural processors", a chat with
-Llama-3.2-1B on the NPU, and rk-monitor showing CPU, GPU and NPU load.*
+*TaishanPi 4M (RK3588), Windows 11 26H2: Llama 3.2 1B answers in Charsiu
+Desktop, and Task Manager shows the load of the three NPU cores. Taken on
+2026-12-30 with a development build of charsiu.*
 
 On the RK3588 the driver is an **MCDM** driver (Microsoft Compute Driver Model),
 the kind Windows expects for an NPU: Windows lists the NPU as a compute device
@@ -27,13 +28,21 @@ newest Windows is 23H2, it is a KMDF driver. [How the MCDM driver works](docs/de
 
 ## Use it
 
+Download the release from
+[woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest): its
+driver package and tools package include the NPU.
+
+1. Open [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest),
+   choose **Update all** on the page Updates, and restart.
+2. In a Command Prompt, run `charsiu pull` for the list of models, then
+   `charsiu pull <name>` to download one.
+3. Run `charsiu` to start a conversation.
+
+More:
+
 - [NPU and AI programs](https://github.com/gahingwoo/woa-rockchip/blob/main/docs/npu.md):
   which boards, turn it on, how fast
 - [Use the NPU with charsiu](docs/use.md): install, commands, problems
-
-The driver and charsiu come in the packages of
-[woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest);
-this repository has no release of its own.
 
 ## Result
 
