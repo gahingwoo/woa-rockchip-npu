@@ -31,7 +31,8 @@ that has a step table. It downloads the table by itself (1 to 15 MB). A model
 without one runs with 8-bit weights, which are slower; charsiu says which in
 one line. Two settings under `[npu]` in `config.ini`:
 
-- `weights = int8`: 8-bit weights for every model;
+- `weights = int8`: 8-bit weights for every model. Qwen3 0.6B Q4_0 uses them
+  by itself, because it answers better; `weights = int4` makes it faster;
 - `answer_on = cpu`: the CPU computes the answer and the NPU reads the prompt.
   The text is the same. It can be faster with small models, but it keeps the
   CPU busy.

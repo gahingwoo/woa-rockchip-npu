@@ -26,7 +26,7 @@
 
 在 RK3588 上，charsiu 用满 NPU 的三个核；有步长表的模型用 4 位权重。步长表会自动下载（1 到 15 MB）。没有表的模型用 8 位权重，会慢一些，charsiu 会用一行说明用的是哪种。`config.ini` 的 `[npu]` 下有两个设置：
 
-- `weights = int8`：所有模型都用 8 位权重；
+- `weights = int8`：所有模型都用 8 位权重。Qwen3 0.6B Q4_0 默认就用 8 位，因为回答更准；写 `weights = int4` 会更快；
 - `answer_on = cpu`：回答由 CPU 计算，NPU 只读提示。文字完全一样。小模型可能更快，但 CPU 会一直很忙。
 
 在 RK3576 上，没有步长表的模型用 8 位权重运行，内存放不下时用 CPU，两种都更慢，charsiu 会说明用的是哪种。`charsiu pull` 列出的模型大多自带步长表，建议优先用这些。对 Qwen3-0.6B、Llama、SmolLM2 和 Gemma 模型，可以在 `config.ini` 的 `[npu]` 下写 `accurate = yes`，让一部分层保持 8 位：回答更准确，大约慢 10%。Gemma 3 1B、Qwen3-0.6B Q8_0 和 SmolLM2 1.7B 默认就这样，写 `accurate = no` 可以关掉。其他模型可以由 charsiu 制作一份，只做一次，需要几分钟（1.7B 的模型约 9 分钟）：内存大于 4 GB 的板子会自动做；4 GB 的板子要在 `config.ini` 的 `[npu]` 下写 `aclip_selfcal = yes`。停止 charsiu 就会取消。

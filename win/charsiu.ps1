@@ -354,6 +354,14 @@ $NeedsAccurate = @(
     'SmolLM2-1.7B-Instruct-Q4_0.gguf'
 )
 
+# RK3588: the models that run with 8-bit weights unless the user says int4.
+# Qwen3-0.6B Q4_0 gave the right answer to 16 of 30 short questions with 4-bit
+# weights and to 22 with 8-bit ones, at 34.5 and 27.9 tokens a second
+# (TaishanPi 4M, 2026-12-31). Llama 3.2 1B Q4_0: 30 with 4-bit, 27 with 8-bit.
+$Prefer8Bit = @(
+    'Qwen3-0.6B-Q4_0.gguf'
+)
+
 function Set-RunEnvironment([string]$Model = '') {
     # Where charsiu remembers the checksum of a model that has a step table. It
     # looks in XDG_CACHE_HOME, or in .cache under HOME; Windows has neither, or
@@ -439,8 +447,13 @@ function Set-RunEnvironment([string]$Model = '') {
             # tables are 1 to 15 MB. No table, or [npu] weights = int8: 8-bit
             # (w8a8). A caller that set either variable itself is left alone.
             $w = "$(Get-Ini 'npu' 'weights')".Trim().ToLowerInvariant()
-            if ($w -ne 'int8' -and $Model) { Get-RunTable $Model }
-            if ($w -eq 'int8') {
+            $by8 = $w -ne 'int4' -and $Model -and $Prefer8Bit -contains [IO.Path]::GetFileName($Model)
+            if ($w -ne 'int8' -and -not $by8 -and $Model) { Get-RunTable $Model }
+            if ($by8 -and $w -ne 'int8') {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Set-EnvDefault CHARSIU_NPU3588_W4 0
+                Say 'rk3588: 8-bit weights, because this model answers better with them; [npu] weights = int4 is faster'
+            } elseif ($w -eq 'int8') {
                 Set-EnvDefault CHARSIU_NPU_W4V 0
                 Set-EnvDefault CHARSIU_NPU3588_W4 0
                 Say 'rk3588: 8-bit weights, because [npu] weights = int8'
