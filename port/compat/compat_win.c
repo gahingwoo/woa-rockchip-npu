@@ -749,17 +749,38 @@ static unsigned long long mem_available_recent(void)
  * and Qwen2.5-1.5B Q4_0 used up a TaishanPi 3M's 4 GB (2026-12-25).
  * CHARSIU_MEM_BUDGET=0 turns the plan off, as on Linux.
  */
+/*
+ * WHAT WINDOWS MAKES ROOM FOR. Free pages and the standby list are not all a
+ * program gets: Windows pages idle programs out for it, and Linux with no swap
+ * does not. charsiu.ps1 lets the plan count on CHARSIU_WIN_PAGEABLE_MB of that
+ * on an RK3576 (0 without it), as long as the page file has room for twice as
+ * much. SmolLM2-1.7B needs 1444 MB on a TaishanPi 3M: with 1213 MB free it ran
+ * whole on the NPU at 12 tokens a second when nothing asked, and at 3 on the
+ * CPU when the plan believed that it did not fit.
+ */
+static unsigned long long pageable(const MEMORYSTATUSEX *ms)
+{
+	long mb = env_num("CHARSIU_WIN_PAGEABLE_MB", 0);
+	unsigned long long want = mb > 0 ? (unsigned long long)mb << 20 : 0;
+
+	return ms->ullAvailPageFile / 2 < want ? ms->ullAvailPageFile / 2 : want;
+}
+
 static int meminfo_file(const char *path, char *buf, size_t n)
 {
 	MEMORYSTATUSEX ms;
+	unsigned long long avail;
 
 	if (strcmp(path, "/proc/meminfo"))
 		return 0;
 	ms.dwLength = sizeof(ms);
 	if (!GlobalMemoryStatusEx(&ms))
 		return 0;
+	avail = mem_available_recent() + pageable(&ms);
+	if (avail > ms.ullTotalPhys)
+		avail = ms.ullTotalPhys;
 	snprintf(buf, n, "MemTotal:       %llu kB\nMemAvailable:   %llu kB\n",
-		 (unsigned long long)ms.ullTotalPhys >> 10, mem_available_recent() >> 10);
+		 (unsigned long long)ms.ullTotalPhys >> 10, avail >> 10);
 	return 1;
 }
 
