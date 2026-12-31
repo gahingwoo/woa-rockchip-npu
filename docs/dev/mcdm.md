@@ -418,7 +418,7 @@ drivers:
 | `CHARSIU_WIN_SYSFS` | 1 | charsiu does not see which cores are fast and pins nothing |
 | `CHARSIU_WIN_OWN_CORE` | 1 through `charsiu` on an RK3588, else 0 | the threads share the fast cores, and Windows may run all four on two of them |
 | `CHARSIU_WIN_GIVE_BACK` | 1 | the pages of the model file stay in the working set and count as used memory |
-| `CHARSIU_MEM_MAKE_ROOM` | 1 through `charsiu` on an RK3576, else 0 | a model that does not fit in what is free goes to the CPU, without asking Windows to page other programs out |
+| `CHARSIU_MEM_MAKE_ROOM` | 512 (MB it may still be short) through `charsiu` on an RK3576, else 0 | a model that does not fit in what is free goes to the CPU, without asking Windows to page other programs out |
 | `CHARSIU_MCDM_CACHED` | 1 | MCDM only: write-combined heaps (the arm `uncached` turns off only this) |
 
 ## One process at a time, and GpuMmu
