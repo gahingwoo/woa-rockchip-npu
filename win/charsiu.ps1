@@ -407,13 +407,11 @@ function Set-RunEnvironment([string]$Model = '') {
                 # int4 needs the model's step table: the published one, if
                 # there is one, before charsiu makes its own in minutes
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
-                # Windows pages other programs out for a model. When one does
-                # not fit in what is free, charsiu asks Windows for the room
-                # first, instead of using the CPU, a quarter as fast, because a
-                # browser is open. It may then still be 640 MB short: Windows
-                # goes on while the model loads. About 1 GB short, a TaishanPi
-                # 3M stopped answering.
-                Set-EnvDefault CHARSIU_MEM_MAKE_ROOM 640
+                # Windows pages other programs out for a model. So one that
+                # needs at most 60 % of the board's memory runs whole on the
+                # NPU, also with a browser open and next to nothing free. By
+                # what is free it would run on the CPU, a quarter as fast.
+                Set-EnvDefault CHARSIU_MEM_SHARE 60
                 # Every layer at 4 bits, or some at 8 bits where charsiu has a
                 # choice for the model: more accurate, slower, more memory.
                 # [npu] accurate = yes or no decides, and CHARSIU_ACCURATE from
