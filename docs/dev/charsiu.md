@@ -22,8 +22,8 @@ With options:
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 ```
 
-This repository has no release of its own; users get charsiu from woa-rockchip's
-tools package ([use](../use.md)). This installer needs the CI artifacts:
+Users get charsiu with Rockchip Tools ([use](../use.md)). This installer needs the
+files of a [release](https://github.com/gahingwoo/woa-rockchip-npu/releases/latest) or a CI run:
 `--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`.
 
 | Option | What it does |

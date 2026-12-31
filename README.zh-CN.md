@@ -18,7 +18,7 @@ RK3588 和 RK3576 的 NPU 在 Windows on Arm 上已经能用。这里是它的�
 
 ## 使用
 
-正式版在 [woa-rockchip 的发布页](https://github.com/gahingwoo/woa-rockchip/releases/latest)下载，驱动包和工具包都包含 NPU 支持。
+Rockchip Tools 会装好驱动和 charsiu。编译或测试用的文件在本仓库的[发布页](https://github.com/gahingwoo/woa-rockchip-npu/releases/latest)。
 
 1. 打开 [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest)，在“更新”页点**全部更新**，然后重启。
 2. 打开命令提示符，运行 `charsiu pull` 查看模型列表，再运行 `charsiu pull <名字>` 下载一个。

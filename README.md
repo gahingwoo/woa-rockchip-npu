@@ -28,9 +28,9 @@ newest Windows is 23H2, it is a KMDF driver. [How the MCDM driver works](docs/de
 
 ## Use it
 
-Download the release from
-[woa-rockchip](https://github.com/gahingwoo/woa-rockchip/releases/latest): its
-driver package and tools package include the NPU.
+Rockchip Tools installs the driver and charsiu. The files are also on the
+[releases page](https://github.com/gahingwoo/woa-rockchip-npu/releases/latest),
+for those who build or test.
 
 1. Open [Rockchip Tools](https://github.com/gahingwoo/rockchip-tools/releases/latest),
    choose **Update all** on the page Updates, and restart.

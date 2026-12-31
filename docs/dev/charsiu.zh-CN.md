@@ -18,7 +18,7 @@ irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsi
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsiu-install.ps1))) --dry-run
 ```
 
-本仓库没有自己的正式版，用户从 woa-rockchip 的工具包得到 charsiu（见[使用](../zh-CN/use.md)）。这个安装脚本要给它 CI 产物：`--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`。
+用户通过 Rockchip Tools 得到 charsiu（见[使用](../zh-CN/use.md)）。这个安装脚本要给它[正式版](https://github.com/gahingwoo/woa-rockchip-npu/releases/latest)或 CI 的文件：`--zip charsiu-windows-arm64.zip --driver rknpu-windows-arm64.zip`。
 
 | 参数 | 作用 |
 |---|---|
