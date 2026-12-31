@@ -633,6 +633,14 @@ jobs:
         with:
           name: rknpu-windows-arm64
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: rknpumcdm-arm64
+          path: rknpumcdm
+      - name: The RK3588 driver as a zip, and checksums of everything
+        run: |
+          (cd rknpumcdm && test -f rknpumcdm/rknpumcdm.sys && zip -qr ../dist/rknpumcdm-arm64.zip .)
+          cd dist && sha256sum *.zip | tee SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
