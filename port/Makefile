@@ -105,7 +105,7 @@ $(B)/win/npu_gemm_test.exe: $(CHARSIU)/tools/npu_gemm_test.c $(LLM_WIN) $(DEV_WI
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS)
 
 # charsiu serve: the same OpenAI endpoint as on Linux, over Winsock
-$(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(LLM_WIN) $(INT4_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | spawn.h $(B)/win
+$(B)/win/charsiu_serve.exe: $(CHARSIU)/tools/charsiu_serve.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c $(LLM_WIN) $(INT4_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | spawn.h $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) -lws2_32 $(WRAP)
 
 # the int4 step table of a model that has none, started by int4_prepare.c in
