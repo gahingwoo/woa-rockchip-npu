@@ -561,6 +561,8 @@ jobs:
           Copy-Item LICENSE (Join-Path $mout LICENSE.txt) -Force
           $mdv = Select-String -Path (Join-Path $mdrv 'rknpumcdm.inf') -Pattern '^DriverVer' | Select-Object -First 1
           Write-Host "::notice::rknpumcdm $($mdv.Line)"
+          # see rknpumcdm.vcxproj: with the hour in front the NPU did not start
+          if ($mdv.Line -notmatch ',\s*1\.\d+\.\d+\.\d+\s*$') { throw "rknpumcdm.inf: DriverVer does not begin with 1: $($mdv.Line)" }
           "MSTAGE=$mout" >> $env:GITHUB_ENV
 
           Remove-Item $pfx -Force

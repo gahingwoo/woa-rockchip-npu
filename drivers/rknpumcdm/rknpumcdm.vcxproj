@@ -75,6 +75,10 @@
     <Inf>
       <SpecifyArchitecture>true</SpecifyArchitecture>
       <Architecture>arm64</Architecture>
+      <!-- DriverVer: 1, then the UTC time. Without this stampinf puts the hour
+           first, and Windows refused 22.49.42.574 (CM_PROB_FAILED_ADD,
+           0xC0000182), probably because it took the 22 for a WDDM version. -->
+      <TimeStamp>$([System.DateTime]::UtcNow.ToString('1.H.m.s'))</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 
