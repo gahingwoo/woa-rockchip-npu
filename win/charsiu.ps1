@@ -393,8 +393,11 @@ function Set-RunEnvironment([string]$Model = '') {
         # the int4 step tables charsiu makes itself (int4_prepare.c): for this
         # user, beside the models folder
         Set-EnvDefault CHARSIU_ACLIP_DIR (Get-AclipDir)
-        $cal = Get-Ini 'npu' 'aclip_selfcal'
-        if ($cal) { Set-EnvDefault CHARSIU_ACLIP_SELFCAL $(if (Test-Yes $cal) { '1' } else { '0' }) }
+        # yes is what charsiu's own configs were installed with, so nobody
+        # chose it: like auto, and like nothing, charsiu decides.
+        $cal = "$(Get-Ini 'npu' 'aclip_selfcal')".Trim().ToLowerInvariant()
+        if ($cal -eq 'always') { Set-EnvDefault CHARSIU_ACLIP_SELFCAL 1 }
+        elseif ($cal -and $cal -ne 'auto' -and -not (Test-Yes $cal)) { Set-EnvDefault CHARSIU_ACLIP_SELFCAL 0 }
         if (Test-Yes (Get-Ini 'npu' 'plain_int4')) { Set-EnvDefault CHARSIU_NPU_W4_ACLIP 0 }
         $is3588 = $dev.Id -like 'ACPI\RKCP3588\*'
         if (-not $is3588) {
@@ -404,8 +407,8 @@ function Set-RunEnvironment([string]$Model = '') {
                 Say 'rk3576: int8 weights, because [npu] weights = int8'
             } else {
                 Set-EnvDefault CHARSIU_NPU_W4V 1
-                # int4 needs the model's step table: the published one, if
-                # there is one, before charsiu makes its own in minutes
+                # int4 answers best with the model's step table: the published
+                # one, if there is one
                 if ($Model -and $env:CHARSIU_NPU_W4V -eq '1' -and -not (Test-Path Env:CHARSIU_NPU_W4_ACLIP)) { Get-RunTable $Model }
                 # Windows pages other programs out for a model. So one that
                 # needs at most 60 % of the board's memory runs whole on the
@@ -418,7 +421,12 @@ function Set-RunEnvironment([string]$Model = '') {
                 # Charsiu Desktop before it; without either, $NeedsAccurate.
                 # "none", because PowerShell cannot pass an empty value on.
                 $acc = $env:CHARSIU_ACCURATE; if (-not $acc) { $acc = "$(Get-Ini 'npu' 'accurate')" }
-                $mix = if ($acc) { Test-Yes $acc } else { $Model -and $NeedsAccurate -contains [IO.Path]::GetFileName($Model) }
+                # A model without a table needs charsiu's 8-bit layers to make
+                # sense at all, and a Qwen2 runs without the one it has
+                # (charsiu_r76_notable).
+                $name = if ($Model) { [IO.Path]::GetFileName($Model) } else { '' }
+                $table = $Model -and (Test-Path -LiteralPath "$Model.aclip") -and $name -notmatch '^qwen2'
+                $mix = if ($acc) { Test-Yes $acc } else { $Model -and (-not $table -or $NeedsAccurate -contains $name) }
                 if (-not $mix) { Set-EnvDefault CHARSIU_NPU_INT8_LAYERS none }
             }
         } else {

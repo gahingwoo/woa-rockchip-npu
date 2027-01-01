@@ -1,28 +1,20 @@
 /*
- * int4_prepare.c - no int4 on the RK3576 without the model's step table
+ * int4_prepare.c - a model's own step table on the RK3576, when asked for
  *
- * int4 weights with plain steps can loop or answer nonsense (Qwen2.5-1.5B
- * Q4_0 on a TaishanPi 3M, 2026-12-24). charsiu takes the steps from a table:
- * the published one beside the model, or one it makes itself with
- * charsiu_calibrate, which it starts with fork(). There is no fork on
- * Windows, so the table was never made and the model ran plain.
+ * int4 weights take their steps from a table: the published one beside the
+ * model, or one charsiu makes itself with charsiu_calibrate. Without either
+ * charsiu runs the layers that int4 hurts most at eight bits and answers
+ * sensibly (charsiu_r76_notable, 2026-12-31), so nobody has to wait for a
+ * table any more. Who wants one all the same sets CHARSIU_ACLIP_SELFCAL=1
+ * ([npu] aclip_selfcal = always). charsiu then starts charsiu_calibrate with
+ * fork(), which Windows does not have.
  *
- * This stands in front of llama_load in charsiu_run and charsiu_serve (the
- * linker's --wrap). When int4 is asked for on an RK3576 and the model has no
- * table it does, before the model is loaded, so that it is in memory once:
+ * So this stands in front of llama_load in charsiu_run and charsiu_serve (the
+ * linker's --wrap) and makes the table before the model is loaded, so that it
+ * is in memory once. When that is not possible it says why, and charsiu does
+ * what it does without a table. The RK3588 needs nothing here.
  *
- *   1. make the table: charsiu_calibrate, the same program and rules as on
- *      Linux, once a model and a user. By itself only on a board with more
- *      than 4 GB and enough of it free; with 4 GB when the user asks;
- *   2. else int8 weights on the NPU, if they fit;
- *   3. else the CPU.
- *
- * Each says so. Plain int4 steps are used only when asked for:
- * CHARSIU_NPU_W4_ACLIP=0 ([npu] plain_int4 = yes in config.ini). The RK3588
- * needs nothing here: charsiu runs int8 there when a model has no table.
- *
- *   CHARSIU_ACLIP_SELFCAL    0 makes no table, 1 makes one with 4 GB too
- *                            ([npu] aclip_selfcal = no, yes)
+ *   CHARSIU_ACLIP_SELFCAL    1 makes the table of a model that has none
  *   CHARSIU_ACLIP_DIR        where the tables are, NAME.MD5.aclip; without it
  *                            %LOCALAPPDATA%\charsiu\aclip
  *   CHARSIU_MEM_AVAIL_MB     stands in for the free memory (charsiu's own)
@@ -41,7 +33,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -51,46 +42,15 @@
 
 #define MB (1ull << 20)
 
-/*
- * charsiu is getting a default of its own for int4 without a table (eight-bit
- * k and v, narrower groups). When the pinned charsiu has it, set this to 1:
- * steps 2 and 3 are then left to charsiu, and only making the table, the
- * choice of plain int4 and the names below stay here.
- */
-#ifndef INT4_NO_TABLE_IS_CHARSIUS
-#define INT4_NO_TABLE_IS_CHARSIUS 0
-#endif
-
-/*
- * Files that answer poorly with int4 weights even with a step table, and the
- * file of charsiu's list to take instead. By name and size: the name alone is
- * another author's file too.
- */
-#ifndef POOR_QWEN_SIZE                   /* int4test.sh's stand-in is smaller */
-#define POOR_QWEN_SIZE 1066227232ull
-#endif
-static const struct {
-	const char *file;
-	uint64_t size;
-	const char *better;
-} poor[] = {
-	{ "qwen2.5-1.5b-instruct-q4_0.gguf", POOR_QWEN_SIZE, "qwen2.5-1.5b-q4" },
-};
-
 int __real_llama_load(struct llama_model *m, const char *path);
 int __wrap_llama_load(struct llama_model *m, const char *path);
 
 /*
- * What a step costs, a weight (parameter). Measured with CALIBRATE_PEAK by
- * port/test/calibrate.ps1 on Windows on Arm; the int8 figure is one byte a
- * weight on the device and the coefficients and scales beside it, with the
- * host's copy given back (charsiu's memory plan, src/membudget.c).
+ * What making a table costs, a weight (parameter). Measured with
+ * CALIBRATE_PEAK by port/test/calibrate.ps1 on Windows on Arm.
  */
 #define CAL_BYTES       1.1
 #define CAL_FIXED       (600 * MB)
-#define SMALL_BOARD     (4608 * MB)     /* 4 GB and what firmware leaves of it */
-#define INT8_BYTES      1.2
-#define INT8_FIXED      (768 * MB)      /* KV at 2048 tokens, buffers, and its margin */
 
 static uint64_t mem_free(void)
 {
@@ -209,13 +169,10 @@ static void undo(void)
 
 	if (!was)
 		return;
-	if (!strcmp(was, "cpu")) {
-		setenv("CHARSIU_NPU", "1", 1);
-		setenv("CHARSIU_NPU_QUANT", "1", 1);
-	}
+	if (!strcmp(was, "none"))
+		setenv("CHARSIU_ACLIP_SELFCAL", "1", 1);
 	if (!strcmp(was, "table"))
 		unsetenv("CHARSIU_NPU_W4_ACLIP");
-	setenv("CHARSIU_NPU_W4V", "1", 1);
 	unsetenv("CHARSIU_PORT_INT4");
 }
 
@@ -240,7 +197,6 @@ static void prepare(const char *path)
 	char md5[33], out[1024];
 	struct stat sb;
 	uint64_t w, avail, need;
-	const char *sc = getenv("CHARSIU_ACLIP_SELFCAL"), *better = NULL;
 	int near;
 
 	base = base ? base + 1 : path;
@@ -256,6 +212,8 @@ static void prepare(const char *path)
 				"[npu] plain_int4); a model can loop or answer nonsense with them\n");
 		return;
 	}
+	if (!charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 0))
+		return;
 	if (stat(path, &sb) || !(w = weights_of(path)) || charsiu_model_md5(path, md5))
 		return;                 /* not a model: llama_load says why */
 	near = beside(path, md5, (uint64_t)sb.st_size);
@@ -266,27 +224,13 @@ static void prepare(const char *path)
 	if (out[0] && !charsiu_aclip_sealed_for(out, md5, (uint64_t)sb.st_size))
 		goto have;
 
-	for (size_t i = 0; i < sizeof(poor) / sizeof(poor[0]); i++)
-		if (!strcasecmp(base, poor[i].file) && (uint64_t)sb.st_size == poor[i].size)
-			better = poor[i].better;
 	avail = mem_free();
 	need = (uint64_t)((double)w * CAL_BYTES) + CAL_FIXED;
-	if (better) {
-		fprintf(stderr, "charsiu: %s answers poorly with int4 weights, with a step table "
-			"too. The same model from charsiu's list does not: charsiu pull %s\n",
-			base, better);
-	} else if (!out[0]) {
+	if (!out[0]) {
 		fprintf(stderr, "charsiu: no folder for an int4 step table (CHARSIU_ACLIP_DIR)\n");
-	} else if (!charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 1)) {
-		fprintf(stderr, "charsiu: %s has no int4 step table, and making one is off "
-			"(CHARSIU_ACLIP_SELFCAL=0 or [npu] aclip_selfcal)\n", base);
 	} else if (grp && *grp && strcmp(grp, "1024")) {
 		fprintf(stderr, "charsiu: %s has no int4 step table, and one is made only for "
 			"[npu] kslice = 1024\n", base);
-	} else if (!(sc && *sc) && port_mem_total() && port_mem_total() < SMALL_BOARD) {
-		fprintf(stderr, "charsiu: %s has no int4 step table. charsiu can make one, in "
-			"about %.0f minutes and %llu MB of memory: [npu] aclip_selfcal = yes\n", base,
-			(double)w * 330e-9 / 60.0 + 0.5, (unsigned long long)(need / MB));
 	} else if (avail && avail < need) {
 		fprintf(stderr, "charsiu: %s has no int4 step table, and making one takes about "
 			"%llu MB of memory; %llu MB are free\n", base,
@@ -300,28 +244,9 @@ static void prepare(const char *path)
 		    !charsiu_aclip_sealed_for(out, md5, (uint64_t)sb.st_size))
 			goto have;
 	}
-
-	if (INT4_NO_TABLE_IS_CHARSIUS) {
-		/* and charsiu's own fork is not tried after ours */
-		setenv("CHARSIU_ACLIP_SELFCAL", "0", 1);
-		return;
-	}
-	avail = mem_free();
-	need = (uint64_t)((double)w * INT8_BYTES) + INT8_FIXED;
-	setenv("CHARSIU_NPU_W4V", "0", 1);
-	unsetenv("CHARSIU_NPU_W4");
-	if (!avail || avail >= need) {
-		fprintf(stderr, "charsiu: no int4 step table: int8 weights on the NPU for this model\n");
-		setenv("CHARSIU_PORT_INT4", "int8", 1);
-	} else {
-		fprintf(stderr, "charsiu: no int4 step table, and int8 weights take about %llu MB; "
-			"%llu MB are free: this model runs on the CPU\n",
-			(unsigned long long)(need / MB), (unsigned long long)(avail / MB));
-		setenv("CHARSIU_NPU", "0", 1);
-		/* with this left on, the CPU imitates the NPU, slowly */
-		unsetenv("CHARSIU_NPU_QUANT");
-		setenv("CHARSIU_PORT_INT4", "cpu", 1);
-	}
+	/* charsiu does without, and does not try its own fork after this */
+	setenv("CHARSIU_ACLIP_SELFCAL", "0", 1);
+	setenv("CHARSIU_PORT_INT4", "none", 1);
 	return;
 have:
 	/* charsiu finds the table there itself, unless another file's lies

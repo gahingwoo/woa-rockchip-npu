@@ -37,18 +37,15 @@ one line. Two settings under `[npu]` in `config.ini`:
   The text is the same. It can be faster with small models, but it keeps the
   CPU busy.
 
-On the RK3576 a model without a step table runs with 8-bit weights, or on the
-CPU when they do not fit in memory; both are slower, and charsiu says which.
-Most models `charsiu pull` lists come with their table, so prefer one of
-those. For Qwen3-0.6B, Llama, SmolLM2 and Gemma models `accurate = yes`
+On the RK3576 most models `charsiu pull` lists come with their step table, so
+prefer one of those. For Qwen3-0.6B, Llama, SmolLM2 and Gemma models `accurate = yes`
 under `[npu]` keeps some layers at 8 bits: more accurate answers, about 10 %
 slower. Gemma 3 1B, Qwen3-0.6B Q8_0 and SmolLM2 1.7B do so
 unless it says `no`.
 
-For another model charsiu can make the table, once, in several minutes
-(about 9 for a 1.7B model): it does so by itself on a board with more than
-4 GB of memory, and with 4 GB when `aclip_selfcal = yes` is under `[npu]` in
-`config.ini`. Stop charsiu to cancel it.
+A model without a table runs partly at 8 bits by itself. With
+`aclip_selfcal = always` under `[npu]` in `config.ini` charsiu makes the table,
+once, in several minutes (about 9 for a 1.7B model). Stop charsiu to cancel it.
 
 `charsiu --help` lists the rest. Models are in `%LOCALAPPDATA%\charsiu\models`.
 Beside each one charsiu keeps a second file that makes the next start fast:

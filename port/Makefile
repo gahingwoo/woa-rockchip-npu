@@ -198,7 +198,7 @@ $(B)/host/charsiu_run-fake: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chat
 $(B)/host/charsiu_run-int4: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c \
                             $(CHARSIU)/tools/lineedit.c $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
                             $(LLM) $(DEV_FAKE) int4_prepare.c test/spawn_posix.c | spawn.h $(B)/host
-	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-int4\" -DPOOR_QWEN_SIZE=91893088ull -o $@ $^ -lm -lpthread $(WRAP)
+	$(CC) -O2 -std=c11 $(CPPFLAGS_C) -DCHARSIU_BUILD=\"host-int4\" -o $@ $^ -lm -lpthread $(WRAP)
 
 # charsiu's perplexity tool through the device layer on an NPU that computes
 # (xport_fake.c with RKNPU_FAKE_SIM, charsiu's RK3588 simulator behind it).

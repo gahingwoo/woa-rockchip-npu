@@ -78,15 +78,24 @@ show 3576 '[npu]\naccurate = yes\n' listed.gguf CHARSIU_ACCURATE=0; has CHARSIU_
 show 3576 '' listed.gguf CHARSIU_NPU_INT8_LAYERS=0-1; hasnt CHARSIU_NPU_INT8_LAYERS=none "a caller's own layers"
 show 3588 '' listed.gguf; hasnt CHARSIU_NPU_INT8_LAYERS "an RK3588"
 echo "ok  RK3576: all 4-bit, accurate = yes, the caller's own"
+show 3576 '' other.gguf; hasnt CHARSIU_NPU_INT8_LAYERS "no table"; has CHARSIU_NPU_W4V=1 "no table"; hasnt CHARSIU_ACLIP_SELFCAL "no table"
+show 3576 '[npu]\naccurate = no\n' other.gguf; has CHARSIU_NPU_INT8_LAYERS=none "no table, accurate = no"
+printf 'CSACLIP2 a table\n' > "$T/home/models/qwen2.5-x.gguf.aclip"
+show 3576 '' qwen2.5-x.gguf; hasnt CHARSIU_NPU_INT8_LAYERS "a Qwen2 with a table"; rm "$T/home/models/qwen2.5-x.gguf.aclip"
+echo "ok  RK3576: charsiu's 8-bit layers for a model without a table, and for a Qwen2"
+for v in yes auto; do show 3576 "[npu]\naclip_selfcal = $v\n" other.gguf; hasnt CHARSIU_ACLIP_SELFCAL "aclip_selfcal = $v"; done
+show 3576 '[npu]\naclip_selfcal = always\n' other.gguf; has CHARSIU_ACLIP_SELFCAL=1 "aclip_selfcal = always"
+show 3576 '[npu]\naclip_selfcal = no\n' other.gguf; has CHARSIU_ACLIP_SELFCAL=0 "aclip_selfcal = no"
+echo "ok  aclip_selfcal: only always and no are a choice"
 # the models charsiu's chat check fails at all 4-bit keep the 8-bit layers, and the user wins both ways
 for f in gemma-3-1b-it-Q4_0 Qwen3-0.6B-Q8_0 smollm2-1.7b-instruct-q4_0; do
-	: > "$T/home/models/$f.gguf"
+	: > "$T/home/models/$f.gguf"; printf 'CSACLIP2 a table\n' > "$T/home/models/$f.gguf.aclip"
 	show 3576 '' $f.gguf; hasnt CHARSIU_NPU_INT8_LAYERS "$f"; has CHARSIU_NPU_W4V=1 "$f"
 	show 3576 '[npu]\naccurate = no\n' $f.gguf; has CHARSIU_NPU_INT8_LAYERS=none "$f, accurate = no"
 	show 3576 '' $f.gguf CHARSIU_ACCURATE=0; has CHARSIU_NPU_INT8_LAYERS=none "$f, CHARSIU_ACCURATE=0"
 	show 3576 '[npu]\naccurate = no\n' $f.gguf CHARSIU_ACCURATE=1; hasnt CHARSIU_NPU_INT8_LAYERS "$f, CHARSIU_ACCURATE=1 over the config"
 done
-f=Llama-3.2-1B-Instruct-Q4_0; : > "$T/home/models/$f.gguf"
+f=Llama-3.2-1B-Instruct-Q4_0; : > "$T/home/models/$f.gguf"; printf 'CSACLIP2 a table\n' > "$T/home/models/$f.gguf.aclip"
 show 3576 '' $f.gguf; has CHARSIU_NPU_INT8_LAYERS=none "$f"
 echo "ok  RK3576: the models that need the 8-bit layers, and one that does not"
 # Windows has no HOME, or one without .cache: charsiu needs a folder to remember a model's checksum in

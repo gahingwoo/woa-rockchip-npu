@@ -92,29 +92,26 @@ compare.
 
 ## int4 and the step tables (RK3576)
 
-int4 weights with plain steps can loop or answer nonsense, so
-`port/int4_prepare.c` runs in front of `llama_load` in `charsiu_run.exe` and
-`charsiu_serve.exe` and takes the first of these that works:
+int4 weights with plain steps can loop or answer nonsense. charsiu takes the
+first of these that it has:
 
 1. the published table, `MODEL.gguf.aclip` beside the model (`charsiu pull`
    fetches it and checks its sha256, `$AclipSha` in `charsiu.ps1`, which
    also tries again before a run; `CHARSIU_ACLIP_URL` may name several places);
-2. this user's own table, `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`;
-3. making that table: `charsiu_calibrate.exe`, before the model is loaded, if
-   there is memory for it (about 2.3 GB free for a 1.5B model), and with 4 GB
-   of memory only when `[npu] aclip_selfcal = yes`;
-4. int8 weights on the NPU, if they fit in the free memory;
-5. the CPU.
+   not for a Qwen2, which answers better without;
+2. no table: the layers that int4 hurts most at 8 bits, and groups that divide
+   every row (`charsiu_r76_notable`).
 
-A file known to answer poorly at int4 even with a table (the `poor` list) goes
-to 4 at once, and the better file is named. charsiu is to get a default of its
-own for int4 without a table: with that charsiu pinned, set
-`INT4_NO_TABLE_IS_CHARSIUS` in `int4_prepare.c`, which leaves 4 and 5 to it.
+With `[npu] aclip_selfcal = always` a model without a published table gets one
+of its own: `port/int4_prepare.c` runs in front of `llama_load` in
+`charsiu_run.exe` and `charsiu_serve.exe` and starts `charsiu_calibrate.exe`
+before the model is loaded, if there is memory for it (about 2.3 GB free for a
+1.5B model). The table is `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`. `yes`
+and `auto` leave it to charsiu, which makes none.
 
-Each says what it does on stderr. `[npu] aclip_selfcal = no` leaves out 3,
-`[npu] weights = int8` goes straight to int8, and `[npu] plain_int4 = yes`
+Each says what it does on stderr. `[npu] weights = int8` goes straight to int8, and `[npu] plain_int4 = yes`
 runs int4 without a table. On the RK3576 `charsiu.ps1` sets
-`CHARSIU_NPU_INT8_LAYERS=none`, so every layer is int4;
+`CHARSIU_NPU_INT8_LAYERS=none`, so every layer is int4 when the model has its table;
 `[npu] accurate = yes` (or `CHARSIU_ACCURATE=1`) leaves charsiu's own choice of
 int8 layers, and so do the models in `$NeedsAccurate`, unless it is `no`. `charsiu_calibrate.exe` is charsiu's own program
 (`port/win/calibrate_win.c` starts its two passes, which are forked children

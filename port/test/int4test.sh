@@ -3,10 +3,9 @@
 #
 # CHARSIU_RUN is port/build/host/charsiu_run-int4: charsiu_run with
 # int4_prepare.c in front of llama_load, on the in-memory driver as an RK3576
-# (it computes nothing, so only the CPU's answer is text). MODEL.gguf.aclip,
-# the published step table, has to be beside MODEL. A stand-in for
-# charsiu_calibrate copies it, so what is tested is who gets a table, who gets
-# int8, who gets the CPU, and what is said.
+# (it computes nothing). MODEL.gguf.aclip, the published step table, has to be
+# beside MODEL. A stand-in for charsiu_calibrate copies it, so what is tested
+# is who gets a table, who does without, and what is said.
 #
 # Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0-only
@@ -42,49 +41,31 @@ says() { grep -qF "$1" "$T/e" || fail "$what: did not say '$1'"; }
 silent() { ! grep -qF "$1" "$T/e" || fail "$what: said '$1'"; }
 made() { [ -s "$T/called" ]; }
 
-run 'no room for anything' CHARSIU_MEM_AVAIL_MB=300
-says 'making one takes about'; says 'this model runs on the CPU'
-made && fail "$what: started the calibration"
-cp "$T/o" "$T/o.cpu"
-run 'the CPU itself' CHARSIU_NPU=0 CHARSIU_NPU_QUANT=0 CHARSIU_NPU_W4V=0
-[ -s "$T/o" ] && cmp "$T/o" "$T/o.cpu" || fail "the CPU answers '$(cat "$T/o.cpu")', and with the NPU off '$(cat "$T/o")'"
-echo "ok  too little memory: no table, no int8, the CPU, and it answers"
-
+NT='int4 without a step table'
+run 'nothing said'
+says "$NT"; made && fail "$what: started the calibration"
 run 'tables off' CHARSIU_ACLIP_SELFCAL=0
-says 'making one is off'; says 'int8 weights on the NPU for this model'
+says "$NT"; made && fail "$what: started the calibration"
+run 'nothing said, 4 GB' CHARSIU_MEM_AVAIL_MB=300
 made && fail "$what: started the calibration"
-echo "ok  aclip_selfcal = no: int8"
+echo "ok  no table, nobody asked for one: charsiu does without"
 
-run 'a board with 4 GB' INT4TEST_TOTAL_MB=3900
-made && fail "$what: started the calibration"
-says 'aclip_selfcal = yes'; says 'int8 weights on the NPU for this model'
-run 'a board with 4 GB, asked' INT4TEST_TOTAL_MB=3900 CHARSIU_ACLIP_SELFCAL=1
-made || fail "$what: no calibration"
-says 'making one now, once'; rm "$OWN"
-echo "ok  4 GB: a table only when asked for"
-
-# (the size it is known by is this model's in the host build)
-Q=$T/m/qwen2.5-1.5b-instruct-q4_0.gguf; ln -s "$M0" "$Q"; M1=$M; M=$Q
-run 'a file that is poor at int4'
-made && fail "$what: started the calibration"
-says 'charsiu pull qwen2.5-1.5b-q4'; says 'int8 weights on the NPU for this model'
-M=$M1
-echo "ok  a file that is poor at int4: the better one is named"
-
+run 'no room for a table' CHARSIU_ACLIP_SELFCAL=1 CHARSIU_MEM_AVAIL_MB=300
+says 'making one takes about'; made && fail "$what: started the calibration"
 touch "$T/bad"
-run 'a calibration that fails'
+run 'a calibration that fails' CHARSIU_ACLIP_SELFCAL=1
 made || fail "$what: not started"
-says 'did not finish (status 3)'; says 'int8 weights on the NPU for this model'
+says 'did not finish (status 3)'; says "$NT"
 rm "$T/bad"
-run 'no calibrator' CHARSIU_CALIBRATE="$T/none"
-says 'could not start (No such file or directory)'; says "put this model's step table at $OWN"
-says 'int8 weights on the NPU for this model'
-echo "ok  a calibration that fails or cannot start: int8, and why"
+run 'no calibrator' CHARSIU_ACLIP_SELFCAL=1 CHARSIU_CALIBRATE="$T/none"
+says 'could not start (No such file or directory)'; says "put this model's step table at $OWN"; says "$NT"
+echo "ok  a calibration that cannot start or fails: why, and without"
 
 run 'plain, as asked' CHARSIU_NPU_W4_ACLIP=0
 says 'plain int4 steps, as asked for'; made && fail "$what: started the calibration"
 echo "ok  plain int4 only when asked for, and said"
 
+export CHARSIU_ACLIP_SELFCAL=1
 run 'first run'
 made || fail "$what: no calibration"
 says 'making one now, once'; says "int4 steps from this model's own calibration ($OWN)"; silent 'int8 weights on the NPU'
@@ -103,6 +84,11 @@ run 'the published table'
 made && fail "$what: calibrated"
 says "int4 steps chosen by calibration ($M.aclip)"
 echo "ok  the published table is used; another file's is not"
+
+unset CHARSIU_ACLIP_SELFCAL
+run 'the published table, nothing said'
+made && fail "$what: calibrated"
+says "int4 steps chosen by calibration ($M.aclip)"
 
 run 'no NPU' CHARSIU_NPU=0 CHARSIU_NPU_QUANT=0 CHARSIU_NPU_W4V=0
 silent 'step table'

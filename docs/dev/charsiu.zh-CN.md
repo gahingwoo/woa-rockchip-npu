@@ -49,7 +49,7 @@ irm https://raw.githubusercontent.com/gahingwoo/woa-rockchip-npu/main/win/charsi
 
 默认走 NPU：`charsiu`、`charsiu serve` 和桌面应用按配置的 `[npu]` 设好 NPU 变量。用不了 NPU 时先说明原因，再用 CPU。
 
-RK3576 上的 int4 需要模型的步长表。依次尝试：模型旁边已发布的 `MODEL.gguf.aclip`；本用户自己的 `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`；内存够时在加载模型之前用 `charsiu_calibrate.exe` 制作（4 GB 的板子只在 `[npu] aclip_selfcal = yes` 时做）；内存放得下的 int8；最后是 CPU。每一步都会在 stderr 说明。`[npu] aclip_selfcal = no` 不制作，`weights = int8` 直接用 int8，`plain_int4 = yes` 不带表运行 int4。RK3576 上 `charsiu.ps1` 设 `CHARSIU_NPU_INT8_LAYERS=none`，所有层都是 int4；`[npu] accurate = yes`（或 `CHARSIU_ACCURATE=1`）则由 charsiu 决定哪些层用 int8，`$NeedsAccurate` 里的模型默认如此，写 `no` 可关掉。关掉 NPU（`CHARSIU_NPU=0` 或 `enable = no`）时 `charsiu.ps1` 不再设置 NPU 变量，否则 CPU 会模拟 NPU，慢好几倍。
+RK3576 上的 int4 先用模型旁边已发布的步长表 `MODEL.gguf.aclip`（Qwen2 除外，它不带表答得更好）；没有表时，charsiu 让受 int4 影响最大的几层用 int8（`charsiu_r76_notable`）。写 `[npu] aclip_selfcal = always` 时，`port/int4_prepare.c` 会在加载模型之前用 `charsiu_calibrate.exe` 做一份，放在 `%LOCALAPPDATA%\charsiu\aclip\NAME.MD5.aclip`；`yes` 和 `auto` 都由 charsiu 决定，也就是不做。每一步都会在 stderr 说明。`weights = int8` 直接用 int8，`plain_int4 = yes` 不带表运行 int4。RK3576 上 `charsiu.ps1` 对带表的模型设 `CHARSIU_NPU_INT8_LAYERS=none`，所有层都是 int4；`[npu] accurate = yes`（或 `CHARSIU_ACCURATE=1`）则由 charsiu 决定哪些层用 int8，`$NeedsAccurate` 里的模型默认如此，写 `no` 可关掉。关掉 NPU（`CHARSIU_NPU=0` 或 `enable = no`）时 `charsiu.ps1` 不再设置 NPU 变量，否则 CPU 会模拟 NPU，慢好几倍。
 
 ## 谁能用 NPU
 
