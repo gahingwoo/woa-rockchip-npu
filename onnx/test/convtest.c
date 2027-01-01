@@ -31,6 +31,13 @@
 #define MARGIN    32768u
 #define WAIT_NS   2000000000ll
 
+#if defined(_WIN32) && !defined(RKNPU_FAKE_SIM)
+/* the device layer's note about a crash, which the provider does without too (npu_gemm.c) */
+void charsiu_port_crash_handler_install(void)
+{
+}
+#endif
+
 static uint32_t seed = 1;
 
 static uint32_t rnd(void)
