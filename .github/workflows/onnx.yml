@@ -96,7 +96,7 @@ jobs:
           cp onnx/build/win/rknpu_ep.dll out/
           cp LICENSE out/LICENSE.txt
           [ ! -f docs/dev/onnx.md ] || cp docs/dev/onnx.md out/
-          cp onnx/build/win/rknpu_ep_fake.dll onnx/test/test_ep.py out/test/
+          cp onnx/build/win/rknpu_ep_fake.dll onnx/build/win/convtest.exe onnx/test/test_ep.py out/test/
           (cd out && sha256sum rknpu_ep.dll > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -123,6 +123,8 @@ jobs:
           pip install -q numpy onnx "onnxruntime==$env:ORT_NEW"
           if ($LASTEXITCODE) { exit 1 }
           python ep/test/test_ep.py ep/test/rknpu_ep_fake.dll
+          if ($LASTEXITCODE) { exit 1 }
+          ep/test/convtest.exe
           if ($LASTEXITCODE) { exit 1 }
           # the real library on a machine without the NPU
           python ep/test/test_ep.py ep/rknpu_ep.dll --no-npu

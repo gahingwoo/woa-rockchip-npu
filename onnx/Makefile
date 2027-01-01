@@ -4,7 +4,7 @@
 #   make win       build/win/rknpu_ep.dll for ARM64 Windows, with llvm-mingw
 #                  (LLVM_MINGW=its directory), and rknpu_ep_fake.dll
 #   make host      build/host/: librknpu_ep_fake.so and gemmtest, on Linux
-#   make check     run gemmtest
+#   make check     run gemmtest and convtest
 #   make time      gemmtest --time: the CPU's work around the NPU
 #
 # The fake ones carry port/test/xport_fake.c with charsiu's RK3588 simulator in
@@ -56,7 +56,12 @@ $(B)/win/rknpu_ep.dll: $(B)/win/obj/rknpu_ep.o $(call objs,win/obj,$(COMMON) $(W
 $(B)/win/rknpu_ep_fake.dll: $(B)/win/obj/rknpu_ep.o $(call objs,win/fobj,$(COMMON) $(FAKE) $(PORT)/compat/compat_win.c)
 	$(WBIN)clang++ -shared -o $@ $^ $(WLIBS)
 
-win: $(B)/win/rknpu_ep.dll $(B)/win/rknpu_ep_fake.dll
+# the convolution alone, for a board: convtest.exe --board, --bench
+$(B)/win/obj/npu_conv.o $(B)/win/obj/convtest.o: npu_conv.h
+$(B)/win/convtest.exe: $(call objs,win/obj,test/convtest.c npu_conv.c $(CHARSIU)/src/job_rk3588.c $(PORT)/device_rknpu.c $(WINDEV))
+	$(WBIN)clang -o $@ $^ $(WLIBS)
+
+win: $(B)/win/rknpu_ep.dll $(B)/win/rknpu_ep_fake.dll $(B)/win/convtest.exe
 
 # ---- Linux host
 
@@ -72,9 +77,14 @@ $(B)/host/librknpu_ep_fake.so: $(B)/host/obj/rknpu_ep.o $(call objs,host/obj,$(C
 $(B)/host/gemmtest: $(call objs,host/obj,test/gemmtest.c $(COMMON) $(FAKE))
 	$(CC) -o $@ $^ -lm -lpthread
 
-host: $(B)/host/librknpu_ep_fake.so $(B)/host/gemmtest
+$(B)/host/obj/npu_conv.o $(B)/host/obj/convtest.o: npu_conv.h
+$(B)/host/convtest: $(call objs,host/obj,test/convtest.c npu_conv.c $(CHARSIU)/src/job_rk3588.c $(PORT)/device_rknpu.c $(FAKE))
+	$(CC) -o $@ $^ -lm -lpthread
 
-check: $(B)/host/gemmtest
+host: $(B)/host/librknpu_ep_fake.so $(B)/host/gemmtest $(B)/host/convtest
+
+check: $(B)/host/gemmtest $(B)/host/convtest
+	$(B)/host/convtest
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 $(B)/host/gemmtest
 	# one job's result with a bit wrong must be seen, and nothing else
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_WRONG=7 $(B)/host/gemmtest > $(B)/host/wrong.txt; \
