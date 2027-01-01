@@ -59,9 +59,10 @@ if ($r.Code -eq 0 -and $Table) {
 }
 Check (-not (Get-ChildItem "$T\self.aclip.tmp*")) 'no working folder is left'
 
-"== the front door, a model with no table, as on an RK3576"
+"== the front door, a model with no table, as on an RK3576, and a table asked for"
 $env:CHARSIU_HOME = "$T\home"; $env:CHARSIU_SOC = 'rk3576'; $env:CHARSIU_NPU = '1'; $env:CHARSIU_NO_NPU_HINT = '1'
 $env:CHARSIU_ACLIP_URL = 'http://127.0.0.1:1'      # no published one
+$env:CHARSIU_ACLIP_SELFCAL = '1'                     # [npu] aclip_selfcal = always
 $r = Door @('run', $m, '-p', $Prompt, '-n', '24') "$T\first"
 Get-Content "$T\first.e", "$T\first.o" | Where-Object { $_ -match 'step table|calibrat|int4|int8|CPUs |tok/s' }
 "answer: $(Answer "$T\first")"
