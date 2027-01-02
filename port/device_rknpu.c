@@ -633,6 +633,14 @@ static struct charsiu_device *open_dev(const char *path)
 	}
 
 	user_dc_defaults();
+	/*
+	 * charsiu lets its eight bit device use the main device's files, to save
+	 * rocket's IOMMU switch between two files. rknpu.sys has one page table a
+	 * process, so there is no switch to save here; sharing would only put the
+	 * two devices' jobs into one order. Read after this open (npudev.c).
+	 */
+	if (!getenv("CHARSIU_NPU_ALT_SHARE"))
+		setenv("CHARSIU_NPU_ALT_SHARE", "0", 1);
 	dev = calloc(1, sizeof(*dev));
 	if (!dev) {
 		rkx_close(x);
