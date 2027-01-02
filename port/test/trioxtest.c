@@ -85,7 +85,8 @@ static unsigned char stir;
 static int submit(unsigned i, unsigned n, unsigned out_at)
 {
 	struct charsiu_task t[64];
-	struct charsiu_joblist j = { t, n, &c[i].in.handle, 1, &c[i].out.handle, 1 };
+	struct charsiu_joblist j = { .tasks = t, .task_count = n, .in_handles = &c[i].in.handle, .in_count = 1,
+				     .out_handles = &c[i].out.handle, .out_count = 1 };
 	unsigned long long *w = c[i].reg.map;
 	unsigned k;
 
