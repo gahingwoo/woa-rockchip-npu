@@ -267,30 +267,32 @@ static void emit(struct em *e, unsigned reg, uint32_t v)
 
 /*
  * CNA_CONV_CON2's FEATURE_GRAINS: by its use, rows of input to have before the
- * convolution starts. Two rules are known, and on an RK3588 (2027-01-02) each
- * gave wrong sums now and then where it asks for fewer rows than the other:
+ * convolution starts. 1023 is as many as its 10 bits can ask for. A task here
+ * has at most ROWS rows, and the chip still starts it: every job ended.
+ *
+ * On an RK3588 (2027-01-02, convtest) smaller numbers gave wrong sums now and
+ * then, always from the first or second output row of the image or of a task:
  *
  *   the task's rows + 1, charsiu's for the int32 output
  *       86 x 29 x 12, 38 kernels of 3 x 3, stride 2 down, a top border of 2:
- *       wrong with 30, right with 53
+ *       100 of 100 runs wrong on three cores, 25 of 100 on one
  *   50 + stride + 1, Mesa's ("seems to pass the most tests")
- *       32 x 300 x 4, 32 kernels of 3 x 3, borders of 1, cut into tasks of up
- *       to 128 rows: wrong with 52, right with 129
+ *       32 x 300 x 4, 32 kernels of 3 x 3, borders of 1: 200 of 200
+ *   the larger of these two
+ *       32 x 300 x 8, 38 kernels of 5 x 3, stride 2 down, borders of 2, 1, 0
+ *       and 1: 1 of 4, and no other of 6909 shapes run four times each
+ *   the RK356x compiler's, as charsiu notes it: 232 of 2349 shapes
+ *   200 and 1023: none of the same 6909
  *
- * The RK356x compiler's smaller number, as charsiu notes it, was wrong in 232
- * of 2349 shapes. So this writes the larger of the two. Why a number larger
- * than the task's rows matters is not known.
- *
- * The field has 10 bits. A task has at most ROWS rows and a stride is at most 7
- * (conv_ok), so the number is at most 129 and always fits.
+ * Why it takes more than a task's rows is not known.
  */
-_Static_assert(ROWS + 1 <= 0x3ff, "FEATURE_GRAINS has 10 bits");
-
 static uint32_t grains(const struct conv_shape *s, unsigned ow, unsigned ih)
 {
 	uint32_t v = (16 / ow + 1) * s->sy + s->kh;
 
 	switch (conv_tune.grains) {
+	case CONV_GRAINS_FULL:
+		return 0x3ff;
 	case CONV_GRAINS_MOST:
 		return ih > 50 + s->sy ? ih + 1 : 50 + s->sy + 1;
 	case CONV_GRAINS_MESA:

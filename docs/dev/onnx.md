@@ -4,8 +4,8 @@ Status 2027-01-02: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives int8 matrix products and int8 convolutions of Windows programs
 that load it to the RK3588 NPU. Matrix products gave exact results on a
 TaishanPi 4M. Convolutions have run there too ([below](#convolutions)): the NPU
-won in 3 of 10 shapes measured. A few shapes came out wrong now and then; the
-change meant to cure that has not run on a board yet. The RK3576 is not supported yet.
+won in 3 of 10 shapes measured. Three shapes came out wrong now and then
+until a register got a larger value ([below](#convolutions)). The RK3576 is not supported yet.
 
 ## Which programs, on which board
 
@@ -268,20 +268,23 @@ uses ONNX Runtime's threads from 560 KB on. With that change 256 x 40 x 40 came 
 0.95 of the CPU and nothing else moved much. On several threads 128 x 28 x 28
 varied from 0.35 to 0.65 ms; on one it took 0.28.
 
-**Wrong now and then, not settled.** Two shapes gave wrong sums on the board
-with one of two values of a register, `FEATURE_GRAINS`, and right ones with the
-other, larger one:
+**Wrong now and then.** A register, `FEATURE_GRAINS`, decides whether a
+convolution is always right. Measured on one RK3588 with `convtest --sweep`,
+6909 shapes four times each, and three shapes that had failed:
 
-| Shape | Task's rows + 1, charsiu's | 50 + stride + 1, Mesa's |
-|---|---|---|
-| 86 x 29 x 12, kernels of 3 x 3, stride 2 down, a top border of 2 | wrong | right |
-| 32 x 300 x 4, kernels of 3 x 3, borders of 1 | right | wrong |
+| Value | Result |
+|---|---|
+| task's rows + 1, charsiu's | 86 x 29 x 12, kernels of 3 x 3, stride 2, a top border of 2: wrong in 100 of 100 runs on three cores, 25 of 100 on one |
+| 50 + stride + 1, Mesa's | 32 x 300 x 4, kernels of 3 x 3, borders of 1: wrong in 200 of 200 runs |
+| the larger of the two | 32 x 300 x 8, kernels of 5 x 3, stride 2, a top border of 2: wrong in 1 of 4 runs; the other 6908 shapes right |
+| 200 | all 6909 shapes right |
+| 1023, the largest | all 6909 shapes right |
 
-The plugin now writes the larger of the two. That has not run on a board yet;
-`convtest --sweep` tries it on thousands of shapes, narrow and tall ones too.
-What the register needs is not known, so until then take convolutions as not
-proven. `verify` = `first` can miss an error that comes and goes; `always`
-checks every run, and costs the CPU's time each time.
+The plugin writes 1023. One wrong run in 27636 was found with the value before
+it, so none in as many is not proof; `convtest --soak` runs random shapes for as
+long as it is told, and has not run on a board yet. `verify` = `first` can miss
+an error that comes and goes; `always` checks every run, and costs the CPU's
+time each time.
 
 ## Recommendation
 

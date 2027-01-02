@@ -77,7 +77,10 @@ size_t conv_emit(const struct conv_shape *s, const struct conv_task *t, uint32_t
 struct conv_tune {
 	int grains;                     /* CONV_GRAINS_*, or a number of rows */
 };
-enum { CONV_GRAINS_MOST = 0, CONV_GRAINS_ROWS = -1, CONV_GRAINS_MESA = -2, CONV_GRAINS_VENDOR = -3 };
+enum {
+	CONV_GRAINS_FULL = 0, CONV_GRAINS_ROWS = -1, CONV_GRAINS_MESA = -2, CONV_GRAINS_VENDOR = -3,
+	CONV_GRAINS_MOST = -4
+};
 extern struct conv_tune conv_tune;
 
 /* the same on the CPU, one kernel: the reference */
