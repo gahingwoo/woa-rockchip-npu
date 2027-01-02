@@ -1,7 +1,7 @@
 /*
  * stdlib.h for charsiu on Windows: the CRT's, plus setenv, unsetenv and
- * posix_memalign. The first two
- * which charsiu uses to pass switches between its own files. The CRT's
+ * posix_memalign. charsiu uses the first two
+ * to pass switches between its own files. The CRT's
  * environment is the one getenv reads, so _putenv_s is the whole of it.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
