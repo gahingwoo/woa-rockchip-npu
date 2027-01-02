@@ -1002,6 +1002,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     struct rkx_kmt *holder = NULL;
     unsigned long long held = 0;
     rknpu_mcdm_info m0, m1, mp;
+    rknpu_mcdm_trio_info tr0, tr1, trp;     /* jobs dxgkrnl does not know (CHARSIU_MCDM_TRIO) */
     unsigned int got0, got1;
     static KQS_SNAP ks;
     KQS_THREAD kt;
@@ -1055,6 +1056,8 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
     ts = GetTickCount64();
     if (mcdm_info(adapter, &mp))
         m0 = mp;
+    (void)trio_info(adapter, &tr0);
+    trp = tr0;
     if (atoi(hold) > 0)
         holder = hold_open((unsigned int)atoi(hold), &held);
     if (atoi(with_resets) > 0) {
@@ -1087,11 +1090,13 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         }
         now = GetTickCount64();
         if (mcdm_info(adapter, &m1)) {
+            (void)trio_info(adapter, &tr1);
             printf("burn: %5.1f s, round %u:", (now - t0) / 1000.0, round);
             for (c = 0; c < m1.cores && c < RKNPU_NUM_CORES; c++)
-                printf(" core %u +%u jobs", c, m1.completed[c] - mp.completed[c]);
+                printf(" core %u +%u jobs", c, m1.completed[c] - mp.completed[c] + tr1.completed[c] - trp.completed[c]);
             printf("\n");
             mp = m1;
+            trp = tr1;
         }
     } while (now - t0 < (ULONGLONG)seconds * 1000 && bad < 3);
 
@@ -1117,6 +1122,7 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
         printf("FAIL: MCDM_INFO after the burn\n");
         return 2;
     }
+    (void)trio_info(adapter, &tr1);
     printf("burn: %u rounds in %.1f s, %u failed\n", round, (GetTickCount64() - t0) / 1000.0, bad);
     kqs_print(&ks, (GetTickCount64() - ts) / 1000.0);
     paging_print(&ks, &m0, got0, &m1, got1, (GetTickCount64() - ts) / 1000.0);
@@ -1131,7 +1137,12 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv)
                m1.refused[c] - m0.refused[c], flt,
                m1.preempted[c] - m0.preempted[c], m1.resets[c] - m0.resets[c],
                done / ((GetTickCount64() - t0) / 1000.0));
-        if (flt || (c < ncores && done == 0))
+        if (tr1.started[c] != tr0.started[c])
+            printf("  core %u: %u MCDM_TRIO jobs, not through dxgkrnl (%u started, %u failed, %u rendered because the core "
+                   "was busy), %.0f jobs/s\n", c, tr1.completed[c] - tr0.completed[c], tr1.started[c] - tr0.started[c],
+                   tr1.failed[c] - tr0.failed[c], tr1.busy[c] - tr0.busy[c],
+                   (tr1.completed[c] - tr0.completed[c]) / ((GetTickCount64() - t0) / 1000.0));
+        if (flt || tr1.failed[c] != tr0.failed[c] || (c < ncores && done == 0 && tr1.completed[c] == tr0.completed[c]))
             bad++;
         if (mcdm_m2(&m0, got0) && mcdm_m2(&m1, got1) && m1.engine_resets[c] != m0.engine_resets[c]) {
             printf("  core %u: %u engine resets during the burn (a job timed out)\n", c,
