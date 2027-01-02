@@ -24,6 +24,13 @@
 #define TASK_BYTES (CONV_WORDS * 8u)
 #define CHUNK      128u                 /* pixels of four channels in hand at once */
 #define ITEM_PX    (ITEM_CELLS / 4)     /* pixels of four channels one thread takes, at most */
+/*
+ * A layer that moves fewer bytes than this is packed, started and read on one
+ * thread. On an RK3588 (2027-01-02) one thread was as fast as ONNX Runtime's
+ * several or faster in each of the four layers measured up to 502 KB, and
+ * slower in each of the six from 614 KB on.
+ */
+#define PAR_BYTES  560000u
 #define WINDOW_BYTES (128u << 10)       /* of the CPU's input, laid out for one item */
 
 struct conv_mat {
@@ -217,6 +224,11 @@ void conv_unpack(struct gemm_dev *d, struct conv_mat *t)
 	free(t);
 }
 
+uint64_t conv_moved(const struct conv_shape *s, unsigned cores)
+{
+	return (uint64_t)conv_in_bytes(s) * MIN((s->n + 31) / 32, cores) + conv_out_bytes(s, s->n);
+}
+
 /* an image under way */
 struct run {
 	struct gemm_dev *d;
@@ -282,7 +294,7 @@ static void pack_item(void *v, size_t it)
 	} else {
 		size_t p = (it - 1) % r->aparts * r->astep;
 
-		conv_pack_atoms(&t->s, r->a, r->flip, (unsigned)((it - 1) / r->aparts) * 16, p,
+		conv_pack_atoms(&t->s, r->a, r->flip, r->pad, (unsigned)((it - 1) / r->aparts) * 16, p,
 				MIN(p + r->astep, r->apx), sl->ib->map);
 	}
 	gemm_drain();
@@ -357,6 +369,8 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 		if (!win)
 			return -1;
 	}
+	if (conv_moved(s, d->cores) < PAR_BYTES)
+		par = NULL;
 	memset(&r, 0, sizeof(r));
 	r.d = d;
 	r.t = t;
@@ -368,7 +382,7 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 	r.u.n = s->n;
 	r.u.px = (size_t)t->oh * t->ow;
 	r.u.y = y;
-	r.apx = (size_t)s->h * s->w;
+	r.apx = (size_t)conv_in_rows(s) * s->w;
 	r.astep = ITEM_PX;
 	r.aparts = UP(r.apx, r.astep) / r.astep;
 	r.step = ITEM_PX;
@@ -386,8 +400,7 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 			return -1;      /* no room: the NPU itself is well */
 		}
 	}
-	/* a few microseconds of work are not worth waking a thread for */
-	gemm_spread(conv_in_bytes(s) < 4 * ITEM_CELLS ? NULL : par, pack_item, &r, count(&r, pack_items));
+	gemm_spread(par, pack_item, &r, count(&r, pack_items));
 	gemm_lap(GEMM_PACK, &now);
 	if (!r.bad)
 		gemm_spread(par, start_core, &r, d->cores);
@@ -398,7 +411,7 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 	if (r.bad) {
 		d->dead = 1;
 	} else {
-		gemm_spread(r.u.px * s->n < ITEM_CELLS ? NULL : par, read_item, &r, count(&r, read_items));
+		gemm_spread(par, read_item, &r, count(&r, read_items));
 		gemm_lap(GEMM_SUM, &now);
 	}
 	free(win);

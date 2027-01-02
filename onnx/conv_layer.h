@@ -41,6 +41,12 @@ struct conv_mat *conv_pack(struct gemm_dev *d, const struct conv_shape *s, const
 void conv_unpack(struct gemm_dev *d, struct conv_mat *t);
 
 /*
+ * Bytes the CPU packs and reads for one image on `cores` cores: an input for
+ * each at work, and an int32 a cell
+ */
+uint64_t conv_moved(const struct conv_shape *s, unsigned cores);
+
+/*
  * One image: a is c planes of h x w codes, each less 128 if flip is 0x80; pad
  * is the code the borders read, after that. y: n planes of cells, int32 or
  * bytes as x->scale says.

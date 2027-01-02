@@ -395,6 +395,9 @@ def group_conv():
 # c, h, w, kernels, their size, stride, border: what convtest --bench measured first
 CONVS = ((64, 40, 40, 64, 3, 1, 1), (64, 80, 80, 64, 3, 1, 1), (128, 28, 28, 256, 3, 2, 1),
          (256, 14, 14, 320, 3, 1, 1), (3, 224, 224, 64, 7, 2, 3))
+MEASURED = CONVS + ((64, 20, 20, 64, 3, 1, 1), (64, 28, 28, 64, 3, 1, 1), (128, 40, 40, 128, 1, 1, 0),
+                    (256, 40, 40, 256, 1, 1, 0), (3, 320, 320, 32, 3, 2, 1))
+WON = CONVS[0], CONVS[1], CONVS[3]
 
 
 def bench_conv_model(c, h, w, n, size, stride, pad):
@@ -442,9 +445,11 @@ def group_conv_left_alone():
     big = bench_conv_model(3, 640, 640, 32, 3, 2, 1)
     exact("3 x 640 x 640, the default", *big)
     check("nothing taken", stats()["nodes"] == 0, stats())
-    for shape in CONVS:
+    # the default is where the NPU won on a board, and not where it lost: docs/dev/onnx.md
+    for shape in MEASURED:
+        before = stats()["npu"]
         exact(f"{shape}, the default", *bench_conv_model(*shape), verify="off")
-    check("the measured ones are taken by default", stats()["npu"] == len(CONVS), stats())
+        check(f"{shape}: {'taken' if shape in WON else 'left'} by default", stats()["npu"] - before == (shape in WON), stats())
     before = stats()["nodes"]
     try:
         session(m, True, min_conv_macs="x")
@@ -670,9 +675,7 @@ def group_bench_conv():
     """OrtSession.run's time of one QLinearConv, medians of 20; the stages are means of all runs"""
     print("  QLinearConv: CPU provider ms, NPU ms (of it pack, submit, wait, read and round), CPU / NPU, "
           "NPU ms on one CPU thread")
-    for c, h, w, n, size, stride, pad in CONVS + ((64, 20, 20, 64, 3, 1, 1), (64, 28, 28, 64, 3, 1, 1),
-                                                  (128, 40, 40, 128, 1, 1, 0), (256, 40, 40, 256, 1, 1, 0),
-                                                  (3, 320, 320, 32, 3, 2, 1)):
+    for c, h, w, n, size, stride, pad in MEASURED:
         m, feeds, want = bench_conv_model(c, h, w, n, size, stride, pad)
         ms = []
         for npu, threads in ((False, 0), (True, 0), (True, 1)):

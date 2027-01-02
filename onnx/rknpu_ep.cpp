@@ -82,13 +82,13 @@ struct Options {
 	uint64_t min_weights = 4u << 20;
 	uint64_t min_macs = 0;
 	/*
-	 * Which convolutions. On the same board (2027-01-02) five were measured, of
-	 * 58 M to 236 M multiply-adds, and the NPU won all: by 3 to 7 times where a
-	 * byte the CPU packs or reads stands for 96 multiply-adds or more, by 1.2
-	 * times where for 18 (3 x 224 x 224, kernels of 7 x 7).
+	 * Which convolutions. Ten were measured through this provider on the same
+	 * board (2027-01-02; docs/dev/onnx.md has them). The NPU won three, by 1.6
+	 * to 2 times: 59.0 M multiply-adds and more, 96 and more for each byte the
+	 * CPU packs or reads. It did not win with 57.8 M, nor with 37 a byte.
 	 */
-	uint64_t min_conv_macs = 50000000;
-	uint64_t conv_per_byte = 16;
+	uint64_t min_conv_macs = 58500000;
+	uint64_t conv_per_byte = 64;
 	int verify = 1;                 // 0 off, 1 a node's first NPU run, 2 every run
 };
 
@@ -105,14 +105,12 @@ struct Ep : OrtEp {
 		       (rows < 0 ? 128 : static_cast<uint64_t>(rows)) * n * k >= opt.min_macs;
 	}
 
-	// one image; the bytes: an input for each core at work, and int32 sums
+	// one image
 	bool worth(const conv_shape &s, unsigned oh, unsigned ow) const
 	{
-		uint64_t cells = static_cast<uint64_t>(s.n) * oh * ow, groups = (s.n + 31) / 32;
-		uint64_t macs = cells * s.c * s.kh * s.kw;
-		uint64_t bytes = conv_in_bytes(&s) * (groups < opt.cores ? groups : opt.cores) + cells * 4;
+		uint64_t macs = static_cast<uint64_t>(s.n) * oh * ow * s.c * s.kh * s.kw;
 
-		return macs >= opt.min_conv_macs && macs >= opt.conv_per_byte * bytes;
+		return macs >= opt.min_conv_macs && macs >= opt.conv_per_byte * conv_moved(&s, opt.cores);
 	}
 };
 

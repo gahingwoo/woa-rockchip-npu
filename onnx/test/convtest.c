@@ -12,6 +12,15 @@
  *   convtest --bench   on an RK3588: milliseconds of whole layers, the NPU with
  *                      one core and with all, and what of it is the CPU's work
  *
+ *   convtest --sweep   on an RK3588: kernels of 2, 3, 5 and 7 rows, strides 1
+ *                      to 3, every top and bottom border, each four times with
+ *                      another image, because what it looks for comes and goes.
+ *                      First with every border left to the NPU, for three
+ *                      values of CNA_CONV_CON2's FEATURE_GRAINS; then as the
+ *                      provider runs them, which must be exact. To choose the
+ *                      values: CONVTEST_GRAINS, a list of rows (the input's
+ *                      and one), mesa, vendor and numbers
+ *
  * The simulator says that the program is what this file means by it, not that
  * the chip agrees: that is --board's question.
  *
@@ -120,7 +129,7 @@ static int desk(const struct conv_shape *s, uint8_t flip, int8_t pad)
 	size = out + conv_out_bytes(s, cn);
 	mem = malloc(size);
 	memset(mem, 0x5a, size);
-	conv_pack_in(s, image, flip, 0, UP(s->c, 32u), mem + in);
+	conv_pack_in(s, image, flip, pad, 0, UP(s->c, 32u), mem + in);
 	conv_pack_wt(s, kernels, 0, cn, mem + wt);
 	for (unsigned i = 0; i < n; i++) {
 		size_t words = conv_emit(s, &t[i], (uint32_t)in, (uint32_t)wt, (uint32_t)out, pad, w, CONV_WORDS);
@@ -273,7 +282,7 @@ static int board(const struct conv_shape *s, unsigned cores, uint8_t flip, int8_
 		if (i)
 			memcpy(unit[i].in.map, unit[0].in.map, conv_in_bytes(s));
 		else
-			conv_pack_in(s, image, flip, 0, UP(s->c, 32u), unit[0].in.map);
+			conv_pack_in(s, image, flip, pad, 0, UP(s->c, 32u), unit[0].in.map);
 		charsiu_bo_fini(unit[i].dev, &unit[i].in);
 	}
 	t1 = ms();
@@ -337,6 +346,8 @@ static const struct conv_shape shapes[] = {
 	{ 32, 300, 4, 32, 3, 3, 1, 1, 1, 1, 1, 1 },
 	{ 32, 3, 700, 32, 3, 3, 1, 1, 1, 1, 1, 1 },
 	{ 96, 1, 33, 64, 1, 9, 1, 1, 0, 4, 0, 4 },
+	{ 86, 29, 12, 38, 3, 3, 2, 1, 2, 0, 0, 1 },
+	{ 20, 200, 9, 32, 7, 7, 2, 2, 6, 3, 6, 3 },
 	{ 64, 40, 40, 64, 3, 3, 1, 1, 1, 1, 1, 1 },
 	{ 64, 80, 80, 64, 3, 3, 1, 1, 1, 1, 1, 1 },
 	{ 128, 28, 28, 256, 3, 3, 2, 2, 1, 1, 1, 1 },
@@ -346,11 +357,151 @@ static const struct conv_shape shapes[] = {
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
+/* ---- the borders ----------------------------------------------------------- */
+
+/* channels, width: one with the case that failed, one with rows over 16 pixels, one with fewer channels */
+static const unsigned forms[][2] = { { 86, 12 }, { 86, 20 }, { 38, 12 } };
+static const unsigned tall[] = { 2, 3, 5, 7 }, heights[] = { 9, 29, 150 };
+
+enum { KERNELS = 38, TIMES = 4 };
+
+/* one shape, TIMES times; -1: a job failed. Else how many runs had a wrong cell */
+static int sweep_one(struct gemm_dev *d, const struct conv_shape *s)
+{
+	static uint32_t add[KERNELS];
+	const struct conv_cells x = { add, NULL, NULL, 0, 0 };
+	size_t in = (size_t)s->c * s->h * s->w, cells;
+	unsigned oh, ow, wrong[TIMES] = { 0 }, runs = 0, c0 = ~0u, c1 = 0;
+	struct conv_mat *t;
+	static int8_t *q;
+	int bad = 0;
+	char *rows;
+
+	fill(s);
+	if (!conv_ok(s, &oh, &ow) || !(t = conv_pack(d, s, kernels)))
+		return printf("FAIL  %s: cannot be packed\n", name(s)), -1;
+	q = realloc(q, (size_t)s->n * s->c * s->kh * s->kw);
+	conv_turn(s, kernels, q);
+	cells = (size_t)s->n * oh * ow;
+	want = realloc(want, cells * 4);
+	got = realloc(got, cells * 4);
+	rows = calloc(oh, 1);
+	for (unsigned k = 0; k < TIMES && !bad; k++) {
+		int8_t pad = (int8_t)rnd();
+
+		for (size_t i = 0; i < in; i++)
+			image[i] = (uint8_t)rnd();
+		memset(got, 0x5a, cells * 4);
+		if (conv_layer_cpu(s, q, image, 0x80, pad, &x, want, NULL) || conv_run(d, t, image, 0x80, pad, &x, got, NULL)) {
+			printf("FAIL  %s: the job failed\n", name(s));
+			bad = -1;
+			break;
+		}
+		for (size_t i = 0; i < cells; i++)
+			if (want[i] != got[i]) {
+				unsigned col = (unsigned)(i % ow);
+
+				wrong[k]++;
+				rows[i / ow % oh] = 1;
+				c0 = col < c0 ? col : c0;
+				c1 = col > c1 ? col : c1;
+			}
+		runs += wrong[k] != 0;
+	}
+	if (runs) {
+		printf("wrong %s, output %u x %u: cells %u %u %u %u; columns %u to %u; rows", name(s), oh, ow, wrong[0],
+		       wrong[1], wrong[2], wrong[3], c0, c1);
+		for (unsigned y = 0, n = 0; y < oh; y++)
+			if (rows[y] && n++ < 12)
+				printf(" %u", y);
+			else if (rows[y] && n == 13)
+				printf(" ...");
+		printf("\n");
+	}
+	free(rows);
+	conv_unpack(d, t);
+	fflush(stdout);
+	return bad ? bad : (int)runs;
+}
+
+/* every border with one setting; the number of cases that were wrong, -1: a job failed */
+static int sweep(struct gemm_dev *d, const char *what)
+{
+	int all = 0, cases = 0;
+
+	printf("---- %s\n", what);
+	for (unsigned f = 0; f < COUNT(forms); f++) {
+		unsigned hit[COUNT(tall)][4][7] = { { { 0 } } }, of[COUNT(tall)][4][7] = { { { 0 } } }, any = 0;
+
+		for (unsigned k = 0; k < COUNT(tall); k++)
+			for (unsigned i = 0; i < 3 * COUNT(heights) * tall[k] * tall[k]; i++) {
+				unsigned kh = tall[k], top = i % kh, bottom = i / kh % kh, j = i / kh / kh;
+				struct conv_shape s = { forms[f][0], heights[j % COUNT(heights)], forms[f][1], KERNELS, kh, 3,
+							j / COUNT(heights) + 1, 1, top, 0, bottom, 1 };
+				int r = sweep_one(d, &s);
+
+				if (r < 0)
+					return -1;
+				of[k][s.sy][top]++;
+				hit[k][s.sy][top] += r > 0;
+				any += r > 0;
+				cases++;
+			}
+		printf("%u channels, %u wide: %u cases wrong%s\n", forms[f][0], forms[f][1], any, any ? ", by kernel, stride, top border:" : "");
+		for (unsigned k = 0; k < COUNT(tall); k++)
+			for (unsigned y = 1; y < 4; y++)
+				for (unsigned p = 0; p < tall[k]; p++)
+					if (hit[k][y][p])
+						printf("  kernel %u, stride %u, top %u: %u of %u\n", tall[k], y, p, hit[k][y][p], of[k][y][p]);
+		fflush(stdout);
+		all += (int)any;
+	}
+	printf("%s: %d of %d cases wrong\n", what, all, cases);
+	return all;
+}
+
+static int sweeps(void)
+{
+	const char *e = getenv("CONVTEST_GRAINS");
+	char list[128], *p, *next;
+	struct gemm_dev *d = gemm_open(1);
+	int r = 0;
+
+	if (!d)
+		return fprintf(stderr, "the NPU did not open\n"), 2;
+	snprintf(list, sizeof(list), "%s", e ? e : "rows,mesa,vendor");
+	conv_tune.top_on_npu = 1;
+	for (p = list; *p && r >= 0; p = next) {
+		char what[200];
+
+		next = p + strcspn(p, ",");
+		if (*next)
+			*next++ = 0;
+		conv_tune.grains = !strcmp(p, "rows") ? CONV_GRAINS_ROWS : !strcmp(p, "mesa") ? CONV_GRAINS_MESA :
+				   !strcmp(p, "vendor") ? CONV_GRAINS_VENDOR : atoi(p);
+		if (conv_tune.grains > 1023 || (!conv_tune.grains && strcmp(p, "rows"))) {
+			fprintf(stderr, "CONVTEST_GRAINS: rows, mesa, vendor or 1 to 1023, not %s\n", p);
+			return 2;
+		}
+		snprintf(what, sizeof(what), "all borders on the NPU, grains %s", p);
+		r = sweep(d, what);
+	}
+	if (r >= 0) {
+		memset(&conv_tune, 0, sizeof(conv_tune));
+		r = sweep(d, "as the provider runs them");
+	}
+	gemm_close(d);
+	printf(r < 0 ? "FAIL: stopped\n" : r ? "FAIL: %d\n" : "PASS\n", r);
+	return r != 0;
+}
+
 int main(int argc, char **argv)
 {
 	int on = argc > 1 && !strcmp(argv[1], "--board"), bench = argc > 1 && !strcmp(argv[1], "--bench");
 	unsigned bad = 0, i, c;
 
+	if (argc > 1 && !strcmp(argv[1], "--sweep"))
+		return sweeps();
 	if (!on && !bench) {
 		bad += !requant();
 		bad += !as_charsiu(1, 4, 32, 32) + !as_charsiu(1, 128, 1024, 64) + !as_charsiu(8, 2, 64, 96) + !as_charsiu(16, 16, 256, 128);
