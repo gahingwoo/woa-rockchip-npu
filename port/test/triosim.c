@@ -62,6 +62,9 @@ void sim_on(void)
     if (!NT_SUCCESS(NpuMapNotifyStart()))
         die("the driver does not start");
     sim_start(0);
+    /* TRIOSIM_NPUTRIO=0, TRIOSIM_NPUCHAIN=0: the registry's values, or a driver without them */
+    ad->TrioOn = !(getenv("TRIOSIM_NPUTRIO") && !atoi(getenv("TRIOSIM_NPUTRIO")));
+    ad->ChainOn = !(getenv("TRIOSIM_NPUCHAIN") && !atoi(getenv("TRIOSIM_NPUCHAIN")));
 }
 
 unsigned long long sim_ticks(void) { return (unsigned long long)++now; }

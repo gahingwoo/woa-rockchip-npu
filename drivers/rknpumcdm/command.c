@@ -1382,7 +1382,7 @@ NmRender(
     if (!NT_SUCCESS(status))
         return status;
 
-    chain = rknpu_mcdm_job_chain(&job);
+    chain = a->ChainOn ? rknpu_mcdm_job_chain(&job) : 1;
     NpuLockAcquire(a->Npu.BoLock);
     /* paging on with the driver's table; after a reset this turns it on again */
     status = NpuMmuEnsureLocked(&a->Npu, ctx->Node);
@@ -2510,9 +2510,9 @@ NmMcdmInfo(
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
     /* the paging node's work (nmpage.h) */
     Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_CACHED;
-    if (Info->caps & RKNPU_MCDM_CAP_RENDER)
+    if ((Info->caps & RKNPU_MCDM_CAP_RENDER) && A->TrioOn)
         Info->caps |= RKNPU_MCDM_CAP_TRIO | RKNPU_MCDM_CAP_ACCT;
-    if ((Info->caps & RKNPU_MCDM_CAP_RENDER) && A->Npu.Soc->Soc == RKNPU_SOC_RK3588)
+    if ((Info->caps & RKNPU_MCDM_CAP_RENDER) && A->ChainOn && A->Npu.Soc->Soc == RKNPU_SOC_RK3588)
         Info->caps |= RKNPU_MCDM_CAP_CHAIN;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;

@@ -265,6 +265,10 @@ NmReadKnobs(
     NmLog(A, L"KnobPagingOnNode", A->PagingOnNode);
     A->PatchList = NmQueryParam(A, L"PatchList", 1) != 0;
     NmLog(A, L"KnobPatchList", A->PatchList);
+    A->TrioOn = NmQueryParam(A, L"NpuTrio", 1) != 0;
+    A->ChainOn = NmQueryParam(A, L"NpuChain", 1) != 0;
+    NmLog(A, L"KnobNpuTrio", A->TrioOn);
+    NmLog(A, L"KnobNpuChain", A->ChainOn);
     NmLog(A, L"KnobNpuTemp", A->NpuTemp);
     NmLog(A, L"KnobFaultReport", A->FaultReport);
     NmLog(A, L"KnobResetEngineStrict", A->ResetStrict);

@@ -29,11 +29,11 @@
 /* CHARSIU_MCDM_TRIO=1: jobs of at most this many tasks */
 #define RKX_TRIO_TASKS      16u
 
-/* CHARSIU_MCDM_TRIO: 0 (default) off, 1 on, N > 1 on for jobs of at most N
+/* CHARSIU_MCDM_TRIO: 0 off, 1 (default) on, N > 1 on for jobs of at most N
  * tasks. Returns the most tasks a job may have, 0 for off. */
 static inline unsigned int rkx_trio_tasks_of(const char *v)
 {
-    long n = v && *v ? atol(v) : 0;
+    long n = v && *v ? atol(v) : 1;
 
     return n <= 0 ? 0 : n == 1 ? RKX_TRIO_TASKS : n > RKNPU_MAX_TASKS ? RKNPU_MAX_TASKS : (unsigned int)n;
 }

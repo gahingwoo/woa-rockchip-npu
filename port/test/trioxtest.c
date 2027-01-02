@@ -152,14 +152,26 @@ static void good(unsigned cores, unsigned tasks, int poll)
 
 int main(void)
 {
-	int trio = getenv("CHARSIU_MCDM_TRIO") && atoi(getenv("CHARSIU_MCDM_TRIO")), evict = getenv("TRIOSIM_EVICT") != NULL;
-	unsigned i, k, cores, chain = getenv("CHARSIU_MCDM_CHAIN") ? (unsigned)atoi(getenv("CHARSIU_MCDM_CHAIN")) : 0;
+	/* on without a word, where the driver has them */
+	int trio = (!getenv("CHARSIU_MCDM_TRIO") || atoi(getenv("CHARSIU_MCDM_TRIO"))) &&
+		   !(getenv("TRIOSIM_NPUTRIO") && !atoi(getenv("TRIOSIM_NPUTRIO"))), evict = getenv("TRIOSIM_EVICT") != NULL;
+	unsigned i, k, cores, chain = getenv("CHARSIU_MCDM_CHAIN") ? (unsigned)atoi(getenv("CHARSIU_MCDM_CHAIN")) : 1;
 	unsigned long n;
 	struct charsiu_bo x;
 	int r;
 
 	if (chain == 1)
 		chain = 4;
+	if (getenv("TRIOSIM_NPUCHAIN") && !atoi(getenv("TRIOSIM_NPUCHAIN")))
+		chain = 0;
+	/* and charsiu asks for chains, or does not, before its backend reads this */
+	if (charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3588) {
+		printf("not the RK3588\n");
+		return 1;
+	}
+	CHECK(!strcmp(getenv("CHARSIU_NPU3588_CHAIN"), chain > 1 ? "2" : "0"), "CHARSIU_NPU3588_CHAIN=%s", getenv("CHARSIU_NPU3588_CHAIN"));
+	CHECK(chain < 2 || (getenv("CHARSIU_NPU3588_CHAIN_MAX") && (unsigned)atoi(getenv("CHARSIU_NPU3588_CHAIN_MAX")) == chain),
+	      "CHARSIU_NPU3588_CHAIN_MAX");
 	sim_task = task;
 	open_all();
 	for (i = 0; i < 200; i++)
@@ -250,14 +262,14 @@ int main(void)
 		unsigned got = 0;
 
 		r = rkx_ioctl(x0, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &a, sizeof(a), &got);
-		for (i = 0; i < 1500; i++)
-			good(7, 4, i & 1);              /* over half a second */
+		for (i = 0; i < 900; i++)
+			good(7, 4, i & 1);              /* over a third of a second */
 		r |= rkx_ioctl(x0, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &b, sizeof(b), &got);
 		for (k = 0; k < 3; k++) {
 			unsigned long long ran = b.ran_us[k] - a.ran_us[k], told = b.told_us[k] - a.told_us[k];
 			unsigned n_p = b.acct_packets[k] - a.acct_packets[k];
 
-			CHECK(!r && (on ? told + 250000 > ran && told <= ran + 200000 && n_p >= 4 && n_p <= 8 : !n_p && !told),
+			CHECK(!r && (on ? told + 250000 > ran && told <= ran + 1100000 && n_p >= 2 && n_p <= 6 : !n_p && !told),
 			      "core %u: ran %llu us, told %llu in %u packets", k, ran, told, n_p);
 		}
 		rkx_close(x0);

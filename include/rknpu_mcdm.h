@@ -546,7 +546,8 @@ typedef struct rknpu_mcdm_trio_info {
 #define RKNPU_MCDM_ACCT_MIN_US      4000u
 #define RKNPU_MCDM_ACCT_SPARE_US    2000u           /* the timer may be that late and nothing is overstated */
 #define RKNPU_MCDM_ACCT_MAX_US      150000u         /* far under TdrDelay (2 s) */
-#define RKNPU_MCDM_ACCT_KEEP_US     200000u         /* what is not said by then is dropped */
+#define RKNPU_MCDM_ACCT_KEEP_US     1000000u        /* more than this is not kept for the next ones */
+#define RKNPU_MCDM_ACCT_SOON_US     20000u          /* the transport, after a rendered job has ended one */
 typedef struct rknpu_mcdm_acct {
     unsigned int magic;                 /* RKNPU_MCDM_ACCT_MAGIC */
     unsigned int version;               /* RKNPU_MCDM_TRIO_VERSION */

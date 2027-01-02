@@ -30,16 +30,19 @@
 # asked. A run that asked for int4 and got int8, or had a call refused to
 # the CPU, is marked and the script exits 1.
 #
-#   now        charsiu as it ships in this build
+#   now        charsiu as it ships in this build (MCDM: with trio and chains,
+#              if the driver has them and NpuTrio and NpuChain are not 0)
+#   render     MCDM only: CHARSIU_MCDM_TRIO=0 and CHARSIU_MCDM_CHAIN=0, every
+#              job through D3DKMTRender, one start a task
 #   before     SDOT off, no CPU pinning, write-combined heaps: what every
 #              build up to woa-rockchip-npu f5ba712 did (the control)
 #   no-sdot    pinned, SDOT off
 #   no-pin     SDOT, not pinned
 #   uncached   MCDM only: CHARSIU_MCDM_CACHED=0, write-combined heaps
-#   trio       MCDM only: CHARSIU_MCDM_TRIO=1, small jobs past dxgkrnl; not
-#              run unless it is named (-Arms now,trio)
-#   chain, trio-chain   MCDM only: CHARSIU_MCDM_CHAIN=1, up to 4 tasks from
-#              one start; alone, and with trio. Only when named
+#   trio       MCDM only: small jobs past dxgkrnl, without chains; not run
+#              unless it is named (-Arms now,trio)
+#   chain      MCDM only: up to 4 tasks from one start, every job rendered.
+#              Only when named
 #
 # Every arm also pins CHARSIU_KV16=0, CHARSIU_ATTN_PV_FMA=0 and
 # CHARSIU_NPU3588_LATTN=0, whatever -Weights says: the int8 hash was made so.
@@ -130,17 +133,17 @@ function Bound-Driver {
 
 $ArmEnv = @{
     'now'     = @{}
-    'before'  = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0'; CHARSIU_WIN_SYSFS = '0'; CHARSIU_MCDM_CACHED = '0' }
+    'before'  = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0'; CHARSIU_WIN_SYSFS = '0'; CHARSIU_MCDM_CACHED = '0'; CHARSIU_MCDM_TRIO = '0'; CHARSIU_MCDM_CHAIN = '0' }
     'no-sdot' = @{ CHARSIU_NPU3588_CPU_SDOT = '0'; CHARSIU_CPU_SDOT = '0' }
     'no-pin'  = @{ CHARSIU_WIN_SYSFS = '0' }
     'uncached' = @{ CHARSIU_MCDM_CACHED = '0' }
-    'trio'     = @{ CHARSIU_MCDM_TRIO = '1' }
-    'chain'    = @{ CHARSIU_MCDM_CHAIN = '1'; CHARSIU_NPU3588_CHAIN = '2'; CHARSIU_NPU3588_CHAIN_MAX = '4' }
-    'trio-chain' = @{ CHARSIU_MCDM_TRIO = '1'; CHARSIU_MCDM_CHAIN = '1'; CHARSIU_NPU3588_CHAIN = '2'; CHARSIU_NPU3588_CHAIN_MAX = '4' }
+    'render'   = @{ CHARSIU_MCDM_TRIO = '0'; CHARSIU_MCDM_CHAIN = '0' }
+    'trio'     = @{ CHARSIU_MCDM_TRIO = '1'; CHARSIU_MCDM_CHAIN = '0' }
+    'chain'    = @{ CHARSIU_MCDM_TRIO = '0'; CHARSIU_MCDM_CHAIN = '1' }
 }
-$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'uncached', 'trio', 'chain', 'trio-chain')
-$Named = @('trio', 'chain', 'trio-chain')
-$McdmOnly = @('uncached') + $Named
+$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'uncached', 'render', 'trio', 'chain')
+$Named = @('trio', 'chain')
+$McdmOnly = @('uncached', 'render') + $Named
 $Arms = @($Arms | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($a in $Arms) { if ($ArmOrder -notcontains $a) { Say "STOP: no arm '$a' (one of $($ArmOrder -join ', '))"; exit 1 } }
 

@@ -56,6 +56,8 @@ its error, as at M1, unless `FaultReport` is 1. One process at a time.
 | `NodePerfData` | 1 | 1: answer QAI 24 to 27 (NPU clock, no sensors), which Task Manager's engine graphs need; 0: refuse them |
 | `CoreEngineType` | 0 | engine type of the core nodes: 0 OTHER, 1 3D, 6 COPY, ...; `Core0EngineType` .. `Core2EngineType` set one core |
 | `NpuTemp` | 1 | 0: do not read the NPU temperature |
+| `NpuTrio` | 1 | 0: no MCDM_TRIO for any program on this PC (below): every job is rendered |
+| `NpuChain` | 1 | 0: no chained tasks for any program on this PC (below) |
 
 All are read when the device starts.
 
@@ -209,9 +211,13 @@ the heaps to a memory segment.
 As administrator, with Task Manager open on the NPU 0 page:
 
 ```
+$env:CHARSIU_MCDM_TRIO = '0'
 C:\mcdm\npumcdmtest.exe hang --core 1
 C:\mcdm\npumcdmtest.exe hang --core 0 --burn 30
 ```
+
+`CHARSIU_MCDM_TRIO=0` because dxgkrnl, whose recovery this is, does not know an
+MCDM_TRIO job: without it the driver stops the job itself.
 
 Each run submits one job that never ends (a stream of two zero entries)
 on the given core, waits up to 30 s, prints what recovered it, the System
@@ -259,7 +265,7 @@ stays at 0 and almost all the work is listed as synchronous.
 
 ## Test M3: charsiu over MCDM against KMDF
 
-Switches of charsiu's MCDM transport. All are off by default.
+Switches of charsiu's MCDM transport.
 `CHARSIU_MCDM_FAST=1` turns on the first three, and each switch still
 overrides it.
 
@@ -272,9 +278,9 @@ overrides it.
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
 | `CHARSIU_MCDM_CACHED` | 1 on RK3588 | | 0: write-combined heaps, as before. 1: cached heaps. The driver writes a job's inputs back to memory before it starts and invalidates its outputs when it ends. `npu_cache_test.exe` tests it. Off when `ESCAPE_TASKS` or `ALIST=status` is set, unless this is set to 1; then those two are ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps |
-| `CHARSIU_MCDM_TRIO` | 0 | | 1: the small jobs of a round (at most 16 tasks, one a core) go in one escape and start at once, past dxgkrnl. N > 1: at most N tasks. See "MCDM_TRIO" below |
+| `CHARSIU_MCDM_TRIO` | 1 | | 0: every job is rendered. 1: the small jobs of a round (at most 16 tasks, one a core) go in one escape and start at once, past dxgkrnl. N > 1: at most N tasks. See "MCDM_TRIO" below |
 | `CHARSIU_MCDM_TRIO_ACCT` | 1 | | 0: Task Manager is not told of MCDM_TRIO jobs. Only with `CHARSIU_MCDM_TRIO` |
-| `CHARSIU_MCDM_CHAIN` | 0 | | 1: up to 4 of a job's tasks from one start; N > 1: up to N. See "Chained tasks" below |
+| `CHARSIU_MCDM_CHAIN` | 1 | | 0: one start a task. 1: up to 4 of a job's tasks from one start; N > 1: up to N. See "Chained tasks" below |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
@@ -336,12 +342,15 @@ to try is `PatchList` 0 (the table above): restart the device and run
 
 ## MCDM_TRIO: small jobs past dxgkrnl
 
-Off by default. First board run (TaishanPi 4M, 2027-01-02, Qwen3-0.6B-Q4_0 in
+On by default where the driver offers it. `CHARSIU_MCDM_TRIO=0` turns it off
+for one program, the registry value `NpuTrio` = 0 for every program. By
+default it is also off with `CHARSIU_MCDM_QUEUE` above 1 or
+`CHARSIU_MCDM_ESCAPE_TASKS`. An older driver does not offer it, and an older
+charsiu does not ask. First board run (TaishanPi 4M, 2027-01-02, Qwen3-0.6B-Q4_0 in
 int8, 5 runs): decode 26.94 tok/s without, 30.82 with it, the same logits.
 
 On the Render path a small job pays for the D3DKMTRender call, dxgkrnl's
-scheduler and the fence signal, on each core. With `CHARSIU_MCDM_TRIO=1`
-charsiu's transport keeps the SUBMITs of a round until every core has one
+scheduler and the fence signal, on each core. So charsiu's transport keeps the SUBMITs of a round until every core has one
 (`port/mcdm_trio.h`) and sends them in one escape. The driver
 (`drivers/rknpumcdm/trio.c`) makes the same checks and the same cache
 maintenance as for a Render and starts the jobs at once. Each job's end is
@@ -358,9 +367,9 @@ dxgkrnl does not know these jobs, so:
   yet. The graph follows the real load about 100 ms late. Jobs start and end
   beside the packet. It ends at once for a rendered job, a preemption, a
   reset, a sleep and the end of the process; what is left goes into the next
-  one. It lasts 150 ms at most. Work older than 200 ms is not told.
+  one. It lasts 150 ms at most. At most a second of work is kept to be told.
   `npumcdmtest stats` shows the time the jobs ran and the time the packets
-  told. `CHARSIU_MCDM_TRIO_ACCT=0` turns them off. Not run on a board yet.
+  told. `CHARSIU_MCDM_TRIO_ACCT=0` turns them off.
 - The driver keeps them out of memory that Windows takes back. Before a heap
   leaves the NPU's IOMMU no such job can start, and one that runs, on any
   core, is waited for, or after 250 ms stopped and its core reset.
@@ -376,11 +385,9 @@ and the jobs' times. `npumcdmtest stats` prints the driver's counts. The
 test, with this build's driver and programs:
 
 ```
-$env:CHARSIU_MCDM_TRIO = '1'
 C:\mcdm\npu_cache_test.exe 120
 C:\mcdm\npumcdmtest.exe hang --core 1
-Remove-Item Env:CHARSIU_MCDM_TRIO
-.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Arms now,trio -Out C:\mcdm\trio
+.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Arms now,render,trio -Out C:\mcdm\trio
 ```
 
 `npu_cache_test` must say `PASS`. `hang` must say `stopped by the driver, and
@@ -393,12 +400,12 @@ itself for the `trio` arm. Without it nothing uses any of this.
 
 ## Chained tasks
 
-RK3588 only, off by default. First board run (TaishanPi 4M, 2027-01-02, 4
+RK3588 only, on by default where the driver offers it. `CHARSIU_MCDM_CHAIN=0`
+turns it off for one program, `NpuChain` = 0 for every program. First board run (TaishanPi 4M, 2027-01-02, 4
 runs, with `CHARSIU_MCDM_TRIO`): Qwen3-0.6B-Q8_0 decode 41.72 tok/s without,
 44.59 with it; Llama-3.2-1B-Q4_0 31.93 and 31.96; the same logits. A failure
-inside a chain has not been seen on a board. With `CHARSIU_MCDM_CHAIN` the
-driver links a job's tasks and starts up to 4 of
-them at once, with one interrupt at their end (`drivers/rknpu/npuchain.h`);
+inside a chain has not been seen on a board. The driver links a job's tasks
+and starts up to 4 of them at once, with one interrupt at their end (`drivers/rknpu/npuchain.h`);
 a longer job is several chains. It works for rendered jobs and for
 MCDM_TRIO.
 
@@ -412,12 +419,13 @@ MCDM_TRIO.
 - A fault or a timeout anywhere in a chain fails the whole job, and the core
   is reset. `PC_TASK_STATUS` at a stop inside a chain is in `npumcdmtest
   stats` and in the registry (`ChainStopTaskStatus`): nobody has seen it yet.
-- charsiu's own `CHARSIU_NPU3588_CHAIN` is 0 here unless it is set. 2 makes it
-  ask for chains: they are made, or with `CHARSIU_MCDM_CHAIN` off the submit
-  is an error. 1 is for Linux: the driver refuses those streams.
+- charsiu's own `CHARSIU_NPU3588_CHAIN` follows, unless it is set: 2 and
+  `CHARSIU_NPU3588_CHAIN_MAX` 4 with such a driver, else 0. 2 asks for chains:
+  they are made, or the submit is an error. 1 is for Linux: the driver refuses
+  those streams.
 
 ```
-.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Arms now,trio,trio-chain -Out C:\mcdm\chain
+.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Arms now,render,trio,chain -Out C:\mcdm\chain
 ```
 
 Every row must say `True`, and `npumcdmtest stats` must show chains started,

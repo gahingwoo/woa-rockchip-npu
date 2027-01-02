@@ -1509,11 +1509,28 @@ static void test_trio(void)
     struct rkx_trio_round r;
     unsigned int at, i;
 
-    CHECK(rkx_trio_tasks_of(NULL) == 0 && rkx_trio_tasks_of("") == 0 && rkx_trio_tasks_of("0") == 0);
+    struct rkx_mcdm_cfg c;
+
+    CHECK(rkx_trio_tasks_of(NULL) == RKX_TRIO_TASKS && rkx_trio_tasks_of("") == RKX_TRIO_TASKS && rkx_trio_tasks_of("0") == 0);
     CHECK(rkx_trio_tasks_of("1") == RKX_TRIO_TASKS && rkx_trio_tasks_of("5") == 5 && rkx_trio_tasks_of("-1") == 0);
     CHECK(rkx_trio_tasks_of("1000") == RKNPU_MAX_TASKS);
 
-    CHECK(rkx_mcdm_chain_of(NULL) == 0 && rkx_mcdm_chain_of("0") == 0 && rkx_mcdm_chain_of("1") == 4 &&
+    /* a default gives way to a switch it does not go with; what was asked for does not */
+    rkx_mcdm_cfg_of2(NULL, NULL, NULL, NULL, NULL, NULL, &c);
+    rkx_mcdm_cfg_fast(&c, NULL, 16, NULL);
+    CHECK(c.trio_tasks == 16 && c.chain == 4 && !c.trio_asked && !c.chain_asked);
+    rkx_mcdm_cfg_fast(&c, "0", 0, "0");
+    CHECK(c.trio_tasks == 0 && c.chain == 0 && !c.trio_asked && !c.chain_asked);
+    rkx_mcdm_cfg_of2("1", NULL, NULL, NULL, NULL, NULL, &c);
+    rkx_mcdm_cfg_fast(&c, NULL, 16, NULL);
+    CHECK(c.queue == 4 && c.trio_tasks == 0 && c.chain == 4);
+    rkx_mcdm_cfg_of2(NULL, NULL, NULL, NULL, NULL, "4", &c);
+    rkx_mcdm_cfg_fast(&c, NULL, 16, NULL);
+    CHECK(c.escape_tasks == 4 && c.trio_tasks == 0 && c.chain == 0);
+    rkx_mcdm_cfg_fast(&c, "1", 16, "1");
+    CHECK(c.trio_tasks == 16 && c.chain == 4 && c.trio_asked && c.chain_asked);
+
+    CHECK(rkx_mcdm_chain_of(NULL) == 4 && rkx_mcdm_chain_of("0") == 0 && rkx_mcdm_chain_of("1") == 4 &&
           rkx_mcdm_chain_of("2") == 2 && rkx_mcdm_chain_of("99") == RKNPU_MAX_TASKS);
 
     memset(&r, 0, sizeof(r));

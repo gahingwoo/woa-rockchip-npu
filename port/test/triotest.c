@@ -996,6 +996,7 @@ static void sim_start(int per)
     ad->Dxgk.DxgkCbAcquireHandleData = cb_acquire;
     ad->Dxgk.DxgkCbReleaseHandleData = cb_release;
     /* NmAddDevice */
+    ad->TrioOn = ad->ChainOn = TRUE;
     for (n = 0; n < RKNPU_NUM_CORES; n++)
         KeInitializeSpinLock(&ctx->Core[n].IntLock);
     NmQueueInit(ad);
@@ -1722,9 +1723,13 @@ static void c_acct(void)
     CHECK(t <= RKNPU_MCDM_ACCT_MAX_US + 20 && t > RKNPU_MCDM_ACCT_MAX_US - 1000, "%lld us", t);
     acct(pr[1], 1);
     t = lasts(2000000);
-    CHECK(t < 50000, "then %lld us", t);
+    CHECK(t > RKNPU_MCDM_ACCT_MAX_US - 1000, "then %lld us", t);
+    for (i = 0; i < 12; i++) {          /* and the rest with the next ones */
+        acct(pr[1], 1);
+        lasts(2000000);
+    }
     infos(&ti);
-    CHECK(ti.dropped_us[1] > 700000, "%llu dropped", ti.dropped_us[1]);
+    CHECK(ti.told_us[1] + ti.dropped_us[1] + 5000 > ti.ran_us[1] && ti.dropped_us[1] > 1000 && ti.dropped_us[1] < 100000, "%llu dropped", ti.dropped_us[1]);
     /* a timer far too late: counted, and made up for, not repeated */
     work(20);
     timer_late = 10000 * MHZ;
@@ -1805,6 +1810,25 @@ static void c_chain(void)
     escape(pr[0], IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti));
     CHECK(ti.chain_early == 9 && ti.chain_status != 0xF000, "%u early, 0x%x", ti.chain_early, ti.chain_status);
     chain_tells = 0;
+    /* NpuChain 0, NpuTrio 0: not offered, and not done for one that asks all the same */
+    {
+        struct one o = { pr[1], 1, J_ENDS, 3, 0, NULL, NULL };
+        rknpu_mcdm_info mi;
+
+        ad->ChainOn = FALSE;
+        c0 = n_chains;
+        good_round(3);
+        render_n(pr[1], 1, J_ENDS, 3, 0, &j);
+        CHECK(finish(pr[1], j, 2000) == RKNPU_JOB_DONE && n_chains == c0, "chains with NpuChain 0");
+        escape(pr[0], IOCTL_RKNPU_MCDM_INFO, NULL, 0, &mi, sizeof(mi));
+        CHECK(!(mi.caps & RKNPU_MCDM_CAP_CHAIN) && (mi.caps & RKNPU_MCDM_CAP_TRIO), "caps 0x%x", mi.caps);
+        ad->ChainOn = TRUE;
+        ad->TrioOn = FALSE;
+        CHECK(trio(pr[1], &o, 1, &out) == STATUS_NOT_SUPPORTED && !out.started, "MCDM_TRIO with NpuTrio 0");
+        escape(pr[0], IOCTL_RKNPU_MCDM_INFO, NULL, 0, &mi, sizeof(mi));
+        CHECK((mi.caps & RKNPU_MCDM_CAP_CHAIN) && !(mi.caps & (RKNPU_MCDM_CAP_TRIO | RKNPU_MCDM_CAP_ACCT)), "caps 0x%x", mi.caps);
+        ad->TrioOn = TRUE;
+    }
     /* user mode may not link, whether the driver would or not */
     for (i = 0; i < 4; i++) {
         struct one o = { pr[1], 1, J_ENDS, 2, i & 1 ? BAD_LINK : BAD_MORE, NULL, NULL };

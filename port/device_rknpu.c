@@ -431,15 +431,6 @@ static void user_dc_defaults(void)
 	if (done)
 		return;
 	done = 1;
-	/*
-	 * charsiu's CHARSIU_NPU3588_CHAIN=1, its default on the RK3588 from
-	 * v0.4.5 on, links a job's tasks itself, and the driver refuses a
-	 * stream that does.
-	 * 2 only asks for it (charsiu_joblist.chained): the driver links them,
-	 * with CHARSIU_MCDM_CHAIN.
-	 */
-	if (!getenv("CHARSIU_NPU3588_CHAIN"))
-		setenv("CHARSIU_NPU3588_CHAIN", "0", 1);
 	if (rkx_dc_usable())
 		return;
 	for (i = 0; i < sizeof(nm) / sizeof(nm[0]); i++) {
@@ -458,6 +449,26 @@ static int soc_known;
 static enum charsiu_soc soc_cached;
 static char soc_what[96];
 
+/*
+ * charsiu's CHARSIU_NPU3588_CHAIN=1, its default on the RK3588 from v0.4.5 on,
+ * links a job's tasks itself, and the drivers refuse a stream that does. 2 only
+ * asks for it (charsiu_joblist.chained) and leaves the links to the driver:
+ * that, for jobs of as many tasks as it starts at once, where the driver does
+ * it (rkx_chain), else 0. Before the backend reads them, in charsiu_soc.
+ */
+static void chain_defaults(unsigned chain)
+{
+	char n[16];
+
+	if (getenv("CHARSIU_NPU3588_CHAIN"))
+		return;
+	setenv("CHARSIU_NPU3588_CHAIN", chain > 1 ? "2" : "0", 1);
+	if (chain > 1 && !getenv("CHARSIU_NPU3588_CHAIN_MAX")) {
+		snprintf(n, sizeof(n), "%u", chain);
+		setenv("CHARSIU_NPU3588_CHAIN_MAX", n, 1);
+	}
+}
+
 /* What the driver says, once a process: rknpu_info.soc. */
 static enum charsiu_soc soc_from_driver(char *what, size_t n)
 {
@@ -474,6 +485,7 @@ static enum charsiu_soc soc_from_driver(char *what, size_t n)
 	soc_known = 1;
 	soc_cached = CHARSIU_SOC_UNKNOWN;
 	x = rkx_open(getenv("CHARSIU_ACCEL"), &err);
+	chain_defaults(x ? rkx_chain(x) : 0);
 	if (!x) {
 		snprintf(soc_what, sizeof(soc_what), "no rknpu.sys device (\\\\.\\RKNPU, %d)", err);
 	} else {
@@ -516,6 +528,8 @@ enum charsiu_soc charsiu_soc(char *what, size_t n)
 	user_dc_defaults();
 
 	if (e && *e) {
+		if (!strcmp(e, "rk3588"))
+			(void)soc_from_driver(NULL, 0);         /* chain_defaults */
 		if (what)
 			snprintf(what, n, "CHARSIU_SOC=%s", e);
 		return !strcmp(e, "rk3576") ? CHARSIU_SOC_RK3576
@@ -642,6 +656,7 @@ static struct charsiu_device *open_dev(const char *path)
 	}
 
 	user_dc_defaults();
+	chain_defaults(rkx_chain(x));
 	/*
 	 * charsiu lets its eight bit device use the main device's files, to save
 	 * rocket's IOMMU switch between two files. rknpu.sys has one page table a

@@ -388,7 +388,9 @@ NmTrioDpc(
     for (n = 0; n < NM_CORE_NODES; n++) {
         NM_TRIO *t = &A->Node[n].Trio;
 
-        if (t->Waiters != 0 && !t->Active)
+        /* whoever waits looks again: its job may have ended and the next one
+         * begun before this ran */
+        if (t->Waiters != 0)
             KeSetEvent(&t->Done, IO_NO_INCREMENT, FALSE);
         if (t->Owed == 1)
             KeSetEvent(&A->TrioWake, IO_NO_INCREMENT, FALSE);
@@ -889,7 +891,7 @@ NmTrioOneLocked(
     if (!idle)
         goto busy;
     ar = &NpuOwnerDom((NPU_OWNER)Dev)->Arena[n];
-    chain = rknpu_mcdm_job_chain(&job);
+    chain = A->ChainOn ? rknpu_mcdm_job_chain(&job) : 1;
     status = NpuMmuEnsureLocked(&A->Npu, n);
     if (NT_SUCCESS(status))
         status = NpuMcdmCopyStreamsLocked(&A->Npu, (NPU_OWNER)Dev, n, job.tasks, job.task_count, ar->Kva, ar->Dma,
@@ -972,7 +974,7 @@ NmTrioSubmit(
     }
     if (Dev->Process != PsGetCurrentProcess())
         return STATUS_ACCESS_DENIED;
-    if (!A->Npu.Mmu.On || A->Npu.Soc->Rules->shared_cbuf)
+    if (!A->TrioOn || !A->Npu.Mmu.On || A->Npu.Soc->Rules->shared_cbuf)
         return STATUS_NOT_SUPPORTED;
     /* a reset that a job of dxgkrnl's left on an idle core, as a render does it */
     for (i = 0; i < NM_CORE_NODES; i++)

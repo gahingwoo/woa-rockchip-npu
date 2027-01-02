@@ -208,6 +208,8 @@ $base = @{
     CHARSIU_KV16 = '0'; CHARSIU_ATTN_PV_FMA = '0'; CHARSIU_NPU3588_LATTN = '0'
     CHARSIU_NPU_QUANT = '1'
     CHARSIU_NPU = '1'; CHARSIU_NPU3588_CORES = "$Cores"; CHARSIU_RKNPU_STATS = '1'
+    # the M3 arms are about D3DKMTRender (npu-bench.ps1 has the arms with these on)
+    CHARSIU_MCDM_TRIO = '0'; CHARSIU_MCDM_CHAIN = '0'
 }
 if ($Weights -eq 'int8') { $base['CHARSIU_NPU_W4V'] = '0'; $base['CHARSIU_NPU3588_W4'] = '0' }
 if ($Weights -eq 'int4') {

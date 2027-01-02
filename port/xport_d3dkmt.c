@@ -133,9 +133,9 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
                      getenv("CHARSIU_MCDM_SPIN_US"), getenv("CHARSIU_MCDM_ALIST"),
                      getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
     cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
-    cfg.trio_tasks = rkx_trio_tasks_of(getenv("CHARSIU_MCDM_TRIO"));
+    rkx_mcdm_cfg_fast(&cfg, getenv("CHARSIU_MCDM_TRIO"), rkx_trio_tasks_of(getenv("CHARSIU_MCDM_TRIO")),
+                      getenv("CHARSIU_MCDM_CHAIN"));
     cfg.acct = !(getenv("CHARSIU_MCDM_TRIO_ACCT") && !strcmp(getenv("CHARSIU_MCDM_TRIO_ACCT"), "0"));
-    cfg.chain = rkx_mcdm_chain_of(getenv("CHARSIU_MCDM_CHAIN"));
     return TRUE;
 }
 
@@ -861,6 +861,9 @@ static int render_job(struct rkx_kmt *k, const rknpu_submit_in *s, unsigned long
         return err_of(st);
     k->renders++;
     k->render_us += t1 - t0;
+    /* it has ended the core's accounting packet, if one lasted: the next one soon */
+    if (k->acct && k->said[s->core].t && t1 - k->said[s->core].t < RKNPU_MCDM_ACCT_PERIOD_US - RKNPU_MCDM_ACCT_SOON_US)
+        k->said[s->core].t = t1 - (RKNPU_MCDM_ACCT_PERIOD_US - RKNPU_MCDM_ACCT_SOON_US);
     k->clean_ranges += sync->cleans;
     k->inval_ranges += sync->invals;
     for (i = 0; i < sync->invals; i++)
@@ -934,6 +937,8 @@ static struct {
      * jobs (how long the last one kept had waited by then), sent in parts; and
      * escapes over 200 us, jobs seen over 500 us after the NPU's own time */
     unsigned long long rounds, late, late_us, late_max, split, slow, slow_max, unseen, unseen_max, old_waits;
+    unsigned long long slow_drv;            /* of slow: most of it in the driver */
+    unsigned long long unseen_first, unseen_slept;      /* of unseen: over when first looked at; waited for asleep */
     volatile LONG accts, acct_us;       /* trio_account's packets, and its time */
     unsigned long long own_us;          /* in SUBMIT, this process's part: all but the escape */
     unsigned long long phase_ns[RKNPU_MCDM_TRIO_PHASES], phased;
@@ -991,6 +996,7 @@ static void trio_send(void)
             out.status[i] = st < 0 ? st : h->status < 0 ? h->status : (LONG)0xC0000001;
     trio.sends++;
     trio.jobs += n;
+    trio.slow_drv += t1 - t0 > 200 && out.drv_us > (t1 - t0) / 2;
     trio.started += out.started;
     trio.whole += out.started == RKNPU_MCDM_TRIO_JOBS;
     trio.us += t1 - t0;
@@ -1362,6 +1368,13 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     }
     d = &k->node[p.core];
     done = status_ready(k, slot, w.seqno);
+    /* the first look at it, POLLs too: over already, and it is the caller that came late */
+    if (p.trio && !p.looked) {
+        AcquireSRWLockExclusive(&k->lock);
+        if (k->pend[slot].seq == w.seqno)
+            k->pend[slot].looked = p.looked = done ? 2 : 1;
+        ReleaseSRWLockExclusive(&k->lock);
+    }
     if (p.trio && k->acct) {
         trio_account(k, p.core, !done);
         done = status_ready(k, slot, w.seqno);
@@ -1436,6 +1449,8 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
             rkx_mcdm_stage_add(&trio.stages, &rec, p.render_us, el);
             el = el > rec.hw_us ? el - rec.hw_us : 0;
             trio.unseen += el > 500;
+            trio.unseen_first += el > 500 && p.looked == 2;
+            trio.unseen_slept += el > 500 && p.looked != 2 && slept;
             if (el > trio.unseen_max)
                 trio.unseen_max = el;
             trio.slept += (unsigned int)slept;
@@ -1684,18 +1699,18 @@ static const char *render_init(struct rkx_kmt *k)
             ti.version == RKNPU_MCDM_TRIO_VERSION) {
             k->trio = ti.device;
             k->acct = cfg.acct && (mi.caps & RKNPU_MCDM_CAP_ACCT);
-        } else if (InterlockedIncrement(&said) == 1)
+        } else if (cfg.trio_asked && InterlockedIncrement(&said) == 1)
             fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_TRIO is set, but %s: every job is rendered\n",
-                    cfg.queue != 1 ? "CHARSIU_MCDM_QUEUE is above 1" : "the driver does not have it");
+                    cfg.queue != 1 ? "CHARSIU_MCDM_QUEUE is above 1" : "the driver does not have it, or NpuTrio is 0");
     }
     if (cfg.chain) {
         static LONG said_chain;
 
         if ((mi.caps & RKNPU_MCDM_CAP_CHAIN) && !cfg.escape_tasks)
             k->chain = cfg.chain;
-        else if (InterlockedIncrement(&said_chain) == 1)
+        else if (cfg.chain_asked && InterlockedIncrement(&said_chain) == 1)
             fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_CHAIN is set, but %s: one start a task\n",
-                    cfg.escape_tasks ? "CHARSIU_MCDM_ESCAPE_TASKS is too" : "the driver does not have it");
+                    cfg.escape_tasks ? "CHARSIU_MCDM_ESCAPE_TASKS is too" : "the driver does not have it, or NpuChain is 0");
     }
     k->render = 1;
     return NULL;
@@ -1838,10 +1853,10 @@ static void trio_say(void)
             (double)trio.drv_us / trio.sends, (double)trio.kept_us / trio.jobs, trio.busy, trio.refused, trio.failed);
     fprintf(stderr, "charsiu: rknpumcdm trio rounds: %llu; %llu sent only by the wait for them (%.1f us after their last "
             "SUBMIT, at most %llu), %llu in more than one escape, %llu waits for older jobs; %llu escapes over 200 us "
-            "(at most %llu), %llu jobs seen over 500 us after the NPU's own time (at most %llu); %d accounting packets, "
-            "%.1f us each\n", trio.rounds, trio.late,
+            "(%llu of them mostly in the driver; at most %llu), %llu jobs seen over 500 us after the NPU's own time (at most %llu), %llu of them "
+            "over when first looked at, %llu waited for asleep; %d accounting packets, %.1f us each\n", trio.rounds, trio.late,
             trio.late ? (double)trio.late_us / trio.late : 0.0, trio.late_max, trio.split, trio.old_waits, trio.slow,
-            trio.slow_max, trio.unseen, trio.unseen_max, (int)trio.accts,
+            trio.slow_drv, trio.slow_max, trio.unseen, trio.unseen_max, trio.unseen_first, trio.unseen_slept, (int)trio.accts,
             trio.accts ? (double)trio.acct_us / trio.accts : 0.0);
     if (trio.phased) {
         double p = 1000.0 * (double)trio.phased, drv = 0;

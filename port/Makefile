@@ -325,14 +325,14 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	$(B)/host/triotest
 	@# the whole way, by Render and by MCDM_TRIO; with VidMm taking the heaps before every second or seventh job
 	$(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_TRIO=1 $(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_TRIO_ACCT=0 $(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=2 $(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=7 $(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_CHAIN=1 $(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_CHAIN=3 TRIOSIM_EVICT=3 $(B)/host/trioxtest 2> /dev/null
-	CHARSIU_MCDM_TRIO=1 $(B)/host/npu_cache_test-trio 1 1
-	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_CHAIN=2 $(B)/host/npu_cache_test-trio 1 2
+	CHARSIU_MCDM_TRIO=0 CHARSIU_MCDM_CHAIN=0 $(B)/host/trioxtest 2> /dev/null
+	TRIOSIM_NPUTRIO=0 TRIOSIM_NPUCHAIN=0 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_CHAIN=0 CHARSIU_MCDM_TRIO_ACCT=0 $(B)/host/trioxtest 2> /dev/null
+	TRIOSIM_EVICT=2 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_CHAIN=2 TRIOSIM_EVICT=7 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=0 CHARSIU_MCDM_CHAIN=3 TRIOSIM_EVICT=3 $(B)/host/trioxtest 2> /dev/null
+	$(B)/host/npu_cache_test-trio 1 1
+	CHARSIU_MCDM_TRIO=0 CHARSIU_MCDM_CHAIN=0 $(B)/host/npu_cache_test-trio 1 2
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \
 	    test $$? = 1 && grep -q '^FAIL: ' $(B)/host/stale.txt
 

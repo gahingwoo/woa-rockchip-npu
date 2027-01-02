@@ -217,7 +217,8 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         2 is npu_cache_test's control, which must fail:
  *                         cached, and the outputs are never invalidated
  *
- *   CHARSIU_MCDM_TRIO     0 (default): every job through D3DKMTRender. 1: the
+ *   CHARSIU_MCDM_TRIO     0: every job through D3DKMTRender. 1 (default, with a
+ *                         driver that has it: Device Parameters\NpuTrio): the
  *                         small jobs of a round, one a core, go to the driver
  *                         in one escape and start there at once; no Render,
  *                         scheduler or fence (include/rknpu_mcdm.h MCDM_TRIO).
@@ -225,15 +226,16 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         of at most N tasks (1 stands for 16). dxgkrnl does
  *                         not see these jobs, so Task Manager's NPU graph
  *                         does not by itself: CHARSIU_MCDM_TRIO_ACCT. Works with cached heaps. Off
- *                         with CHARSIU_MCDM_QUEUE above 1
+ *                         with CHARSIU_MCDM_QUEUE above 1, and by default with
+ *                         CHARSIU_MCDM_ESCAPE_TASKS
  *
  *   CHARSIU_MCDM_TRIO_ACCT  1 (default, with CHARSIU_MCDM_TRIO): about every
  *                         100 ms a packet on each core that did such jobs, which
  *                         runs nothing and lasts as long as they ran, so that
  *                         Task Manager's graph is right (rknpu_mcdm_acct). 0:
  *                         none
- *   CHARSIU_MCDM_CHAIN    0 (default): the driver starts a job's tasks one by
- *                         one. 1: it links them in its own copies and starts
+ *   CHARSIU_MCDM_CHAIN    0: the driver starts a job's tasks one by one. 1
+ *                         (default, with a driver that has it: NpuChain): it links them in its own copies and starts
  *                         up to 4 at once, with one interrupt (RK3588 only,
  *                         drivers/rknpu/npuchain.h); N > 1: up to N. Rendered
  *                         jobs and CHARSIU_MCDM_TRIO's alike. Only 2 and 4
@@ -255,6 +257,7 @@ struct rkx_mcdm_cfg {
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
     unsigned int trio_tasks;        /* CHARSIU_MCDM_TRIO (mcdm_trio.h): 0 off */
+    int trio_asked, chain_asked;    /* set, and not to 0: say it when it cannot be */
     int acct;                       /* CHARSIU_MCDM_TRIO_ACCT, default 1 */
     unsigned int chain;             /* CHARSIU_MCDM_CHAIN: tasks a chain, 0 off */
 };
@@ -292,6 +295,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->escape_tasks = 0;
     c->rewait = 1;
     c->trio_tasks = 0;
+    c->trio_asked = c->chain_asked = 0;
     c->acct = 1;
     c->chain = 0;
 }
@@ -385,9 +389,23 @@ static inline int rkx_mcdm_prepped(unsigned long long inval_seq, unsigned long l
 #define RKX_MCDM_CHAIN      4u
 static inline unsigned int rkx_mcdm_chain_of(const char *v)
 {
-    long n = v && *v ? atol(v) : 0;
+    long n = v && *v ? atol(v) : 1;
 
     return n <= 0 ? 0 : n == 1 ? RKX_MCDM_CHAIN : n > RKNPU_MAX_TASKS ? RKNPU_MAX_TASKS : (unsigned int)n;
+}
+
+/* CHARSIU_MCDM_TRIO (the value rkx_trio_tasks_of gave) and _CHAIN into the
+ * switches: a default gives way to one that was set and does not go with it. */
+static inline void rkx_mcdm_cfg_fast(struct rkx_mcdm_cfg *c, const char *trio, unsigned int trio_tasks, const char *chain)
+{
+    c->trio_tasks = trio_tasks;
+    c->chain = rkx_mcdm_chain_of(chain);
+    c->trio_asked = trio && *trio && trio_tasks != 0;
+    c->chain_asked = chain && *chain && c->chain != 0;
+    if (!c->trio_asked && (c->escape_tasks || c->queue != 1))
+        c->trio_tasks = 0;
+    if (!c->chain_asked && c->escape_tasks)
+        c->chain = 0;
 }
 
 /* CHARSIU_MCDM_REWAIT: only "0" turns it off. */
@@ -463,6 +481,7 @@ struct rkx_pend {
     unsigned long long fence;       /* the fence value that follows it; 0: not signalled yet */
     unsigned long long t0;          /* when the Render call began (us) */
     int trio;                       /* not rendered: 1 kept (mcdm_trio.h), 2 started by MCDM_TRIO */
+    int looked;                     /* trio: a WAIT has looked; 2: and it was over */
     unsigned int round;             /* rkx_trio_round.no + 1 when it was kept; 0 rendered */
     int err;                        /* kept, then it could not be started: what its WAIT answers */
 };

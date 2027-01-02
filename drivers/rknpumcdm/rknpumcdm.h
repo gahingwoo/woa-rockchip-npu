@@ -256,6 +256,9 @@ struct _NM_ADAPTER {
     volatile LONG Preempts;
     volatile LONG Resets;
     NM_NODE Node[NM_CORE_NODES];
+    /* Device Parameters\NpuTrio and NpuChain, default 1: 0, and the driver does
+     * not offer MCDM_TRIO, or chains (RKNPU_MCDM_JOB_CHAIN), to anybody */
+    BOOLEAN TrioOn, ChainOn;
     /* MCDM_TRIO (trio.c) */
     LIST_ENTRY Devs;            /* every NM_DEVICE (JobLock) */
     ULONG NextDevId;            /* JobLock */
