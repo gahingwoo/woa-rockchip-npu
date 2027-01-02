@@ -392,7 +392,7 @@ def group_conv():
         exact(f"{c} x {h} x {w}, {n} kernels", *qlinear_conv(
             x, k, np.uint8(120), np.zeros(n, np.int8), 0.02, rng.uniform(0.001, 0.02, n).astype(np.float32), np.uint8,
             {"strides": (stride,) * 2, "pads": (pad,) * 4}, (pad,) * 4, rng.integers(-9999, 9999, n, np.int32)),
-            min_conv_macs=0)
+            min_conv_macs=0, verify="rows", conv_threads="all" if h > w or size == 1 or h == 80 else "one")
     check("no fallback", not stats()["fallback"], stats())
 
 
@@ -402,7 +402,6 @@ CONVS = ((64, 40, 40, 64, 3, 1, 1), (64, 80, 80, 64, 3, 1, 1), (128, 28, 28, 256
 MEASURED = CONVS + ((64, 20, 20, 64, 3, 1, 1), (64, 28, 28, 64, 3, 1, 1), (128, 40, 40, 128, 1, 1, 0),
                     (256, 40, 40, 256, 1, 1, 0), (3, 320, 320, 32, 3, 2, 1))
 WON = CONVS[:4]
-WON_CHECKED = CONVS[2:4]                        # with the check of every run, before it got cheaper
 
 
 def bench_conv_model(c, h, w, n, size, stride, pad):
@@ -451,18 +450,19 @@ def group_conv_left_alone():
     exact("3 x 640 x 640, the default", *big)
     check("nothing taken", stats()["nodes"] == 0, stats())
     # the default is where the NPU won on a board, and not where it lost: docs/dev/onnx.md
-    for verify, won in (("off", WON), ("rows", WON_CHECKED), (None, WON_CHECKED)):
+    for verify in ("off", None):
         for shape in MEASURED:
             before = stats()["nodes"]
             exact(f"{shape}, verify {verify}", *bench_conv_model(*shape), verify=verify)
-            check(f"{shape}, verify {verify}: {'taken' if shape in won else 'left'} by default",
-                  stats()["nodes"] - before == (shape in won), stats())
-    before = stats()["nodes"]
-    try:
-        session(m, True, min_conv_macs="x")
-        check("min_conv_macs=x is refused", stats()["nodes"] == before)
-    except Exception as e:
-        check("min_conv_macs=x is refused", "charsiu:" in str(e), e)
+            check(f"{shape}, verify {verify}: {'taken' if shape in WON else 'left'} by default",
+                  stats()["nodes"] - before == (shape in WON), stats())
+    for bad in ({"min_conv_macs": "x"}, {"conv_threads": 2}):
+        before = stats()["nodes"]
+        try:
+            session(m, True, **({"min_conv_macs": 0} | bad))
+            check(f"{bad} is refused", stats()["nodes"] == before)
+        except Exception as e:
+            check(f"{bad} is refused", "charsiu:" in str(e), e)
 
 
 def convnet(qdq):
@@ -680,15 +680,15 @@ def group_bench_matmul():
     """OrtSession.run's time, medians of 20; the stages are means of all runs"""
     rows_ = (1, 8, 32, 128, 512)
     wins = {}
-    print("  rows x K x N: CPU provider ms, NPU ms (of it pack, submit, wait, sum), CPU / NPU")
+    print("  rows x K x N: CPU provider ms, NPU ms (of it pack, submit, wait, sum), CPU / NPU, NPU ms on one CPU thread")
     for k, n in ((384, 384), (576, 1536), (1024, 1024), (768, 3072), (1536, 2048), (1024, 4096), (2048, 2048),
                  (1024, 8192)):
         b = codes(np.int8, (k, n))
         for rows in rows_:
             m, feeds, want = matmul_integer(codes(np.uint8, (rows, k)), b, None, None)
             ms = []
-            for npu in (False, True):
-                s_ = session(m, npu, **({"min_macs": 0, "verify": "off"} if npu else {}))
+            for npu, threads in ((False, 0), (True, 0), (True, 1)):
+                s_ = session(m, npu, threads=threads, **({"min_macs": 0, "verify": "off"} if npu else {}))
                 before, t = stats(), []
                 for _ in range(21):
                     t0 = time.perf_counter()
@@ -696,11 +696,13 @@ def group_bench_matmul():
                     t.append((time.perf_counter() - t0) * 1e3)
                 check(f"{rows} x {k} x {n}, {'NPU' if npu else 'CPU'}", np.array_equal(got, want))
                 ms.append(sorted(t[1:])[10])
-            after = stats()
-            part = ", ".join(f"{(after[x] - before[x]) / 21e3:.3f}" for x in STAGES)
+                if npu and not threads:
+                    after = stats()
+                    part = ", ".join(f"{(after[x] - before[x]) / 21e3:.3f}" for x in STAGES)
+                del s_                          # and its threads, which would spin beside the next one's
             wins[k * n, rows] = ms[1] < ms[0]
             print(f"  {rows} x {k} x {n} = {rows * k * n / 1e6:.1f} M: {ms[0]:.3f}, {ms[1]:.3f} ({part}), "
-                  f"{ms[0] / ms[1]:.2f}", flush=True)
+                  f"{ms[0] / ms[1]:.2f}, {ms[2]:.3f}", flush=True)
     sizes = sorted({w for w, _ in wins}, reverse=True)
     for rows in rows_:
         won = [w for i, w in enumerate(sizes) if all(wins[x, rows] for x in sizes[:i + 1])]
@@ -710,7 +712,7 @@ def group_bench_matmul():
 
 
 def fast_cpus():
-    """the CPUs that are fast in a loop, and this process kept to them"""
+    """the CPUs that are fast in a loop, all but one, and this process kept to them"""
     windows = sys.platform == "win32"
     if windows:
         k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -736,50 +738,56 @@ def fast_cpus():
         return time.perf_counter() - t0
     took = {c: min(loop() for _ in range(6)) for c in every if on([c])}
     fast = [c for c in took if took[c] < 1.4 * min(took.values())] or every
+    fast = fast[:-1] if len(fast) > 2 else fast  # one is left for the rest of the system
     on(every)
     return fast, on(fast, True)
 
 
 def group_bench_conv():
-    """OrtSession.run's time of one QLinearConv, medians; the four arms take turns, so that a change of the
-    clock or of the CPU meets them all. On the fast CPUs only"""
+    """OrtSession.run's time of one QLinearConv. The arms take turns, so that a change of the clock meets them all,
+    and each turn has a session of its own: the threads of an idle one spin for a while and would take the CPUs of
+    the arm that is measured"""
     fast, kept = fast_cpus()
-    print(f"  CPUs {fast}, a thread each{'' if kept else ' (could not be kept to them)'}; the plugin's loop: "
+    print(f"  CPUs {fast}{'' if kept else ' (could not be kept to them)'}, one fast CPU left free; the plugin's loop: "
           f"{('', 'plain C', 'NEON', 'SDOT')[stats()['loop']]}")
-    print("  QLinearConv: CPU provider ms, NPU ms without the check (of it pack, submit, wait, read and round), "
-          "CPU / NPU, NPU ms on one CPU thread\n"
-          "    with the check, the default: NPU ms, CPU / NPU; the rows checked a run and the check's own ms, all threads "
-          "together; what it adds, and how much of what the NPU saves that is\n"
-          "    UNSTEADY: the CPU provider's own time changed by more than 1.3 times between the turns; do not use the row")
-    arms = ((False, len(fast), ""), (True, len(fast), "off"), (True, 1, "off"), (True, len(fast), "rows"))
+    arms = (("CPU provider", False, {}),
+            ("NPU", True, {"verify": "off"}),
+            ("NPU, checked", True, {}),         # the default
+            ("NPU, checked, conv_threads all", True, {"conv_threads": "all"}))
     turns, runs = 10, 20 if "--long" in sys.argv else 2
+    print(f"  milliseconds of a run: the least, the median of {turns * runs}, and the medians of the steadiest and the "
+          "worst turn; then CPU / NPU by the least and by the median")
     for c, h, w, n, size, stride, pad in MEASURED:
         m, feeds, want = bench_conv_model(c, h, w, n, size, stride, pad)
-        ss = [session(m, npu, threads=threads, **({"min_conv_macs": 0, "verify": verify} if npu else {}))
-              for npu, threads, verify in arms]
         t, spent = [[] for _ in arms], [dict.fromkeys(STATS, 0) for _ in arms]
         for turn in range(turns):
-            for i, s_ in enumerate(ss):
-                s_.run(None, feeds)             # its threads awake, its data near; and the first is checked whole
+            for i, (_, npu, opts) in enumerate(arms):
+                s_ = session(m, npu, threads=len(fast), **({"min_conv_macs": 0} | opts if npu else {}))
+                for _ in range(3):              # the first is checked whole; then its data is near
+                    s_.run(None, feeds)
                 before, block = stats(), []
                 for _ in range(runs):
                     t0 = time.perf_counter()
                     got = s_.run(None, feeds)[0]
                     block.append((time.perf_counter() - t0) * 1e3)
                 after = stats()
-                check(f"{c} x {h} x {w}, {n} kernels, {'NPU' if arms[i][0] else 'CPU'}", np.array_equal(got, want))
-                t[i].append(sorted(block))
+                del s_
+                check(f"{c} x {h} x {w}, {n} kernels, {arms[i][0]}", np.array_equal(got, want))
+                t[i].append(block)
                 for x in STATS:
                     spent[i][x] += (after[x] - before[x]) / (turns * runs)
-        ms = [float(np.median(np.concatenate(b))) for b in t]
-        middle = [b[len(b) // 2] for b in t[0]]
-        part = ", ".join(f"{spent[1][x] / 1e3:.3f}" for x in STAGES)
-        adds, saves = ms[3] - ms[1], ms[0] - ms[1]
-        print(f"  {c} x {h} x {w}, {n} of {size} x {size}, stride {stride} = {want.size * c * size * size / 1e6:.1f} M: "
-              f"{ms[0]:.3f}, {ms[1]:.3f} ({part}), {ms[0] / ms[1]:.2f}, {ms[2]:.3f}\n"
-              f"    {ms[3]:.3f}, {ms[0] / ms[3]:.2f}; {spent[3]['rows']:.0f} rows, {spent[3]['rows_us'] / 1e3:.3f}; "
-              f"{adds:+.3f}, " + (f"{100 * adds / saves:.0f}%" if saves > 0 else "nothing saved") +
-              (f"   UNSTEADY: {min(middle):.3f} to {max(middle):.3f}" if max(middle) > 1.3 * min(middle) else ""), flush=True)
+        least = [min(map(min, b)) for b in t]
+        mid = [float(np.median(b)) for b in t]
+        print(f"  {c} x {h} x {w}, {n} of {size} x {size}, stride {stride} = {want.size * c * size * size / 1e6:.1f} M")
+        for i, (name, npu, _) in enumerate(arms):
+            by = sorted(float(np.median(b)) for b in t[i])
+            line = f"    {name:<31} {least[i]:.3f} {mid[i]:.3f}  ({by[0]:.3f} to {by[-1]:.3f})"
+            if npu:
+                line += f"  {least[0] / least[i]:.2f} {mid[0] / mid[i]:.2f}  pack, submit, wait, read: "
+                line += ", ".join(f"{spent[i][x] / 1e3:.3f}" for x in STAGES)
+            if spent[i]["rows"]:
+                line += f"; the check {spent[i]['rows_us'] / 1e3:.3f} for {spent[i]['rows']:.0f} rows"
+            print(line + ("  UNSTEADY" if by[-1] > 1.3 * by[0] else ""), flush=True)
     check("on the NPU", not stats()["fallback"] and not stats()["wrong"], stats())
 
 

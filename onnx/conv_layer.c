@@ -26,7 +26,7 @@
 #define ITEM_PX    (ITEM_CELLS / 4)     /* pixels of four channels one thread takes, at most */
 /*
  * A layer that moves fewer bytes than this is packed, started and read on one
- * thread. On an RK3588 (2027-01-02) one thread was as fast as ONNX Runtime's
+ * thread, also if the caller offers more. On an RK3588 (2027-01-02) one thread was as fast as ONNX Runtime's
  * several or faster in each of the four layers measured up to 502 KB, and
  * slower in each of the six from 614 KB on.
  */

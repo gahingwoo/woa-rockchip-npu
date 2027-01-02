@@ -84,14 +84,19 @@ struct Options {
 	uint64_t min_macs = 0;
 	/*
 	 * Which convolutions: measured through this provider on the same board
-	 * (2027-01-02; docs/dev/onnx.md has the numbers). Without the check of
-	 * every run the NPU won with 57.8 M multiply-adds and more, if they were 96
-	 * and more for each byte the CPU packs or reads; not with 29 M, nor with 37
-	 * a byte. With that check it lost the two layers of 96 a byte and kept
-	 * those of 115 and 360.
+	 * (2027-01-02; docs/dev/onnx.md has the numbers). On one CPU thread and with
+	 * the check of every run the NPU won with 57.8 M multiply-adds and more, if
+	 * they were 96 and more for each byte the CPU packs or reads; not with 37 a
+	 * byte. At 29 M the two CPU times there are do not agree on who won.
 	 */
 	uint64_t min_conv_macs = 57500000;
-	uint64_t conv_per_byte = 64, conv_per_byte_checked = 100;
+	uint64_t conv_per_byte = 64;
+	/*
+	 * Pack, check and read a convolution on the calling thread alone. Shared
+	 * out, each step waits for its slowest thread, and one that Windows has
+	 * taken off its CPU holds up the rest.
+	 */
+	bool conv_one_thread = true;
 	/*
 	 * 0 off, 1 a node's first NPU run, 2 every run; 3 as 1, and on a
 	 * convolution's every run the first rows of each task (conv_layer.h)
@@ -122,7 +127,7 @@ struct Ep : OrtEp {
 	{
 		uint64_t macs = static_cast<uint64_t>(s.n) * oh * ow * s.c * s.kh * s.kw;
 
-		return macs >= opt.min_conv_macs && macs >= (opt.verify >= 2 ? opt.conv_per_byte_checked : opt.conv_per_byte) * conv_moved(&s, opt.cores);
+		return macs >= opt.min_conv_macs && macs >= opt.conv_per_byte * conv_moved(&s, opt.cores);
 	}
 };
 
@@ -991,6 +996,7 @@ bool convolve(ConvKernel *k, const uint8_t *x, int8_t pad, const conv_cells &cel
 	const ConvNode &r = k->node;
 	const uint8_t flip = r.x_unsigned ? 0x80 : 0;
 	const size_t px = static_cast<size_t>(r.oh) * r.ow, count = px * r.s.n;
+	const gemm_par *beside = ep->opt.conv_one_thread ? nullptr : &par;
 	bool wrong = false;
 	{
 		std::lock_guard<std::mutex> hold(g_npu.lock);
@@ -1001,7 +1007,7 @@ bool convolve(ConvKernel *k, const uint8_t *x, int8_t pad, const conv_cells &cel
 			conv_cells sums = cells;
 
 			sums.scale = nullptr;
-			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &sums, got.data(), nullptr, &par)) {
+			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &sums, got.data(), nullptr, beside)) {
 				if (conv_layer_cpu(&r.s, k->q.data(), x, flip, pad, &sums, ref.data(), &par))
 					return false;
 				g_stats[S_CHECKED]++;
@@ -1027,7 +1033,7 @@ bool convolve(ConvKernel *k, const uint8_t *x, int8_t pad, const conv_cells &cel
 
 			if (rows)
 				rows->wrong = 0;
-			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &cells, y, rows, &par)) {
+			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &cells, y, rows, beside)) {
 				g_stats[S_NPU]++;
 				return true;
 			}
@@ -1330,7 +1336,7 @@ try {
 	std::unique_ptr<Ep> ep(new Ep{});
 	std::string verify = option(api, so, "verify", "rows");
 	std::string weights = option(api, so, "min_weights", ""), macs = option(api, so, "min_macs", "");
-	std::string conv = option(api, so, "min_conv_macs", "");
+	std::string conv = option(api, so, "min_conv_macs", ""), threads = option(api, so, "conv_threads", "one");
 	uint64_t cores = 0;
 
 	*out = nullptr;
@@ -1346,8 +1352,11 @@ try {
 	if (!conv.empty()) {
 		if (!number(conv, ep->opt.min_conv_macs))
 			return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_conv_macs is a number");
-		ep->opt.conv_per_byte = ep->opt.conv_per_byte_checked = 0;
+		ep->opt.conv_per_byte = 0;
 	}
+	if (threads != "one" && threads != "all")
+		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: conv_threads is one or all");
+	ep->opt.conv_one_thread = threads == "one";
 	if (verify != "off" && verify != "rows" && verify != "first" && verify != "always")
 		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: verify is off, rows, first or always");
 	ep->opt.cores = static_cast<unsigned>(cores);

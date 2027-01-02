@@ -4,7 +4,7 @@ Status 2027-01-02: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives int8 matrix products and int8 convolutions of Windows programs
 that load it to the RK3588 NPU. Matrix products gave exact results on a
 TaishanPi 4M. Convolutions have run there too ([below](#convolutions)): the NPU
-won in 2 of the 4 shapes measured with every run checked, as is the default. Three shapes came out wrong now and then
+won in 4 of the 10 shapes measured. Three shapes came out wrong now and then
 until a register got a larger value ([below](#convolutions)). The RK3576 is not supported yet.
 
 ## Which programs, on which board
@@ -60,6 +60,7 @@ writes it and many Hugging Face repositories carry it, named
 | `min_weights` | 4194304 | weights with fewer values (K x N) than this stay on the CPU |
 | `min_macs` | not set | instead: products with fewer multiply-adds (rows x K x N) than this stay on the CPU. 0 takes everything |
 | `min_conv_macs` | not set | convolutions with fewer multiply-adds an image than this stay on the CPU. 0 takes everything. Not set: [the rule below](#convolutions) |
+| `conv_threads` | `one` | the CPU's part of a convolution: on the thread that runs the node, or on `all` of ONNX Runtime's |
 | `verify` | `rows` | compare with the CPU: `off`; each node's `first` NPU run; `rows`, that and a convolution's [first rows](#convolutions) in every run; or `always`, every run whole |
 
 ## What it does
@@ -193,7 +194,7 @@ that machine's, so read it as an order of size, not as the RK3588's.
 | YOLOv10n, 640 | 3379 M | no product; 69 of 83 convolutions | not measured | depthwise convolution |
 
 With `min_conv_macs` at 0, that is. By default the plugin takes no convolution
-of MobileNet V2 and 4 of YOLOv10n's. all-MiniLM, the Whisper encoder, MobileNet
+of MobileNet V2 and 15 of YOLOv10n's. all-MiniLM, the Whisper encoder, MobileNet
 V2 and YOLOv10n also ran through the plugin on the simulated NPU, every output
 bit for bit the CPU provider's.
 
@@ -256,27 +257,29 @@ channels, and 4 bytes an output cell.
 | 3 x 224 x 224 | 64 of 7 x 7, stride 2 | 118.0 M | 18 | 1.255 | 2.043 | 0.61 | 2.461 |
 | 3 x 320 x 320 | 32 of 3 x 3, stride 2 | 22.1 M | 3 | 0.985 | 2.227 | 0.44 | 2.579 |
 
-A later version, on the same board and day, with and without the check of every
-run (below). The bench's other rows were not steady enough to use.
+Later the same day, the NPU's side on one CPU thread, with and without the check
+of every run (below). "CPU" is from a run before that, with the default
+threads: in this one the CPU provider's times were not steady.
 
 | Input | Kernels | CPU | NPU | NPU, every run checked | CPU / NPU, checked |
 |---|---|---|---|---|---|
-| 64 x 40 x 40 | 64 of 3 x 3 | 0.430 | 0.244 | 0.442 | 0.97 |
-| 64 x 80 x 80 | 64 of 3 x 3 | 1.285 | 0.646 | 1.406 | 0.91 |
-| 128 x 28 x 28 | 256 of 3 x 3, stride 2 | 0.354 | 0.278 | 0.288 | 1.23 |
-| 256 x 14 x 14 | 320 of 3 x 3 | 0.717 | 0.332 | 0.344 | 2.08 |
+| 64 x 40 x 40 | 64 of 3 x 3 | 0.430 | 0.293 | 0.304 | 1.41 |
+| 64 x 80 x 80 | 64 of 3 x 3 | 1.285 | 0.929 | not measured | |
+| 128 x 28 x 28 | 256 of 3 x 3, stride 2 | 0.354 | 0.298 | 0.301 | 1.18 |
+| 256 x 14 x 14 | 320 of 3 x 3 | 0.717 | 0.330 | 0.343 | 2.09 |
 
 **The default rule** is fitted to these: a convolution goes to the NPU if an
-image takes at least 57.5 M multiply-adds, and for each such byte at least 100,
-or 64 with `verify` at `off` or `first`. So the first two rows go to the NPU only
-without the check. Few shapes are behind this. `min_conv_macs` replaces both
-conditions.
+image takes at least 57.5 M multiply-adds, and at least 64 for each such byte.
+That takes these four and none of the other six. 64 x 28 x 28 is open: the NPU
+took 0.206 ms, checked, and the CPU 0.207 in one run and about 0.28 in another.
+`min_conv_macs` replaces both conditions.
 
-**Threads.** One CPU thread was as fast as several, or faster, in the four rows
-that move up to 502 KB, and slower in the six from 614 KB on. So this version
-uses ONNX Runtime's threads from 560 KB on. With that change 256 x 40 x 40 came to
-0.95 of the CPU and nothing else moved much. On several threads 128 x 28 x 28
-varied from 0.35 to 0.65 ms; on one it took 0.28.
+**Threads.** The CPU's part of a convolution runs on the thread that runs the
+node. Sharing it out was faster for the largest layers on a quiet board (64 x 80
+x 80: 0.65 ms against 1.14), and slower in a later bench (3.7 against 0.93),
+where other threads wanted the same CPUs: each step waits for its slowest
+thread. That bench kept idle sessions open, whose threads may have been those
+others. `conv_threads` = `all` shares it out from 560 KB on.
 
 **Wrong now and then.** A register, `FEATURE_GRAINS`, decides whether a
 convolution is always right. Measured on one RK3588 with `convtest --sweep`,
@@ -291,8 +294,8 @@ convolution is always right. Measured on one RK3588 with `convtest --sweep`,
 | 1023, the largest | all 6909 shapes right |
 
 The plugin writes 1023. One wrong run in 27636 was found with the value before
-it, so none in as many is not proof; `convtest --soak` runs random shapes for as
-long as it is told, and has not run on a board yet.
+it. `convtest --soak` then ran the three shapes and random ones 500000 times with
+1023, on one core and on three: none wrong.
 
 **The check in every run.** In every shape logged as wrong the
 first wrong row was the first or second of the image. So by
@@ -302,13 +305,11 @@ the rounding. If they differ, the CPU computes the node and the NPU is off from
 then on. Nothing is left out of a run to save time: both rows, of every task,
 every run.
 
-In the table above the check added 0.20 and 0.76 ms to the first two layers and
-0.01 ms to the others. This version shares the rows out among ONNX Runtime's
-threads while the NPU works, and adds up the NPU's rows where they are read
-anyway. What that saves on a board is not measured; the rule above still counts
-the old cost. `--bench bench_conv` prints times with and without the check, on
-the fast CPUs only, and marks rows that were not steady. `convtest --cpu` times
-the check on each CPU.
+While the NPU works the CPU does its part, so the check adds little: 0.01 ms in
+the three layers above. On its own, as `convtest --cpu` times it, it takes 32 us
+on a fast CPU for 64 x 40 x 40 and 136 for 64 x 80 x 80, and 140 and 600 on a
+little one: Windows may run a program's thread on either. `--bench bench_conv`
+keeps to the fast CPUs, leaves one of them free, and marks what was not steady.
 
 It does not see an error that is only in other rows: on the simulated NPU a
 wrong sum in row 0 or 1 of a later task is caught and the answer is right, and
