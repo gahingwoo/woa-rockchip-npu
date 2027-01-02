@@ -3,9 +3,10 @@
 Status 2027-01-02: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives int8 matrix products and int8 convolutions of Windows programs
 that load it to the RK3588 NPU. Matrix products gave exact results on a
-TaishanPi 4M. For convolutions, the NPU's program was exact and fast on the
-board by itself ([below](#convolutions)); inside ONNX Runtime they have run on
-the simulated RK3588 only, not on a board. The RK3576 is not supported yet.
+TaishanPi 4M. Convolutions have run there too ([below](#convolutions)): the NPU
+won in 3 of 10 shapes measured, and one shape, with a large top border, came
+out wrong now and then. This version does not give the NPU such borders; that
+has not run on a board yet. The RK3576 is not supported yet.
 
 ## Which programs, on which board
 
@@ -193,7 +194,7 @@ that machine's, so read it as an order of size, not as the RK3588's.
 | YOLOv10n, 640 | 3379 M | no product; 69 of 83 convolutions | not measured | depthwise convolution |
 
 With `min_conv_macs` at 0, that is. By default the plugin takes no convolution
-of MobileNet V2 and 32 of YOLOv10n's. all-MiniLM, the Whisper encoder, MobileNet
+of MobileNet V2 and 15 of YOLOv10n's. all-MiniLM, the Whisper encoder, MobileNet
 V2 and YOLOv10n also ran through the plugin on the simulated NPU, every output
 bit for bit the CPU provider's.
 
@@ -237,38 +238,44 @@ CI does not show what the board gains.
 
 ### Convolutions
 
-Measured on an RK3588 under Windows on 2027-01-02, in milliseconds. "NPU" is
-`convtest --bench`, three cores, the program without ONNX Runtime; **it leaves
-out the rounding to 8 bits**. "CPU" is `QLinearConv` in ONNX Runtime 1.32.0's
-CPU provider, four threads, rounding included.
+`--bench bench_conv` on an RK3588 under Windows, 2027-01-02: milliseconds of one
+`QLinearConv`, rounding included. "CPU" is ONNX Runtime 1.32.0's CPU provider
+with its default threads; the NPU has three cores. "A byte" is multiply-adds for
+each byte the CPU packs or reads: one input a core at work, in multiples of 32
+channels, and 4 bytes an output cell.
 
-| Input | Kernels | Multiply-adds | NPU: pack + run + read | CPU |
-|---|---|---|---|---|
-| 64 x 40 x 40 | 64 of 3 x 3 | 59 M | 0.11 + 0.14 + 0.06 = 0.31 | 1.25 |
-| 64 x 80 x 80 | 64 of 3 x 3 | 236 M | 0.49 + 0.33 + 0.26 = 1.08 | 4.41 |
-| 128 x 28 x 28 | 256 of 3 x 3, stride 2 | 58 M | 0.11 + 0.19 + 0.03 = 0.33 | 1.18 |
-| 256 x 14 x 14 | 320 of 3 x 3 | 145 M | 0.06 + 0.27 + 0.04 = 0.37 | 2.57 |
-| 3 x 224 x 224 | 64 of 7 x 7, stride 2 | 118 M | 1.56 + 1.17 + 0.78 = 3.51 | 4.36 |
+| Input | Kernels | Multiply-adds | A byte | CPU | NPU | CPU / NPU | NPU, one CPU thread |
+|---|---|---|---|---|---|---|---|
+| 64 x 40 x 40 | 64 of 3 x 3 | 59.0 M | 96 | 0.509 | 0.249 | 2.04 | 0.295 |
+| 64 x 80 x 80 | 64 of 3 x 3 | 235.9 M | 96 | 1.307 | 0.650 | 2.01 | 1.139 |
+| 256 x 14 x 14 | 320 of 3 x 3 | 144.5 M | 360 | 0.648 | 0.402 | 1.61 | 0.334 |
+| 128 x 28 x 28 | 256 of 3 x 3, stride 2 | 57.8 M | 115 | 0.351 | 0.354 | 0.99 | 0.281 |
+| 64 x 20 x 20 | 64 of 3 x 3 | 14.7 M | 96 | 0.146 | 0.169 | 0.87 | 0.161 |
+| 256 x 40 x 40 | 256 of 1 x 1 | 104.9 M | 37 | 0.617 | 0.773 | 0.80 | 1.177 |
+| 128 x 40 x 40 | 128 of 1 x 1 | 26.2 M | 18 | 0.281 | 0.422 | 0.67 | 0.552 |
+| 64 x 28 x 28 | 64 of 3 x 3 | 28.9 M | 96 | 0.207 | 0.335 | 0.62 | 0.199 |
+| 3 x 224 x 224 | 64 of 7 x 7, stride 2 | 118.0 M | 18 | 1.255 | 2.043 | 0.61 | 2.461 |
+| 3 x 320 x 320 | 32 of 3 x 3, stride 2 | 22.1 M | 3 | 0.985 | 2.227 | 0.44 | 2.579 |
 
-`convtest --board` ran 32 cases there, every sum exact.
+**The default rule** is fitted to this table: a convolution goes to the NPU if
+an image takes at least 58.5 M multiply-adds, and at least 64 for each such
+byte. That takes the first three rows and no other. Ten shapes are few, and the
+first threshold lies between two of them that are 2% apart. `min_conv_macs`
+replaces both conditions.
 
-**The default rule** comes from this table. A convolution goes to the NPU if an
-image takes at least
+**Threads.** One CPU thread was as fast as several, or faster, in the four rows
+that move up to 502 KB, and slower in the six from 614 KB on. So this version
+uses ONNX Runtime's threads from 560 KB on. The times with that change are not
+measured.
 
-- 50 M multiply-adds: nothing below 58 M was measured; and
-- 16 multiply-adds for each byte the CPU packs or reads (one input a core at
-  work, in multiples of 32 channels, and 4 bytes an output cell). The last row
-  has 18 and won narrowly, the others 96 or more. So a first layer of 3
-  channels and large pictures stays on the CPU.
-
-`min_conv_macs` replaces both conditions.
-
-Not measured yet: a convolution through the plugin on a board, with the
-rounding and ONNX Runtime around it; packing with NEON, which this version
-adds; and how much ONNX Runtime's threads help. `--bench bench_conv` prints all
-three. On other shapes the board has only run what `convtest --board` and
-`test_ep.py --board` try; with `verify` at `first`, the default, each node's
-first run on the NPU is compared with the CPU, every sum.
+**Borders.** `convtest --board` ran 38 cases, every sum exact. But one of the
+shapes in `test_ep.py --board` was wrong now and then: 86 x 29 x 12, kernels of
+3 x 3, stride 2 down, a top border of 2. Only output row 1, columns 0 to 4, was
+wrong. The cause is not known. Now the CPU packs a top border of more than half
+the kernel as rows of the input, and the NPU is left the usual ones, up to
+(kernel - 1) / 2. `convtest --sweep` tries the borders on a board. An error that
+comes and goes can pass the one check of `verify` = `first`; `always` checks
+every run, and costs the CPU's time each time.
 
 ## Recommendation
 
@@ -282,8 +289,8 @@ version decide how far to go:
    (BERT large and its relatives, 1024 x 4096) or Whisper medium. The small
    models in the table above stay faster on the CPU, whatever the plugin does.
 3. Only then fp16 `MatMul` (attention; not exact, so off by default).
-   Convolutions are in; `--bench bench_conv` on a board says whether
-   `min_conv_macs` is right, then depthwise ones would come next.
+   Convolutions one at a time gain little, because each one's input and output
+   pass through the CPU; several in a row on the NPU would have to come first.
 4. An Arm64EC build; a Windows ML package.
 
 **RK3576.** The same plugin with `rknpu.sys`, no MCDM: Windows ML and ONNX
