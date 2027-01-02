@@ -294,7 +294,7 @@ static void pack_item(void *v, size_t it)
 	} else {
 		size_t p = (it - 1) % r->aparts * r->astep;
 
-		conv_pack_atoms(&t->s, r->a, r->flip, r->pad, (unsigned)((it - 1) / r->aparts) * 16, p,
+		conv_pack_atoms(&t->s, r->a, r->flip, (unsigned)((it - 1) / r->aparts) * 16, p,
 				MIN(p + r->astep, r->apx), sl->ib->map);
 	}
 	gemm_drain();
@@ -382,7 +382,7 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 	r.u.n = s->n;
 	r.u.px = (size_t)t->oh * t->ow;
 	r.u.y = y;
-	r.apx = (size_t)conv_in_rows(s) * s->w;
+	r.apx = (size_t)s->h * s->w;
 	r.astep = ITEM_PX;
 	r.aparts = UP(r.apx, r.astep) / r.astep;
 	r.step = ITEM_PX;

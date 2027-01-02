@@ -15,11 +15,12 @@
  *   convtest --sweep   on an RK3588: kernels of 2, 3, 5 and 7 rows, strides 1
  *                      to 3, every top and bottom border, each four times with
  *                      another image, because what it looks for comes and goes.
- *                      First with every border left to the NPU, for three
- *                      values of CNA_CONV_CON2's FEATURE_GRAINS; then as the
- *                      provider runs them, which must be exact. To choose the
- *                      values: CONVTEST_GRAINS, a list of rows (the input's
- *                      and one), mesa, vendor and numbers
+ *                      As the provider runs them they must be exact. The
+ *                      control, a third of the cases with CNA_CONV_CON2 as it
+ *                      was before, must not: else the run shows nothing. And
+ *                      the one case known to fail so, 400 times each way.
+ *                      CONVTEST_GRAINS: other values instead, a list of mesa,
+ *                      rows (the task's and one), vendor and numbers
  *
  * The simulator says that the program is what this file means by it, not that
  * the chip agrees: that is --board's question.
@@ -129,7 +130,7 @@ static int desk(const struct conv_shape *s, uint8_t flip, int8_t pad)
 	size = out + conv_out_bytes(s, cn);
 	mem = malloc(size);
 	memset(mem, 0x5a, size);
-	conv_pack_in(s, image, flip, pad, 0, UP(s->c, 32u), mem + in);
+	conv_pack_in(s, image, flip, 0, UP(s->c, 32u), mem + in);
 	conv_pack_wt(s, kernels, 0, cn, mem + wt);
 	for (unsigned i = 0; i < n; i++) {
 		size_t words = conv_emit(s, &t[i], (uint32_t)in, (uint32_t)wt, (uint32_t)out, pad, w, CONV_WORDS);
@@ -198,7 +199,10 @@ static int as_charsiu(unsigned w, unsigned h, unsigned k, unsigned n)
 	mm.input_scale = mm.weight_scale = mm.output_scale = 1.0f;
 	mm.out_i32 = mm.in_slack = 1;
 	mm.input_addr = 0x1000; mm.weight_addr = 0x200000; mm.output_addr = 0x400000;
+	/* charsiu's rows, which npu_conv.c does not use: the other words are what is compared */
+	conv_tune.grains = CONV_GRAINS_ROWS;
 	x = conv_emit(&s, &t, 0x1000, 0x200000, 0x400000, 0, a, CONV_WORDS);
+	conv_tune.grains = CONV_GRAINS_MESA;
 	y = rk3588_emit_matmul(&mm, b, CONV_WORDS);
 	if (x && x == y && !memcmp(a, b, x * 8))
 		return printf("ok    1x1, %ux%u, %u channels, %u kernels: charsiu's %zu words\n", w, h, k, n, x), 1;
@@ -282,7 +286,7 @@ static int board(const struct conv_shape *s, unsigned cores, uint8_t flip, int8_
 		if (i)
 			memcpy(unit[i].in.map, unit[0].in.map, conv_in_bytes(s));
 		else
-			conv_pack_in(s, image, flip, pad, 0, UP(s->c, 32u), unit[0].in.map);
+			conv_pack_in(s, image, flip, 0, UP(s->c, 32u), unit[0].in.map);
 		charsiu_bo_fini(unit[i].dev, &unit[i].in);
 	}
 	t1 = ms();
@@ -363,15 +367,15 @@ static const struct conv_shape shapes[] = {
 static const unsigned forms[][2] = { { 86, 12 }, { 86, 20 }, { 38, 12 } };
 static const unsigned tall[] = { 2, 3, 5, 7 }, heights[] = { 9, 29, 150 };
 
-enum { KERNELS = 38, TIMES = 4 };
+enum { KERNELS = 38, TIMES = 4, MANY = 400 };
 
-/* one shape, TIMES times; -1: a job failed. Else how many runs had a wrong cell */
-static int sweep_one(struct gemm_dev *d, const struct conv_shape *s)
+/* one shape, several times; -1: a job failed. Else how many runs had a wrong cell */
+static int sweep_one(struct gemm_dev *d, const struct conv_shape *s, unsigned times)
 {
 	static uint32_t add[KERNELS];
 	const struct conv_cells x = { add, NULL, NULL, 0, 0 };
 	size_t in = (size_t)s->c * s->h * s->w, cells;
-	unsigned oh, ow, wrong[TIMES] = { 0 }, runs = 0, c0 = ~0u, c1 = 0;
+	unsigned oh, ow, wrong[MANY] = { 0 }, runs = 0, c0 = ~0u, c1 = 0;
 	struct conv_mat *t;
 	static int8_t *q;
 	int bad = 0;
@@ -386,7 +390,7 @@ static int sweep_one(struct gemm_dev *d, const struct conv_shape *s)
 	want = realloc(want, cells * 4);
 	got = realloc(got, cells * 4);
 	rows = calloc(oh, 1);
-	for (unsigned k = 0; k < TIMES && !bad; k++) {
+	for (unsigned k = 0; k < times && !bad; k++) {
 		int8_t pad = (int8_t)rnd();
 
 		for (size_t i = 0; i < in; i++)
@@ -409,8 +413,10 @@ static int sweep_one(struct gemm_dev *d, const struct conv_shape *s)
 		runs += wrong[k] != 0;
 	}
 	if (runs) {
-		printf("wrong %s, output %u x %u: cells %u %u %u %u; columns %u to %u; rows", name(s), oh, ow, wrong[0],
-		       wrong[1], wrong[2], wrong[3], c0, c1);
+		printf("wrong %s, output %u x %u: %u of %u runs, cells", name(s), oh, ow, runs, times);
+		for (unsigned k = 0; k < times && k < 8; k++)
+			printf(" %u", wrong[k]);
+		printf("%s; columns %u to %u; rows", times > 8 ? " ..." : "", c0, c1);
 		for (unsigned y = 0, n = 0; y < oh; y++)
 			if (rows[y] && n++ < 12)
 				printf(" %u", y);
@@ -424,13 +430,13 @@ static int sweep_one(struct gemm_dev *d, const struct conv_shape *s)
 	return bad ? bad : (int)runs;
 }
 
-/* every border with one setting; the number of cases that were wrong, -1: a job failed */
-static int sweep(struct gemm_dev *d, const char *what)
+/* every border of the first n forms with one setting; the number of cases that were wrong, -1: a job failed */
+static int sweep(struct gemm_dev *d, const char *what, unsigned n)
 {
 	int all = 0, cases = 0;
 
 	printf("---- %s\n", what);
-	for (unsigned f = 0; f < COUNT(forms); f++) {
+	for (unsigned f = 0; f < n; f++) {
 		unsigned hit[COUNT(tall)][4][7] = { { { 0 } } }, of[COUNT(tall)][4][7] = { { { 0 } } }, any = 0;
 
 		for (unsigned k = 0; k < COUNT(tall); k++)
@@ -438,7 +444,7 @@ static int sweep(struct gemm_dev *d, const char *what)
 				unsigned kh = tall[k], top = i % kh, bottom = i / kh % kh, j = i / kh / kh;
 				struct conv_shape s = { forms[f][0], heights[j % COUNT(heights)], forms[f][1], KERNELS, kh, 3,
 							j / COUNT(heights) + 1, 1, top, 0, bottom, 1 };
-				int r = sweep_one(d, &s);
+				int r = sweep_one(d, &s, TIMES);
 
 				if (r < 0)
 					return -1;
@@ -460,17 +466,27 @@ static int sweep(struct gemm_dev *d, const char *what)
 	return all;
 }
 
+/* the case that failed, many times over: how many were wrong, -1: a job failed */
+static int again(struct gemm_dev *d, const char *what)
+{
+	static const struct conv_shape s = { 86, 29, 12, KERNELS, 3, 3, 2, 1, 2, 0, 2, 1 };
+	int r = sweep_one(d, &s, MANY);
+
+	if (r >= 0)
+		printf("%s, %s: %d of %d runs wrong\n", what, name(&s), r, MANY);
+	return r;
+}
+
 static int sweeps(void)
 {
 	const char *e = getenv("CONVTEST_GRAINS");
 	char list[128], *p, *next;
 	struct gemm_dev *d = gemm_open(1);
-	int r = 0;
+	int r = 0, bad = 0, seen = 0;
 
 	if (!d)
 		return fprintf(stderr, "the NPU did not open\n"), 2;
-	snprintf(list, sizeof(list), "%s", e ? e : "rows,mesa,vendor");
-	conv_tune.top_on_npu = 1;
+	snprintf(list, sizeof(list), "%s", e ? e : "");
 	for (p = list; *p && r >= 0; p = next) {
 		char what[200];
 
@@ -479,20 +495,32 @@ static int sweeps(void)
 			*next++ = 0;
 		conv_tune.grains = !strcmp(p, "rows") ? CONV_GRAINS_ROWS : !strcmp(p, "mesa") ? CONV_GRAINS_MESA :
 				   !strcmp(p, "vendor") ? CONV_GRAINS_VENDOR : atoi(p);
-		if (conv_tune.grains > 1023 || (!conv_tune.grains && strcmp(p, "rows"))) {
-			fprintf(stderr, "CONVTEST_GRAINS: rows, mesa, vendor or 1 to 1023, not %s\n", p);
+		if (conv_tune.grains > 1023 || (!conv_tune.grains && strcmp(p, "mesa"))) {
+			fprintf(stderr, "CONVTEST_GRAINS: mesa, rows, vendor or 1 to 1023, not %s\n", p);
 			return 2;
 		}
-		snprintf(what, sizeof(what), "all borders on the NPU, grains %s", p);
-		r = sweep(d, what);
+		snprintf(what, sizeof(what), "grains %s", p);
+		r = sweep(d, what, COUNT(forms));
+		if (r >= 0 && (bad += r, r = again(d, what)) >= 0)
+			bad += r;
 	}
-	if (r >= 0) {
-		memset(&conv_tune, 0, sizeof(conv_tune));
-		r = sweep(d, "as the provider runs them");
+	if (!e) {
+		conv_tune.grains = CONV_GRAINS_ROWS;
+		r = sweep(d, "the control, grains rows", 1);
+		if (r >= 0 && (seen = r, r = again(d, "the control")) >= 0)
+			seen += r;
+		conv_tune.grains = CONV_GRAINS_MESA;
+		if (r >= 0 && (r = sweep(d, "as the provider runs them", COUNT(forms))) >= 0) {
+			bad = r;
+			r = again(d, "as the provider runs them");
+			bad += r > 0 ? r : 0;
+		}
+		if (r >= 0 && !seen)
+			printf("the control was exact too: this run does not show the error\n");
 	}
 	gemm_close(d);
-	printf(r < 0 ? "FAIL: stopped\n" : r ? "FAIL: %d\n" : "PASS\n", r);
-	return r != 0;
+	printf(r < 0 ? "FAIL: stopped\n" : bad ? "FAIL: %d\n" : "PASS\n", bad);
+	return r < 0 || bad;
 }
 
 int main(int argc, char **argv)

@@ -55,14 +55,11 @@ size_t conv_in_bytes(const struct conv_shape *s);
 size_t conv_wt_bytes(const struct conv_shape *s, unsigned cn);
 size_t conv_out_bytes(const struct conv_shape *s, unsigned cn);
 
-/* rows of the input as the NPU has it: the image's, and a top border the CPU packs (npu_conv.c, top_rows) */
-unsigned conv_in_rows(const struct conv_shape *s);
-/* planes of bytes, each less 128 if flip is 0x80; pad: as for conv_emit; channels [c0, c1), both multiples of 16 or the end */
-void conv_pack_in(const struct conv_shape *s, const uint8_t *a, uint8_t flip, int8_t pad, unsigned c0, unsigned c1,
-		  uint8_t *out);
-/* of that, the 16 channels from c0 on and the pixels [p0, p1) of w x conv_in_rows() */
-void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip, int8_t pad, unsigned c0, size_t p0,
-		     size_t p1, uint8_t *out);
+/* planes of bytes, each less 128 if flip is 0x80; channels [c0, c1), both multiples of 16 or the end */
+void conv_pack_in(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, unsigned c1, uint8_t *out);
+/* of that, the 16 channels from c0 on and the pixels [p0, p1) of the plane */
+void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, size_t p0, size_t p1,
+		     uint8_t *out);
 /* kernels [n0, n0 + cn) of w, each of c x kh x kw codes; zeros past s->n */
 void conv_pack_wt(const struct conv_shape *s, const int8_t *w, unsigned n0, unsigned cn, uint8_t *out);
 /* channel o of cn into a plane of int32, plus `add` to each */
@@ -79,9 +76,8 @@ size_t conv_emit(const struct conv_shape *s, const struct conv_task *t, uint32_t
 /* for convtest --sweep only: all 0 is what the provider runs */
 struct conv_tune {
 	int grains;                     /* CONV_GRAINS_*, or a number of rows */
-	int top_on_npu;                 /* leave every top border to the NPU */
 };
-enum { CONV_GRAINS_ROWS = 0, CONV_GRAINS_MESA = -1, CONV_GRAINS_VENDOR = -2 };
+enum { CONV_GRAINS_MESA = 0, CONV_GRAINS_ROWS = -1, CONV_GRAINS_VENDOR = -2 };
 extern struct conv_tune conv_tune;
 
 /* the same on the CPU, one kernel: the reference */

@@ -37,36 +37,12 @@ static unsigned cp_of(const struct conv_shape *s) { return UP(s->c, 32u); }
 
 struct conv_tune conv_tune;
 
-/*
- * The top border is the NPU's only up to half the kernel. On an RK3588 a 3x3
- * kernel with stride 2 and a top border of 2 (86 x 29 x 12, output 11 wide)
- * gave wrong sums now and then, always in the second output row, columns 0 to
- * 4: with the first row's 11 those are 16 pixels. Why is not known;
- * convtest --sweep asks. Until then a larger border is rows of the input,
- * which the CPU packs.
- */
-static unsigned top_rows(const struct conv_shape *s)
-{
-	return s->pt > (s->kh - 1) / 2 && !conv_tune.top_on_npu ? s->pt : 0;
-}
-
-/* the shape the NPU is told, with those rows in its input */
-static struct conv_shape on_npu(const struct conv_shape *s)
-{
-	struct conv_shape v = *s;
-	unsigned t = top_rows(s);
-
-	v.h += t;
-	v.pt -= t;
-	return v;
-}
-
 int conv_ok(const struct conv_shape *s, unsigned *oh, unsigned *ow)
 {
 	if (!s->c || !s->h || !s->w || !s->n || !s->kh || !s->kw || !s->sy || !s->sx)
 		return 0;
 	/* the widths of the fields (registers.xml) */
-	if (s->h > 2047 - 15 || s->w > 2047 || s->c > 16384 || s->n > 8192 || s->kh > 31 || s->kw > 31 || s->sy > 7 ||
+	if (s->h > 2047 || s->w > 2047 || s->c > 16384 || s->n > 8192 || s->kh > 31 || s->kw > 31 || s->sy > 7 ||
 	    s->sx > 7 || s->pt > 15 || s->pl > 15 || s->pb > 15 || s->pr > 15)
 		return 0;
 	/* a window that sees nothing but the border is nobody's model */
@@ -118,9 +94,8 @@ static unsigned most_rows(const struct conv_shape *s, unsigned y)
 }
 
 /* with t NULL: how many there would be */
-unsigned conv_plan(const struct conv_shape *shape, unsigned cn, struct conv_task *t, unsigned max)
+unsigned conv_plan(const struct conv_shape *s, unsigned cn, struct conv_task *t, unsigned max)
 {
-	const struct conv_shape v = on_npu(shape), *s = &v;
 	unsigned oh = oh_of(s), best = 0, bn = 0, by = 0, n, count = 0;
 
 	/* the fewest tasks: for each width in channels, the tallest cut beside it */
@@ -153,14 +128,9 @@ unsigned conv_plan(const struct conv_shape *shape, unsigned cn, struct conv_task
 	return count;
 }
 
-unsigned conv_in_rows(const struct conv_shape *s)
-{
-	return s->h + top_rows(s);
-}
-
 size_t conv_in_bytes(const struct conv_shape *s)
 {
-	return (size_t)s->w * conv_in_rows(s) * cp_of(s);
+	return (size_t)s->w * s->h * cp_of(s);
 }
 
 size_t conv_wt_bytes(const struct conv_shape *s, unsigned cn)
@@ -190,27 +160,17 @@ static void turn16(uint8x16_t v[16])
 }
 #endif
 
-void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip, int8_t pad, unsigned c0, size_t p0,
-		     size_t p1, uint8_t *out)
+void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, size_t p0, size_t p1,
+		     uint8_t *out)
 {
-	size_t px = (size_t)s->w * s->h, top = (size_t)s->w * top_rows(s), j;
+	size_t px = (size_t)s->w * s->h, j = p0;
 	unsigned have = c0 >= s->c ? 0 : MIN(s->c - c0, ATOM);
-	uint8_t *d = out + (px + top) * c0;
+	uint8_t *d = out + px * c0;
 
 	if (!have) {
 		memset(d + p0 * ATOM, 0, (p1 - p0) * ATOM);
 		return;
 	}
-	if (p0 < top) {
-		size_t end = MIN(top, p1);
-
-		memset(d + p0 * ATOM, (uint8_t)pad, (end - p0) * ATOM);
-		p0 = end;
-	}
-	/* from here on, pixels of the image itself */
-	d += top * ATOM;
-	j = p0 - top;
-	p1 -= MIN(top, p1);
 	a += px * c0;
 #if defined(__aarch64__)
 	for (; j + 16 <= p1; j += 16) {
@@ -228,10 +188,10 @@ void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip,
 			d[j * ATOM + i] = i < have ? a[px * i + j] ^ flip : 0;
 }
 
-void conv_pack_in(const struct conv_shape *s, const uint8_t *a, uint8_t flip, int8_t pad, unsigned c0, unsigned c1, uint8_t *out)
+void conv_pack_in(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, unsigned c1, uint8_t *out)
 {
 	for (unsigned u = c0; u < c1; u += ATOM)
-		conv_pack_atoms(s, a, flip, pad, u, 0, (size_t)s->w * conv_in_rows(s), out);
+		conv_pack_atoms(s, a, flip, u, 0, (size_t)s->w * s->h, out);
 }
 
 /* rkt_fill_weights, loop for loop: 32 kernels, 32 channels, the kernel's rows, its columns */
@@ -305,27 +265,42 @@ static void emit(struct em *e, unsigned reg, uint32_t v)
 	raw(e, target[reg >> 12], reg, v);
 }
 
-/* CNA_CONV_CON2's rows of input before the convolution starts */
+/*
+ * CNA_CONV_CON2's FEATURE_GRAINS, 10 bits: by its use, rows of input to have
+ * before the convolution starts.
+ *
+ * Mesa writes 50 + stride + 1, "seems to pass the most tests"; why that is the
+ * right number is not known. convtest --sweep on an RK3588 (2027-01-02), 2349
+ * cases, each four times, one core:
+ *
+ *   rows + 1, charsiu's for the int32 output   1 case wrong, in 3 of its 4 runs:
+ *                                              86 x 29 x 12, 3 x 3, stride 2,
+ *                                              a top border of 2
+ *   Mesa's                                     none
+ *   the RK356x compiler's, as charsiu has it   232 wrong: too few
+ *
+ * Mesa's was 52 to 54 there. Tasks with fewer rows than that (7 to 39) and with
+ * more (54 to 128) were exact. With strides up to 7 it is at most 58.
+ */
 static uint32_t grains(const struct conv_shape *s, unsigned ow, unsigned ih)
 {
 	uint32_t v = (16 / ow + 1) * s->sy + s->kh;
 
 	switch (conv_tune.grains) {
-	case CONV_GRAINS_ROWS:          /* charsiu's for the int32 output */
-		return ih + 1;
-	case CONV_GRAINS_MESA:          /* "seems to pass the most tests" */
+	case CONV_GRAINS_MESA:
 		return 50 + s->sy + 1;
-	case CONV_GRAINS_VENDOR:        /* the RK356x compiler's, as charsiu notes it, and no more than there are */
+	case CONV_GRAINS_ROWS:
+		return ih + 1;
+	case CONV_GRAINS_VENDOR:
 		return MIN(v, ih);
 	default:
 		return (uint32_t)conv_tune.grains;
 	}
 }
 
-size_t conv_emit(const struct conv_shape *shape, const struct conv_task *t, uint32_t in, uint32_t wt, uint32_t out,
+size_t conv_emit(const struct conv_shape *s, const struct conv_task *t, uint32_t in, uint32_t wt, uint32_t out,
 		 int8_t pad, uint64_t *words, size_t max)
 {
-	const struct conv_shape v = on_npu(shape), *s = &v;
 	struct em e = { words, max, 0 };
 	unsigned ow = ow_of(s), oh = oh_of(s), cp = cp_of(s), th = t->y1 - t->y0, i0, i1, pt, ih, db, r;
 	uint32_t kernel = s->kw * s->kh * cp, con0;
@@ -344,7 +319,7 @@ size_t conv_emit(const struct conv_shape *shape, const struct conv_task *t, uint
 	emit(&e, 0x4004, 0xe);                          /* DPU_S_POINTER */
 	emit(&e, 0x5004, 0xe);                          /* DPU_RDMA_S_POINTER */
 	emit(&e, 0x100c, 0);                            /* CNA_CONV_CON1: int8, not depthwise */
-	emit(&e, 0x1010, grains(s, ow, ih) << 4);      /* CNA_CONV_CON2 FEATURE_GRAINS */
+	emit(&e, 0x1010, grains(s, ow, ih) << 4);       /* CNA_CONV_CON2 FEATURE_GRAINS */
 	emit(&e, 0x1014, s->sy << 3 | s->sx);           /* CNA_CONV_CON3 strides */
 	emit(&e, 0x1020, s->w << 16 | ih);              /* CNA_DATA_SIZE0 */
 	emit(&e, 0x1024, (cp - 1) << 16 | cp);          /* CNA_DATA_SIZE1 */

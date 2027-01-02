@@ -4,9 +4,8 @@ Status 2027-01-02: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives int8 matrix products and int8 convolutions of Windows programs
 that load it to the RK3588 NPU. Matrix products gave exact results on a
 TaishanPi 4M. Convolutions have run there too ([below](#convolutions)): the NPU
-won in 3 of 10 shapes measured, and one shape, with a large top border, came
-out wrong now and then. This version does not give the NPU such borders; that
-has not run on a board yet. The RK3576 is not supported yet.
+won in 3 of 10 shapes measured. One shape came out wrong now and then, until a
+register got another value. The RK3576 is not supported yet.
 
 ## Which programs, on which board
 
@@ -268,14 +267,16 @@ that move up to 502 KB, and slower in the six from 614 KB on. So this version
 uses ONNX Runtime's threads from 560 KB on. The times with that change are not
 measured.
 
-**Borders.** `convtest --board` ran 38 cases, every sum exact. But one of the
-shapes in `test_ep.py --board` was wrong now and then: 86 x 29 x 12, kernels of
-3 x 3, stride 2 down, a top border of 2. Only output row 1, columns 0 to 4, was
-wrong. The cause is not known. Now the CPU packs a top border of more than half
-the kernel as rows of the input, and the NPU is left the usual ones, up to
-(kernel - 1) / 2. `convtest --sweep` tries the borders on a board. An error that
-comes and goes can pass the one check of `verify` = `first`; `always` checks
-every run, and costs the CPU's time each time.
+**A wrong shape, and the fix.** `convtest --board` ran 38 cases, every sum
+exact. But one shape in `test_ep.py --board` was wrong now and then: 86 x 29 x
+12, kernels of 3 x 3, stride 2 down, a top border of 2, in output row 1 only.
+It went with one register, `FEATURE_GRAINS`, which had charsiu's value, the rows
+of the task and one. `convtest --sweep` ran 2349 shapes four times with each of
+three values: 1 was wrong with charsiu's, 232 with one that asks for fewer rows,
+none with Mesa's (50 + stride + 1). The plugin now uses Mesa's. Why it is right
+is not known, so a rarer error cannot be ruled out. `verify` = `first` can miss
+an error that comes and goes; `always` checks every run, and costs the CPU's
+time each time.
 
 ## Recommendation
 
