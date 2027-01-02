@@ -272,6 +272,7 @@ overrides it.
 | `CHARSIU_MCDM_ESCAPE_TASKS` | 0 | | N: jobs of at most N tasks go by escape (the KMDF driver's SUBMIT and WAIT, in the same heaps), larger ones by Render. dxgkrnl does not see escaped jobs: Task Manager does not count them, and there is no per-engine TDR |
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
 | `CHARSIU_MCDM_CACHED` | 1 on RK3588 | | 0: write-combined heaps, as before. 1: cached heaps. The driver writes a job's inputs back to memory before it starts and invalidates its outputs when it ends. `npu_cache_test.exe` tests it. Off when `ESCAPE_TASKS` or `ALIST=status` is set, unless this is set to 1; then those two are ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps |
+| `CHARSIU_MCDM_TRIO` | 0 | | 1: the small jobs of a round (at most 16 tasks, one a core) go in one escape and start at once, past dxgkrnl. N > 1: at most N tasks. See "MCDM_TRIO" below |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
@@ -330,6 +331,53 @@ PASS:
 Send back `C:\mcdm\m3b`. If no Render arm is within 5%, the next thing
 to try is `PatchList` 0 (the table above): restart the device and run
 `-Arms mcdm-lean,mcdm-async`.
+
+## MCDM_TRIO: small jobs past dxgkrnl
+
+Off by default. Not run on a board yet.
+
+On the Render path a small job pays for the D3DKMTRender call, dxgkrnl's
+scheduler and the fence signal, on each core. With `CHARSIU_MCDM_TRIO=1`
+charsiu's transport keeps the SUBMITs of a round until every core has one
+(`port/mcdm_trio.h`) and sends them in one escape. The driver
+(`drivers/rknpumcdm/trio.c`) makes the same checks and the same cache
+maintenance as for a Render and starts the jobs at once. Each job's end is
+its status record in memory, as before. A job that cannot start so, because
+the core has other work or a heap is away, is rendered.
+
+dxgkrnl does not know these jobs, so:
+
+- Task Manager's NPU graph does not show them, and there is no cheap way to
+  tell it: dxgkrnl counts only its own packets. The "RK3576 NPU" performance
+  counters, which the driver keeps itself, do count them.
+- The driver keeps them out of memory that Windows takes back. Before a heap
+  leaves the NPU's IOMMU no such job can start, and one that runs, on any
+  core, is waited for, or after 250 ms stopped and its core reset.
+- There is no TDR for them. The driver stops a job that has run for a second
+  and resets that core; charsiu sees a timeout.
+- A preemption of dxgkrnl's is answered at once, and its jobs wait until the
+  core is free. Its engine and adapter resets stop these jobs too.
+- Sleep, a device stop and the end of the process stop them as well.
+
+`CHARSIU_RKNPU_STATS=1` prints two `rknpumcdm trio` lines, and
+`npumcdmtest stats` the driver's counts. The test, with this build's driver
+and programs:
+
+```
+$env:CHARSIU_MCDM_TRIO = '1'
+C:\mcdm\npu_cache_test.exe 120
+C:\mcdm\npumcdmtest.exe hang --core 1
+Remove-Item Env:CHARSIU_MCDM_TRIO
+.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Arms now,trio -Out C:\mcdm\trio
+```
+
+`npu_cache_test` must say `PASS`. `hang` must say `stopped by the driver, and
+only that core was reset`, then `burn PASS`. `npu-bench` sets the variable
+itself for the `trio` arm. Without it nothing uses any of this.
+
+`make -C port check` runs the driver's own files on a made-up NPU
+(`triotest`), and the transport over them (`trioxtest`,
+`npu_cache_test-trio`).
 
 ## Test: cached heaps
 

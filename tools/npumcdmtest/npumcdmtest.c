@@ -142,6 +142,29 @@ static unsigned int mcdm_info(KMT_HANDLE adapter, rknpu_mcdm_info *mi)
     return !r && got >= RKNPU_MCDM_INFO_V1_SIZE ? got : 0;
 }
 
+/* The counters of MCDM_TRIO (CHARSIU_MCDM_TRIO), 0 from a driver without it. */
+static int trio_info(KMT_HANDLE adapter, rknpu_mcdm_trio_info *ti)
+{
+    KMT_CREATEDEVICE cd;
+    KMT_DESTROYDEVICE dd;
+    unsigned int got = 0;
+    LONG st;
+    int r;
+
+    memset(ti, 0, sizeof(*ti));
+    memset(&cd, 0, sizeof(cd));
+    cd.u.hAdapter = adapter;
+    if (kmt.CreateDevice(&cd) < 0)
+        return 0;
+    r = escape_ioctl(adapter, cd.hDevice, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, ti, sizeof(*ti), &got, &st);
+    dd.hDevice = cd.hDevice;
+    (void)kmt.DestroyDevice(&dd);
+    if (!r && got >= sizeof(*ti))
+        return 1;
+    memset(ti, 0, sizeof(*ti));
+    return 0;
+}
+
 /*
  * The NPU temperature two ways: what dxgkrnl hands Task Manager
  * (D3DKMTQueryAdapterInfo KMTQAITYPE_ADAPTERPERFDATA, 62: dxgkrnl asks the
@@ -228,6 +251,16 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     if (got >= RKNPU_MCDM_INFO_V3_SIZE)
         printf("  QueryEngineStatus: asked %u/%u/%u, not responsive %u/%u/%u\n", mi.status_asks[0],
                mi.status_asks[1], mi.status_asks[2], mi.unresponsive[0], mi.unresponsive[1], mi.unresponsive[2]);
+    if (mi.caps & RKNPU_MCDM_CAP_TRIO) {
+        rknpu_mcdm_trio_info ti;
+
+        if (trio_info(adapter, &ti))
+            printf("  MCDM_TRIO jobs (not dxgkrnl's): started %u/%u/%u, completed %u/%u/%u, failed %u/%u/%u (stopped by the "
+                   "driver %u/%u/%u), core busy %u/%u/%u, refused %u; heaps taken back %u times, %u jobs waited for, %u "
+                   "not started then\n", ti.started[0], ti.started[1], ti.started[2], ti.completed[0], ti.completed[1],
+                   ti.completed[2], ti.failed[0], ti.failed[1], ti.failed[2], ti.stopped[0], ti.stopped[1],
+                   ti.stopped[2], ti.busy[0], ti.busy[1], ti.busy[2], ti.refused, ti.holds, ti.held_jobs, ti.held_busy);
+    }
     if (mcdm_paging(&mi, got)) {
         printf("  paging node %u: PagingOnNode %s, %u packets (longest %u us, deepest queue %u), operations %u on "
                "the node (%.1f ms) and %u synchronous (%.1f ms), node busy %.1f ms\n", mi.paging_node,
@@ -1143,6 +1176,8 @@ static int burn(KMT_HANDLE adapter, int argc, char **argv);
 static int hang(KMT_HANDLE adapter, int argc, char **argv)
 {
     unsigned int core = 0, wait_s = 30, burn_s = 10, got0, got1, gotp, i, got;
+    rknpu_mcdm_trio_info ti0, ti1;
+    unsigned int by_driver;
     rknpu_mcdm_info m0, m1, mp;
     rknpu_create_bo bo;
     rknpu_submit_in s;
@@ -1168,6 +1203,7 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
         printf("hang: --core 0..2, --wait 5..600\n");
         return 2;
     }
+    (void)trio_info(adapter, &ti0);
     got0 = mcdm_info(adapter, &m0);
     if (!mcdm_m2(&m0, got0) || !(m0.caps & RKNPU_MCDM_CAP_RENDER)) {
         printf("FAIL: hang needs an M2 rknpumcdm with the Render path on\n");
@@ -1246,6 +1282,10 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
         printf("FAIL: MCDM_INFO after the hang\n");
         return 2;
     }
+    (void)trio_info(adapter, &ti1);
+    by_driver = ti1.stopped[core] - ti0.stopped[core];
+    if (by_driver)
+        printf("hang: CHARSIU_MCDM_TRIO: the driver stopped the job itself, as dxgkrnl does not know it\n");
     for (i = 0; i < m1.cores && i < RKNPU_NUM_CORES; i++) {
         unsigned int er = m1.engine_resets[i] - m0.engine_resets[i];
 
@@ -1255,7 +1295,8 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
                m1.preempt_asks[i] - m0.preempt_asks[i], m1.preempted[i] - m0.preempted[i],
                m1.resets[i] - m0.resets[i], m1.reset_fails[i] - m0.reset_fails[i], m1.last_reset_status[i],
                m1.last_reset_us[i], m1.last_aborted[i]);
-        if (i == core ? (er == 0 || m1.aborted[i] - m0.aborted[i] != 1) : er != 0)
+        if (by_driver ? er != 0 || by_driver != 1 || m1.resets[i] - m0.resets[i] != (i == core) :
+            i == core ? (er == 0 || m1.aborted[i] - m0.aborted[i] != 1) : er != 0)
             bad++;
     }
     printf("  adapter: ResetFromTimeout +%u, RestartFromTimeout +%u\n", m1.adapter_resets - m0.adapter_resets,
@@ -1270,6 +1311,7 @@ static int hang(KMT_HANDLE adapter, int argc, char **argv)
     (void)system("wevtutil qe System /rd:true /c:8 /f:text /q:\"*[System[(Provider[@Name='Display'] or "
                  "Provider[@Name='Microsoft-Windows-DxgKrnl']) and TimeCreated[timediff(@SystemTime) <= 300000]]]\"");
     printf("RESULT: hang %s\n", bad ? "FAILED (see above: no engine reset, the wrong core, or an adapter reset)" :
+           by_driver ? "stopped by the driver, and only that core was reset" :
            "recovered by one engine reset on that core only");
     if (burn_s == 0)
         return bad ? 2 : 0;

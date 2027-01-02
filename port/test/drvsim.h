@@ -42,7 +42,11 @@ void test_log(const char *fmt, ...)
 #ifndef SIM_TRIO
 #define PAGES   65536u
 #else
+#ifdef SIM_PAGES
+#define PAGES   SIM_PAGES
+#else
 #define PAGES   24576u
+#endif
 static void cache_pages_go(ULONG first, ULONG n);
 #endif
 static unsigned char *ram;              /* PAGES pages */
@@ -252,6 +256,7 @@ static struct hw_core {
     uint64_t next_buf, buf;     /* and the first page of its buffer */
 #ifdef SIM_TRIO
     uint64_t in, out;           /* what its stream says: 0 none */
+    ULONG words;                /* the entries the PC fetches */
 #endif
     int running, mode, dirty;
     long long ends;             /* when it does it */
@@ -465,6 +470,9 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     }
     switch (reg) {
     case PC_BASE_ADDRESS:    h->base = v; break;
+#ifdef SIM_TRIO
+    case PC_REGISTER_AMOUNTS: h->words = ((v & 0xFFFF) + 1) * 2; break;
+#endif
     case PC_INTERRUPT_MASK:  h->mask = v; break;
     case PC_INTERRUPT_CLEAR: h->raw &= ~v; break;
     case PC_OPERATION_ENABLE:

@@ -19,6 +19,8 @@
  *                 GET_INFO, RESET and SUBMIT_STATS still go by escape. An M0
  *                 driver, or a Windows without the thunks, keeps the escape
  *                 path, and says so once.
+ *                 CHARSIU_MCDM_TRIO: the small jobs of a round go in one
+ *                 escape instead, past dxgkrnl (mcdm_trio.h).
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -38,6 +40,7 @@
 #include "rknpu_xport.h"
 #include "xport_d3dkmt.h"
 #include "mcdm_heap.h"
+#include "mcdm_trio.h"
 #include "d3dkmt_min.h"
 
 #define ST_PENDING          0x00000103L
@@ -93,6 +96,7 @@ struct rkx_kmt {
     unsigned long long rewaits, unknown;    /* M3b: WAITs answered again from the ring; not at all */
     unsigned long long esc_jobs, esc_sub_us, esc_waits, esc_wait_us, esc_hw_us, esc_busy;    /* M3 escaped jobs */
     struct rkx_mcdm_stages stages;
+    unsigned int trio;                  /* this device's name in MCDM_TRIO; 0: CHARSIU_MCDM_TRIO is off */
 };
 
 static KMT_THUNKS kmt;
@@ -123,6 +127,7 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
                      getenv("CHARSIU_MCDM_SPIN_US"), getenv("CHARSIU_MCDM_ALIST"),
                      getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
     cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
+    cfg.trio_tasks = rkx_trio_tasks_of(getenv("CHARSIU_MCDM_TRIO"));
     return TRUE;
 }
 
@@ -765,45 +770,28 @@ static int bo_prep(struct rkx_kmt *k, unsigned int handle)
     return done ? 0 : kmt_sync(k, npu, copy.size, RKNPU_MCDM_SYNC_CLEAN_INVAL, NULL);
 }
 
-static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
-                    unsigned int *got)
+/*
+ * Job `seq` of this device by D3DKMTRender, and the fence signal behind it.
+ * Its status slot and its maintenance are made (r_submit). Lock held. 0, or
+ * why it was refused.
+ */
+static int render_job(struct rkx_kmt *k, const rknpu_submit_in *s, unsigned long long seq,
+                      const rknpu_mcdm_sync_list *sync, unsigned int *us)
 {
-    rknpu_submit_in s;
-    rknpu_submit_out o;
     struct kmt_node *d;
     rknpu_mcdm_job *job;
     KMT_RENDER rd;
     KMT_SIGNALFROMGPU sg;
     KMT_HANDLE heaps[MCDM_HEAPS_MAX];
-    rknpu_submit_m7_in m7;
-    rknpu_mcdm_sync_list sync;
-    unsigned int nheaps, i, slot, try, len;
-    unsigned long long seq, t0 = 0, t1 = 0, nout;
+    unsigned int nheaps, i, slot = mcdm_status_slot(seq), try, len;
+    unsigned long long t0 = 0, t1 = 0, nout;
     UINT64 val;
     LONG st = 0;
     int r = 0;
 
-    if (inlen < sizeof(s) || outlen < sizeof(o))
-        return -EINVAL;
-    memcpy(&s, in, sizeof(s));
-    /* unless the heaps are cached, RKNPU_SUBMIT_CLEAN's list has nothing
-     * to clean (write-combined); crumbs and M7_PATH are the escape's */
-    if (s.core >= k->cores || s.task_count == 0 || s.task_count > RKNPU_MAX_TASKS ||
-        (s.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
-        return -EINVAL;
-    memset(&m7, 0, sizeof(m7));
-    memcpy(&m7, in, inlen < sizeof(m7) ? inlen : sizeof(m7));
-    sync.cleans = sync.invals = 0;
-    if (!k->cached && rkx_mcdm_by_escape(&cfg, s.task_count))
-        return esc_submit(k, in, inlen, out, outlen, got);
-
-    AcquireSRWLockExclusive(&k->lock);
-    r = status_ensure(k);
-    d = r ? NULL : node_get(k, s.core, &r);
-    if (!d) {
-        ReleaseSRWLockExclusive(&k->lock);
+    d = node_get(k, s->core, &r);
+    if (!d)
         return r;
-    }
     nheaps = mcdm_heap_list(&k->heap, heaps, MCDM_HEAPS_MAX);
     if (cfg.alist_status && !k->cached && k->status_alloc) {
         /* M3: only the status ring's heap; the rest stay resident by
@@ -811,34 +799,15 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         heaps[0] = k->status_alloc;
         nheaps = 1;
     }
-    if (nheaps > d->alist_size) {
-        ReleaseSRWLockExclusive(&k->lock);
+    if (nheaps > d->alist_size)
         return -E2BIG;
-    }
-    seq = k->seq + 1;
-    if (k->cached) {
-        r = job_sync(k, &m7, inlen, seq, &sync);
-        if (r) {
-            ReleaseSRWLockExclusive(&k->lock);
-            return r;
-        }
-    }
-    k->seq = seq;
-    slot = mcdm_status_slot(seq);
-    if (k->pend[slot].seq) {
-        /* a job 64 submissions old was never waited for: its record goes */
-        k->pend[slot].seq = 0;
-    }
-    *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) = 0;
     for (try = 0; try < 2; try++) {
         job = (rknpu_mcdm_job *)d->cmd;
-        len = rkx_mcdm_pack(job, &s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
+        len = rkx_mcdm_pack(job, s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
         if (k->cached) {
-            if (d->cmd_size < len + rknpu_mcdm_sync_bytes(sync.cleans + sync.invals)) {
-                ReleaseSRWLockExclusive(&k->lock);
+            if (d->cmd_size < len + rknpu_mcdm_sync_bytes(sync->cleans + sync->invals))
                 return -E2BIG;
-            }
-            len = rkx_mcdm_sync_put(job, len, &sync);
+            len = rkx_mcdm_sync_put(job, len, sync);
         }
         for (i = 0; i < nheaps; i++) {
             d->alist[i].hAllocation = heaps[i];
@@ -878,17 +847,14 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         }
         break;
     }
-    if (st < 0) {
-        ReleaseSRWLockExclusive(&k->lock);
+    if (st < 0)
         return err_of(st);
-    }
     k->renders++;
     k->render_us += t1 - t0;
-    k->nouts = 0;
-    k->clean_ranges += sync.cleans;
-    k->inval_ranges += sync.invals;
-    for (i = 0; i < sync.invals; i++)
-        k->inval_bytes += sync.r[sync.cleans + i].size;
+    k->clean_ranges += sync->cleans;
+    k->inval_ranges += sync->invals;
+    for (i = 0; i < sync->invals; i++)
+        k->inval_bytes += sync->r[sync->cleans + i].size;
     val = 0;
     /* lazy (M3): no signal now; a WAIT that has to sleep asks for one, and
      * it still comes after this job (r_wait, signal_now) */
@@ -911,8 +877,9 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         k->signal_us += now_us() - t1;
         k->signals++;
     }
+    memset(&k->pend[slot], 0, sizeof(k->pend[slot]));
     k->pend[slot].seq = seq;
-    k->pend[slot].core = s.core;
+    k->pend[slot].core = s->core;
     k->pend[slot].fence = val;
     k->pend[slot].t0 = t0;
     k->pend[slot].render_us = (unsigned int)(t1 - t0);
@@ -920,12 +887,236 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         nout += k->pend[i].seq != 0;
     if (nout > k->deepest)
         k->deepest = nout;
+    *us = (unsigned int)(t1 - t0);
+    return 0;
+}
+
+/* ------------------------------------------------- CHARSIU_MCDM_TRIO */
+
+/*
+ * The round being gathered (mcdm_trio.h), over every device of the process.
+ * `lock` comes before a device's lock. `hot` is looked at without it: there
+ * may be something to send, or a round to be closed.
+ */
+static struct {
+    SRWLOCK lock;
+    volatile LONG hot;
+    struct rkx_trio_round r;
+    struct {
+        struct rkx_kmt *k;
+        rknpu_submit_in s;
+        unsigned long long seq, t_kept;
+        rknpu_mcdm_sync_list sync;
+    } job[RKNPU_MCDM_TRIO_JOBS];
+    union {
+        rknpu_escape_hdr h;
+        unsigned long long align;
+        unsigned char b[sizeof(rknpu_escape_hdr) + RKX_TRIO_IN_MAX + 8 + sizeof(rknpu_mcdm_trio_out)];
+    } buf;
+    /* CHARSIU_RKNPU_STATS */
+    unsigned long long sends, jobs, started, busy, refused, failed, whole, us, drv_us, kept_us, slept;
+    struct rkx_mcdm_stages stages;
+} trio;                                 /* zero is SRWLOCK_INIT */
+
+/* What is kept goes to the driver; a job it did not start is rendered, and
+ * if that fails too its WAIT says so. trio.lock held, no device's. */
+static void trio_send(void)
+{
+    unsigned char *base = trio.buf.b + sizeof(rknpu_escape_hdr);
+    rknpu_mcdm_trio_in *in = (rknpu_mcdm_trio_in *)base;
+    rknpu_mcdm_trio_out out;
+    rknpu_escape_hdr *h = &trio.buf.h;
+    unsigned int i, at, len, n = trio.r.n, us = 0;
+    unsigned long long t0, t1;
+    LONG st;
+
+    if (n == 0)
+        return;
+    at = rkx_trio_begin(in);
+    for (i = 0; i < n; i++) {
+        struct rkx_kmt *k = trio.job[i].k;
+        rknpu_mcdm_job *job = (rknpu_mcdm_job *)(base + at);
+
+        len = rkx_mcdm_pack(job, &trio.job[i].s, trio.job[i].seq, k->status_npu +
+                            mcdm_status_slot(trio.job[i].seq) * (unsigned int)sizeof(rknpu_mcdm_status));
+        len = rkx_mcdm_sync_put(job, len, &trio.job[i].sync);
+        at = rkx_trio_put(in, at, len, k->trio);
+    }
+    memset(h, 0, sizeof(*h));
+    h->magic = RKNPU_ESCAPE_MAGIC;
+    h->version = RKNPU_ESCAPE_VERSION;
+    h->ioctl = IOCTL_RKNPU_MCDM_TRIO;
+    h->in_len = at;
+    h->out_len = sizeof(out);
+    memset(&out, 0, sizeof(out));
+    /* what charsiu wrote through write-combined mappings is out of this CPU */
+    rkx_wmb();
+    t0 = now_us();
+    st = kmt_escape(&kmt, trio.job[0].k->adapter, trio.job[0].k->device, trio.buf.b, rknpu_escape_size(at, sizeof(out)));
+    t1 = now_us();
+    if (st >= 0 && h->status >= 0 && h->got >= sizeof(out))
+        memcpy(&out, trio.buf.b + rknpu_escape_out_off(at), sizeof(out));
+    else        /* none of them: asleep, or not a driver for this */
+        for (i = 0; i < n; i++)
+            out.status[i] = st < 0 ? st : h->status < 0 ? h->status : (LONG)0xC0000001;
+    trio.sends++;
+    trio.jobs += n;
+    trio.started += out.started;
+    trio.whole += out.started == RKNPU_MCDM_TRIO_JOBS;
+    trio.us += t1 - t0;
+    trio.drv_us += out.drv_us;
+    for (i = 0; i < n; i++) {
+        struct rkx_kmt *k = trio.job[i].k;
+        struct rkx_pend *p = &k->pend[mcdm_status_slot(trio.job[i].seq)];
+        int r = 0;
+
+        trio.kept_us += t0 - trio.job[i].t_kept;
+        AcquireSRWLockExclusive(&k->lock);
+        if (out.status[i] >= 0) {
+            p->trio = 2;
+            p->t0 = t0;
+            p->render_us = (unsigned int)(t1 - t0);
+            k->clean_ranges += trio.job[i].sync.cleans;
+            k->inval_ranges += trio.job[i].sync.invals;
+        } else {
+            if (rkx_errno_of_ntstatus((unsigned int)out.status[i]) == -EBUSY)
+                trio.busy++;
+            else {
+                /* most likely a heap that VidMm took away */
+                trio.refused++;
+                (void)make_resident_all(k);
+            }
+            r = render_job(k, &trio.job[i].s, trio.job[i].seq, &trio.job[i].sync, &us);
+            if (r) {
+                trio.failed++;
+                p->trio = 2;
+                p->err = r;
+            }
+        }
+        ReleaseSRWLockExclusive(&k->lock);
+    }
+    rkx_trio_sent(&trio.r);
+}
+
+/* Before anything that looks at a job or its buffers. wait: a round ends here. */
+static void trio_flush(int wait)
+{
+    if (!trio.hot)
+        return;
+    AcquireSRWLockExclusive(&trio.lock);
+    trio_send();
+    if (wait) {
+        rkx_trio_waited(&trio.r);
+        InterlockedExchange(&trio.hot, 0);
+    }
+    ReleaseSRWLockExclusive(&trio.lock);
+}
+
+/* MCDM_TRIO_WAIT: until the job has ended, or ms. 1 if it has. */
+static int trio_sleep(struct rkx_kmt *k, unsigned int core, unsigned long long seq, unsigned int ms)
+{
+    rknpu_mcdm_trio_wait_in in;
+    rknpu_mcdm_trio_wait_out out;
+    unsigned int got = 0;
+
+    in.seq = seq;
+    in.core = core;
+    in.timeout_ms = ms;
+    out.ended = 0;
+    if (kmt_ioctl1(k, IOCTL_RKNPU_MCDM_TRIO_WAIT, &in, sizeof(in), &out, sizeof(out), &got) || got < sizeof(out))
+        return 0;
+    return (int)out.ended;
+}
+
+static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void *out, unsigned int outlen,
+                    unsigned int *got)
+{
+    rknpu_submit_in s;
+    rknpu_submit_out o;
+    rknpu_submit_m7_in m7;
+    rknpu_mcdm_sync_list sync;
+    unsigned int slot, us = 0;
+    unsigned long long seq;
+    int r = 0, small;
+
+    if (inlen < sizeof(s) || outlen < sizeof(o))
+        return -EINVAL;
+    memcpy(&s, in, sizeof(s));
+    /* unless the heaps are cached, RKNPU_SUBMIT_CLEAN's list has nothing
+     * to clean (write-combined); crumbs and M7_PATH are the escape's */
+    if (s.core >= k->cores || s.task_count == 0 || s.task_count > RKNPU_MAX_TASKS ||
+        (s.flags & ~(RKNPU_SUBMIT_NO_CRUMBS | RKNPU_SUBMIT_COPY | RKNPU_SUBMIT_CLEAN | RKNPU_SUBMIT_M7_PATH)))
+        return -EINVAL;
+    memset(&m7, 0, sizeof(m7));
+    memcpy(&m7, in, inlen < sizeof(m7) ? inlen : sizeof(m7));
+    sync.cleans = sync.invals = 0;
+    if (!k->cached && !k->trio && rkx_mcdm_by_escape(&cfg, s.task_count))
+        return esc_submit(k, in, inlen, out, outlen, got);
+
+    small = k->trio && s.task_count <= cfg.trio_tasks;
+    if (k->trio) {
+        AcquireSRWLockExclusive(&trio.lock);
+        /* a job that is not kept ends the round */
+        if (!small || rkx_trio_first(&trio.r, s.core))
+            trio_send();
+        if (!small)
+            ReleaseSRWLockExclusive(&trio.lock);
+    }
+    AcquireSRWLockExclusive(&k->lock);
+    r = status_ensure(k);
+    seq = k->seq + 1;
+    if (!r && k->cached)
+        r = job_sync(k, &m7, inlen, seq, &sync);
+    if (r) {
+        ReleaseSRWLockExclusive(&k->lock);
+        if (small)
+            ReleaseSRWLockExclusive(&trio.lock);
+        return r;
+    }
+    k->seq = seq;
+    slot = mcdm_status_slot(seq);
+    /* a job 64 submissions old was never waited for: its record goes */
+    memset(&k->pend[slot], 0, sizeof(k->pend[slot]));
+    *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) = 0;
+    if (small) {
+        unsigned int i = trio.r.n;
+        int whole;
+
+        trio.job[i].k = k;
+        trio.job[i].s = s;
+        trio.job[i].seq = seq;
+        trio.job[i].sync = sync;
+        trio.job[i].t_kept = now_us();
+        k->pend[slot].seq = seq;
+        k->pend[slot].core = s.core;
+        k->pend[slot].trio = 1;
+        k->nouts = 0;
+        whole = rkx_trio_keep(&trio.r, s.core);
+        InterlockedExchange(&trio.hot, 1);
+        ReleaseSRWLockExclusive(&k->lock);
+        if (whole)
+            trio_send();
+        /* this SUBMIT's own failure is its answer, as without the round */
+        AcquireSRWLockExclusive(&k->lock);
+        if (k->pend[slot].seq == seq && k->pend[slot].err) {
+            r = k->pend[slot].err;
+            k->pend[slot].seq = 0;
+        }
+    } else {
+        r = render_job(k, &s, seq, &sync, &us);
+        if (!r)
+            k->nouts = 0;
+    }
     ReleaseSRWLockExclusive(&k->lock);
+    if (small)
+        ReleaseSRWLockExclusive(&trio.lock);
+    if (r)
+        return r;
 
     memset(&o, 0, sizeof(o));
     o.seqno = seq;
     o.core = s.core;
-    o.drv_us = (unsigned int)(t1 - t0);     /* the D3DKMTRender call */
+    o.drv_us = us;              /* the D3DKMTRender call */
     memcpy(out, &o, sizeof(o));
     *got = sizeof(o);
     return 0;
@@ -995,7 +1186,7 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     struct kmt_node *d;
     unsigned int slot, ms, spin_us, swept = 0, norec = 0;
     unsigned long long t0 = now_us(), el;
-    int done, slept = 0, timedout = 0, bad;
+    int done, slept = 0, timedout = 0, ended = 0, bad;
 
     if (inlen < sizeof(w) || outlen < sizeof(o))
         return -EINVAL;
@@ -1003,9 +1194,19 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     if (w.seqno & RKX_MCDM_ESC_SEQ)
         return esc_wait(k, in, inlen, out, outlen, got);
     slot = mcdm_status_slot(w.seqno);
+    if (k->trio)
+        trio_flush(1);
     AcquireSRWLockShared(&k->lock);
     p = k->pend[slot];
     ReleaseSRWLockShared(&k->lock);
+    if (p.err && p.seq == w.seqno) {
+        /* it was kept for its round and then could not be started */
+        AcquireSRWLockExclusive(&k->lock);
+        if (k->pend[slot].seq == w.seqno)
+            k->pend[slot].seq = 0;
+        ReleaseSRWLockExclusive(&k->lock);
+        return p.err;
+    }
     memset(&o, 0, sizeof(o));
     o.seqno = w.seqno;
     if (w.seqno == 0 || p.seq != w.seqno || !k->status_cpu) {
@@ -1047,7 +1248,13 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     }
     if (done)
         k->spun++;
-    if (!done && !p.fence && !d->no_signal)
+    if (!done && p.trio) {
+        el = (now_us() - t0) / 1000;
+        slept = 1;
+        ended = trio_sleep(k, p.core, w.seqno, el < ms ? (unsigned int)(ms - el) : 0);
+        timedout = !ended;
+    }
+    if (!done && !p.trio && !p.fence && !d->no_signal)
         p.fence = signal_now(k, slot, w.seqno);
     if (!done && p.fence && d->fence_cpu && *d->fence_cpu < p.fence && d->event) {
         KMT_WAITFROMCPU wf;
@@ -1072,7 +1279,7 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     for (;;) {
         done = status_ready(k, slot, w.seqno);
         el = now_us() - t0;
-        if (done || el > (unsigned long long)ms * 1000)
+        if (done || ended || el > (unsigned long long)ms * 1000)
             break;
         if (p.fence && d->fence_cpu && *d->fence_cpu >= p.fence && el > 2000 + (unsigned long long)spin_us)
             break;      /* fence passed 2 ms ago and still no status: there will be none */
@@ -1088,7 +1295,14 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     switch (rkx_mcdm_wait_outcome(rec.seq, w.seqno, d->fence_cpu ? *d->fence_cpu : 0, p.fence, timedout)) {
     case RKX_WAIT_DONE:
         rknpu_mcdm_status_to_wait(&rec, &o);
-        rkx_mcdm_stage_add(&k->stages, &rec, p.render_us, now_us() - p.t0);
+        if (p.trio) {
+            AcquireSRWLockExclusive(&trio.lock);
+            rkx_mcdm_stage_add(&trio.stages, &rec, p.render_us, now_us() - p.t0);
+            trio.slept += (unsigned int)slept;
+            ReleaseSRWLockExclusive(&trio.lock);
+        } else {
+            rkx_mcdm_stage_add(&k->stages, &rec, p.render_us, now_us() - p.t0);
+        }
         k->recent_us = rkx_mcdm_ewma(k->recent_us, now_us() - p.t0);
         break;
     case RKX_WAIT_NORECORD:
@@ -1111,7 +1325,9 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     k->waits++;
     k->wait_us += o.wait_us;
     AcquireSRWLockExclusive(&k->lock);
-    if (o.result != RKNPU_JOB_TIMEOUT) {
+    /* with its record there a job that timed out is over too (the driver
+     * stopped it); kept, the next job's WAIT would report it again */
+    if (o.result != RKNPU_JOB_TIMEOUT || rec.seq == w.seqno) {
         /* M3: the older jobs of this core that were never waited for are
          * done too; the first of them that failed is this WAIT's answer */
         bad = rkx_mcdm_sweep(k->pend, (const rknpu_mcdm_status *)k->status_cpu, MCDM_STATUS_SLOTS, p.core,
@@ -1181,6 +1397,8 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
     case IOCTL_RKNPU_WAIT:
         return r_wait(k, in, inlen, out, outlen, got);
     case IOCTL_RKNPU_FREE_BO:
+        if (k->trio)
+            trio_flush(0);
         if (h >= MCDM_BO_HANDLE_BASE) {
             AcquireSRWLockExclusive(&k->lock);
             r = mcdm_free(&k->heap, h);
@@ -1210,6 +1428,8 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
     case IOCTL_RKNPU_UNMAP_BO:
     case IOCTL_RKNPU_PREP_BO:
     case IOCTL_RKNPU_FINI_BO:
+        if (k->trio)
+            trio_flush(0);
         if (h >= MCDM_BO_HANDLE_BASE) {
             AcquireSRWLockShared(&k->lock);
             r = r_bo(k, h, NULL) ? 0 : -EINVAL;
@@ -1236,6 +1456,8 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
         break;
     case IOCTL_RKNPU_WRITE_BO:
     case IOCTL_RKNPU_READ_BO:
+        if (k->trio)
+            trio_flush(0);
         if (h >= MCDM_BO_HANDLE_BASE && inlen >= sizeof(rknpu_bo_io))
             return r_bo_io(k, code, in, inlen, out, outlen, got);
         break;
@@ -1312,6 +1534,18 @@ static const char *render_init(struct rkx_kmt *k)
         k->status_bo = 0;
         k->status_cpu = NULL;
         return "the first heap could not be made (CreateAllocation2, MakeResident, Lock2 or MCDM_ALLOC)";
+    }
+    if (cfg.trio_tasks) {
+        static LONG said;
+        rknpu_mcdm_trio_info ti;
+
+        if (cfg.queue == 1 && (mi.caps & RKNPU_MCDM_CAP_TRIO) &&
+            !kmt_ioctl1(k, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti), &got) && got >= sizeof(ti) &&
+            ti.version == RKNPU_MCDM_TRIO_VERSION)
+            k->trio = ti.device;
+        else if (InterlockedIncrement(&said) == 1)
+            fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_TRIO is set, but %s: every job is rendered\n",
+                    cfg.queue != 1 ? "CHARSIU_MCDM_QUEUE is above 1" : "the driver does not have it");
     }
     k->render = 1;
     return NULL;
@@ -1425,6 +1659,24 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
     return k;
 }
 
+/* Once, when the process's last device goes: trio.* is the process's. */
+static void trio_say(void)
+{
+    const struct rkx_mcdm_stages *s = &trio.stages;
+    double n = s->jobs ? (double)s->jobs : 1.0;
+
+    fprintf(stderr, "charsiu: rknpumcdm trio (CHARSIU_MCDM_TRIO, jobs of at most %u tasks): %llu jobs in %llu escapes, "
+            "%llu of them with three started; %.1f us an escape (driver %.1f); a job was kept %.1f us for its round; "
+            "rendered instead: %llu busy, %llu refused, %llu failed then too\n",
+            cfg.trio_tasks, trio.jobs, trio.sends, trio.whole, (double)trio.us / trio.sends,
+            (double)trio.drv_us / trio.sends, (double)trio.kept_us / trio.jobs, trio.busy, trio.refused, trio.failed);
+    if (s->jobs)
+        fprintf(stderr, "charsiu: rknpumcdm trio stages: %llu jobs, us a job: checks and copy %.1f, NPU %.1f, escape to "
+                "seen %.1f, of it overhead %.1f; %llu slept\n", s->jobs,
+                s->staged ? (double)s->drv_render / s->staged : 0.0, s->hw / n, s->total / n,
+                ((double)s->total - (double)s->hw) / n, trio.slept);
+}
+
 void rkx_kmt_close(struct rkx_kmt *k)
 {
     KMT_DESTROYDEVICE dd;
@@ -1433,6 +1685,13 @@ void rkx_kmt_close(struct rkx_kmt *k)
 
     if (!k)
         return;
+    if (k->trio) {
+        static LONG said;
+
+        trio_flush(1);
+        if (stats_on() && trio.sends && InterlockedIncrement(&said) == 1)
+            trio_say();
+    }
     if (k->render) {
         if (stats_on())
             fprintf(stderr, "charsiu: rknpumcdm render: %llu jobs, Render %.1f us, signal %.1f us; %llu waits "

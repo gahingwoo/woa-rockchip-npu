@@ -41,6 +41,7 @@
 #include "rknpu_mcdm.h"
 #include "xport_d3dkmt.h"
 #include "mcdm_heap.h"
+#include "mcdm_trio.h"
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 #include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
 #include "nmpage.h"         /* drivers/rknpumcdm: the paging node's work, run on the node */
@@ -1439,6 +1440,44 @@ static void test_cached(void)
     CHECK(!rkx_mcdm_prepped(0, 9, 9) && !rkx_mcdm_prepped(0, 0, 0));    /* never listed */
 }
 
+/* CHARSIU_MCDM_TRIO: what makes a round (mcdm_trio.h), and the frame */
+static void test_trio(void)
+{
+    static union { unsigned char b[RKX_TRIO_IN_MAX]; rknpu_mcdm_trio_in in; unsigned long long align; } u;
+    struct rkx_trio_round r;
+    unsigned int at, i;
+
+    CHECK(rkx_trio_tasks_of(NULL) == 0 && rkx_trio_tasks_of("") == 0 && rkx_trio_tasks_of("0") == 0);
+    CHECK(rkx_trio_tasks_of("1") == RKX_TRIO_TASKS && rkx_trio_tasks_of("5") == 5 && rkx_trio_tasks_of("-1") == 0);
+    CHECK(rkx_trio_tasks_of("1000") == RKNPU_MAX_TASKS);
+
+    memset(&r, 0, sizeof(r));
+    CHECK(!rkx_trio_first(&r, 0) && !rkx_trio_keep(&r, 0) && !rkx_trio_keep(&r, 1) && rkx_trio_keep(&r, 2));
+    CHECK(rkx_trio_first(&r, 0));           /* full */
+    rkx_trio_sent(&r);
+    rkx_trio_waited(&r);
+    CHECK(r.want == 3);
+    CHECK(!rkx_trio_keep(&r, 1) && rkx_trio_first(&r, 1) && !rkx_trio_first(&r, 2));     /* the same core again */
+    rkx_trio_sent(&r);
+    rkx_trio_waited(&r);                    /* a round of one */
+    CHECK(r.want == 1 && rkx_trio_keep(&r, 0));
+    rkx_trio_sent(&r);
+    CHECK(rkx_trio_keep(&r, 1));            /* more came: each goes at once ... */
+    rkx_trio_sent(&r);
+    rkx_trio_waited(&r);
+    CHECK(r.want == 2);                     /* ... and the next round is known */
+    rkx_trio_waited(&r);
+    CHECK(r.want == 2);                     /* two waits in a row are one */
+
+    at = rkx_trio_begin(&u.in);
+    for (i = 0; i < RKNPU_MCDM_TRIO_JOBS; i++)
+        at = rkx_trio_put(&u.in, at, 44 + i, i + 1);
+    CHECK(at == sizeof(u.in) + 3 * 48 && u.in.count == 3 && u.in.job[2].off == sizeof(u.in) + 96);
+    CHECK(rknpu_mcdm_trio_ok(&u.in, at) && !rknpu_mcdm_trio_ok(&u.in, at - 8) && !rknpu_mcdm_trio_ok(&u.in, 63));
+    u.in.job[1].device = 0;
+    CHECK(!rknpu_mcdm_trio_ok(&u.in, at));
+}
+
 int main(void)
 {
     test_clk();
@@ -1451,6 +1490,7 @@ int main(void)
     test_paging();
     test_temp();
     test_m3();
+    test_trio();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;

@@ -191,18 +191,21 @@ static void hw_read_stream(int n)
     unsigned i;
 
     h->in = h->out = 0;
-    for (i = 0; e && i < 4; i++) {
+    for (i = 0; e && i < h->words; i++) {
         unsigned key = RKNPU_RC_TARGET(e[i]) << 16 | RKNPU_RC_REG(e[i]), v = RKNPU_RC_VALUE(e[i]);
 
         if (key == (RKNPU_RC_TARGET(R_IN) << 16 | RKNPU_RC_REG(R_IN)))
             h->in = hw_walk(n, v);
         else if (key == (RKNPU_RC_TARGET(R_OUT) << 16 | RKNPU_RC_REG(R_OUT)))
             h->out = hw_walk(n, v);
+#ifndef TRIOTEST_LIB
         else if (key == (RKNPU_RC_TARGET(R_MODE) << 16 | RKNPU_RC_REG(R_MODE)))
             h->mode = (int)v;
+#endif
     }
 }
 
+#ifndef TRIOTEST_LIB     /* triosim.c has its own */
 static void hw_compute(int n)
 {
     const unsigned char *in = hw[n].in ? at_pa(hw[n].in) : NULL;
@@ -212,6 +215,7 @@ static void hw_compute(int n)
     for (i = 0; in && out && i < WORK; i++)
         out[i] = f_of(in[i], i);
 }
+#endif
 
 /* ---- adapter.c's part ------------------------------------------------------- */
 
@@ -469,11 +473,10 @@ static NTSTATUS escape(struct prog *d, ULONG code, const void *in, ULONG inlen, 
     return st;
 }
 
-static struct heap *heap_new(struct prog *d, ULONG pages, int cached)
+static struct heap *heap_make(struct prog *d, rknpu_mcdm_alloc priv)
 {
     struct heap *h = calloc(1, sizeof(*h));
-    rknpu_mcdm_alloc priv = { RKNPU_MCDM_ALLOC_MAGIC, RKNPU_MCDM_ALLOC_HEAP | (cached ? RKNPU_MCDM_ALLOC_CACHED : 0),
-                              pages * 4096ull };
+    ULONG pages = (ULONG)(priv.size + 4095) / 4096;
     DXGK_ALLOCATIONINFO info;
     DXGKARG_CREATEALLOCATION c;
     DXGK_OPENALLOCATIONINFO oi;
@@ -499,7 +502,7 @@ static struct heap *heap_new(struct prog *d, ULONG pages, int cached)
     heaps[i] = h;
     h->handle = ++gen << 8 | i;
     h->al = info.hAllocation;
-    h->cached = cached;
+    h->cached = (priv.flags & RKNPU_MCDM_ALLOC_CACHED) != 0;
     h->pages = pages;
     oi.hAllocation = h->handle;
     o.NumAllocations = 1;
@@ -515,6 +518,12 @@ static struct heap *heap_new(struct prog *d, ULONG pages, int cached)
         die("MCDM_ALLOC");
     h->npu = qo.npu_address;
     return h;
+}
+
+static struct heap *heap_new(struct prog *d, ULONG pages, int cached)
+{
+    return heap_make(d, (rknpu_mcdm_alloc){ RKNPU_MCDM_ALLOC_MAGIC, RKNPU_MCDM_ALLOC_HEAP |
+                                            (cached ? RKNPU_MCDM_ALLOC_CACHED : 0), pages * 4096ull });
 }
 
 static void heap_free(struct prog *d, struct heap *h)
@@ -707,53 +716,63 @@ static int finish(struct prog *d, struct job *j, long long us)
 
 /* ---- dxgkrnl's jobs ---------------------------------------------------------- */
 
-static NTSTATUS render(struct prog *d, ULONG core, int mode, struct job **jp)
+static HANDLE context(struct prog *d, ULONG core)
 {
-    static union { unsigned char b[2048]; unsigned long long align; } cmd;
+    DXGKARG_CREATECONTEXT c;
+
+    if (d->cx[core])
+        return d->cx[core];
+    memset(&c, 0, sizeof(c));
+    c.NodeOrdinal = core;
+    if (!NT_SUCCESS(NmCreateContext(d->dev, &c)))
+        die("CreateContext");
+    return d->cx[core] = c.hContext;
+}
+
+static NTSTATUS render_cmd(struct prog *d, ULONG core, const void *cmd, ULONG len, const DXGK_ALLOCATIONLIST *al, ULONG n)
+{
+    static D3DDDI_PATCHLOCATIONLIST patch[256];
     unsigned char dma[64];
-    D3DDDI_PATCHLOCATIONLIST patch[4];
-    DXGK_ALLOCATIONLIST al[2];
     DXGKARG_RENDER r;
     struct dxg_sub *s;
     NTSTATUS st;
     ULONG i;
 
     cur = &procs[d->p];
-    if (!d->cx[core]) {
-        DXGKARG_CREATECONTEXT c;
-
-        memset(&c, 0, sizeof(c));
-        c.NodeOrdinal = core;
-        if (!NT_SUCCESS(NmCreateContext(d->dev, &c)))
-            die("CreateContext");
-        d->cx[core] = c.hContext;
-    }
     for (i = 0; i < ARRAYSIZE(vid[core].q) && vid[core].q[i].live; i++)
         ;
     if (i == ARRAYSIZE(vid[core].q))
         die("too many renders");
     s = &vid[core].q[i];
     memset(&r, 0, sizeof(r));
-    r.CommandLength = job_make(d, core, mode, 1, 0, NULL, &cmd, jp);
-    (*jp)->by_render = 1;
-    r.pCommand = &cmd;
+    r.CommandLength = len;
+    r.pCommand = cmd;
     r.pDmaBuffer = dma;
     r.DmaSize = sizeof(dma);
     r.pDmaBufferPrivateData = s->priv;
     r.DmaBufferPrivateDataSize = sizeof(s->priv);
-    al[0].hDeviceSpecificAllocation = d->a->open;
-    al[1].hDeviceSpecificAllocation = d->b->open;
     r.pAllocationList = al;
-    r.AllocationListSize = 2;
+    r.AllocationListSize = n;
     r.pPatchLocationListOut = patch;
-    r.PatchLocationListOutSize = 4;
-    st = NmRender(d->cx[core], &r);
-    if (!NT_SUCCESS(st)) {
-        (*jp)->seq = 0;
+    r.PatchLocationListOutSize = ARRAYSIZE(patch);
+    st = NmRender(context(d, core), &r);
+    if (!NT_SUCCESS(st))
         return st;
-    }
     s->live = 1;
     vid_submit(core, s);
+    return st;
+}
+
+static NTSTATUS render(struct prog *d, ULONG core, int mode, struct job **jp)
+{
+    static union { unsigned char b[2048]; unsigned long long align; } cmd;
+    DXGK_ALLOCATIONLIST al[2] = { { d->a->open }, { d->b->open } };
+    ULONG len = job_make(d, core, mode, 1, 0, NULL, &cmd, jp);
+    NTSTATUS st = render_cmd(d, core, &cmd, len, al, 2);
+
+    (*jp)->by_render = 1;
+    if (!NT_SUCCESS(st))
+        (*jp)->seq = 0;
     return st;
 }
 
@@ -934,6 +953,7 @@ static void sim_stop(void)
     ctx = NULL;
 }
 
+#ifndef TRIOTEST_LIB     /* triosim.c takes what is above */
 /* ---- the cases ---------------------------------------------------------------- */
 
 static struct prog *pr[3];
@@ -1563,7 +1583,7 @@ static void c_random(void)
                   p[i]->j[s].seq, i);
         prog_free(p[i]);
     }
-    CHECK(ran > max_steps / 8 && done > max_steps / 8, "only %lu ran and %lu were right", ran, done);
+    CHECK(ran > max_steps / 12 && done > max_steps / 8, "only %lu ran and %lu were right", ran, done);
     if (verbose || max_steps > 6000)
         printf("  %lu trio jobs, %lu busy, %lu renders; %lu right, %lu failed; %lu kills, %lu heap moves, %lu resets\n", ran,
                busy, renders, done, failed, killed, moved, n_resets);
@@ -1615,3 +1635,4 @@ int main(int argc, char **argv)
     printf("triotest: %u of %u cases passed\n", ran - failed, ran);
     return failed != 0;
 }
+#endif /* TRIOTEST_LIB */

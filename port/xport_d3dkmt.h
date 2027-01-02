@@ -217,7 +217,17 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         2 is npu_cache_test's control, which must fail:
  *                         cached, and the outputs are never invalidated
  *
- * CHARSIU_MCDM_FAST sets none of the last four.
+ *   CHARSIU_MCDM_TRIO     0 (default): every job through D3DKMTRender. 1: the
+ *                         small jobs of a round, one a core, go to the driver
+ *                         in one escape and start there at once; no Render,
+ *                         scheduler or fence (include/rknpu_mcdm.h MCDM_TRIO).
+ *                         A job that cannot start so is rendered. N > 1: jobs
+ *                         of at most N tasks (1 stands for 16). dxgkrnl does
+ *                         not see these jobs, so Task Manager's NPU graph
+ *                         does not either. Works with cached heaps. Off
+ *                         with CHARSIU_MCDM_QUEUE above 1
+ *
+ * CHARSIU_MCDM_FAST sets none of the last five.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -232,6 +242,7 @@ struct rkx_mcdm_cfg {
     int alist_status;               /* CHARSIU_MCDM_ALIST=status */
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
+    unsigned int trio_tasks;        /* CHARSIU_MCDM_TRIO (mcdm_trio.h): 0 off */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -266,6 +277,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->alist_status = 0;
     c->escape_tasks = 0;
     c->rewait = 1;
+    c->trio_tasks = 0;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */
@@ -425,6 +437,8 @@ struct rkx_pend {
     unsigned int render_us;         /* the D3DKMTRender call */
     unsigned long long fence;       /* the fence value that follows it; 0: not signalled yet */
     unsigned long long t0;          /* when the Render call began (us) */
+    int trio;                       /* not rendered: 1 kept (mcdm_trio.h), 2 started by MCDM_TRIO */
+    int err;                        /* kept, then it could not be started: what its WAIT answers */
 };
 
 /*

@@ -251,6 +251,31 @@ $(B)/host/triotest: test/triotest.c $(DRV) $(DRVM) $(DRV_H) $(wildcard $(TOP)/dr
 	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -fsanitize=address,undefined \
 	    -Itest/wdk -I$(TOP)/include -I$(TOP)/drivers/rknpumcdm -DRKNPU_MCDM -o $@ test/triotest.c $(DRV) $(DRVM) -lpthread
 
+# The transport over that driver: device_rknpu.c and xport_d3dkmt.c as Windows
+# has them, with test/win for windows.h and triokmt.c for the D3DKMT thunks.
+# npu_cache_test-trio is npu_cache_test on it, with charsiu's simulator as the
+# NPU.
+TRIOF    := -O2 -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined
+TRIOO    := $(B)/host/triosim.o $(B)/host/triokmt.o $(B)/host/xport_d3dkmt.o $(B)/host/triom3.o \
+            $(B)/host/triohw.o $(B)/host/trioiommu.o $(B)/host/triocommand.o $(B)/host/trioescape.o $(B)/host/triotrio.o
+TRIO_H   := $(DRV_H) $(wildcard $(TOP)/include/*.h $(TOP)/drivers/rknpumcdm/*.h test/*.h test/win/*.h *.h)
+TRIOK    := $(TRIOF) -Wno-multichar -Itest/wdk -I$(TOP)/include -I$(TOP)/drivers/rknpumcdm -DRKNPU_MCDM
+$(B)/host/triosim.o: test/triosim.c test/triotest.c $(TRIO_H) | $(B)/host
+	$(CC) $(TRIOK) -Wno-unused-function -Wno-unused-variable -c -o $@ $<
+$(B)/host/triom3.o $(B)/host/triohw.o $(B)/host/trioiommu.o: $(B)/host/trio%.o: $(TOP)/drivers/rknpu/%.c $(TRIO_H) | $(B)/host
+	$(CC) $(TRIOK) -c -o $@ $<
+$(B)/host/triocommand.o $(B)/host/trioescape.o $(B)/host/triotrio.o: $(B)/host/trio%.o: $(TOP)/drivers/rknpumcdm/%.c $(TRIO_H) | $(B)/host
+	$(CC) $(TRIOK) -c -o $@ $<
+$(B)/host/triokmt.o: test/triokmt.c $(TRIO_H) | $(B)/host
+	$(CC) $(TRIOF) -Wno-format -Wno-cast-function-type -Wno-unused-function -D_WIN32 -Itest/win -Itest -I$(TOP)/include -I. -c -o $@ $<
+$(B)/host/xport_d3dkmt.o: xport_d3dkmt.c $(TRIO_H) | $(B)/host
+	$(CC) $(TRIOF) -Wno-format -D_WIN32 -Itest/win -I$(TOP)/include -I. -c -o $@ $<
+$(B)/host/trioxtest: test/trioxtest.c device_rknpu.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c $(TRIOO)
+	$(CC) $(HCFLAGS) -fsanitize=address,undefined -o $@ $^ -lm -lpthread
+$(B)/host/npu_cache_test-trio: test/npucachetest.c test/triocache.c device_rknpu.c $(CHARSIU)/src/job_rk3588.c \
+                               $(CHARSIU)/src/npu3588_sim.c $(TRIOO)
+	$(CC) $(HCFLAGS) -fsanitize=address,undefined -o $@ $^ -lm -lpthread
+
 # MCDM M0: the escape tunnel's layout, checks, errnos and a round trip
 # through a stand-in for drivers/rknpumcdm/escape.c
 $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_escape.h \
@@ -260,7 +285,7 @@ $(B)/host/escapetest: test/escapetest.c xport_d3dkmt.h $(TOP)/include/rknpu_esca
 # MCDM M1: the Render path's job packing and checks, the driver's job record
 # from Render to SubmitCommand, the status record, the WAIT outcome and the
 # heap allocator (include/rknpu_mcdm.h, nmpriv.h, mcdm_heap.h)
-$(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h $(TOP)/include/rknpu_mcdm.h \
+$(B)/host/mcdmtest: test/mcdmtest.c xport_d3dkmt.h mcdm_heap.h mcdm_trio.h $(TOP)/include/rknpu_mcdm.h \
                     $(TOP)/include/rknpu_escape.h $(TOP)/include/rknpu_ioctl.h \
                     $(TOP)/drivers/rknpumcdm/nmpriv.h $(TOP)/drivers/rknpumcdm/nmqueue.h \
                     $(TOP)/drivers/rknpumcdm/nmtemp.h $(TOP)/drivers/rknpumcdm/nmpage.h \
@@ -273,10 +298,12 @@ $(B)/host/topotest: test/topotest.c compat/cpu_topo.h $(CHARSIU)/src/sched.h | $
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
       $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake $(B)/host/domtest \
-      $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/triotest $(B)/host/npu_cut_test-fake
+      $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/triotest $(B)/host/trioxtest \
+      $(B)/host/npu_cache_test-trio $(B)/host/npu_cut_test-fake
 
 check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake \
-       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/triotest $(B)/host/npu_cut_test-fake
+       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/triotest $(B)/host/trioxtest \
+       $(B)/host/npu_cache_test-trio $(B)/host/npu_cut_test-fake
 	$(B)/host/devtest
 	@# CHARSIU_DEV_STATS: the keys charsiu's device.c prints on Linux, in its order; none without it
 	CHARSIU_DEV_STATS=1 $(B)/host/devtest 2>&1 | grep -Eq '^charsiu devstat os=host driver=fake dev=0 submits=[0-9]+ jobs=[0-9]+ tasks=[0-9]+ submit_us=[0-9]+ waits=[0-9]+ wait_us=[0-9]+ prep_calls=[0-9]+ prep_bytes=[0-9]+ polls=[0-9]+ poll_busy=[0-9]+ poll_us=[0-9]+ finis=[0-9]+ fini_us=[0-9]+ fini_bytes=[0-9]+ allocs=[0-9]+ alloc_bytes=[0-9]+ alloc_us=[0-9]+ '
@@ -296,6 +323,12 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	$(B)/host/drvtest
 	$(B)/host/drvtest-mcdm
 	$(B)/host/triotest
+	@# the whole way, by Render and by MCDM_TRIO; with VidMm taking the heaps before every second or seventh job
+	$(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=1 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=2 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=7 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=1 $(B)/host/npu_cache_test-trio 1 1
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \
 	    test $$? = 1 && grep -q '^FAIL: ' $(B)/host/stale.txt
 
