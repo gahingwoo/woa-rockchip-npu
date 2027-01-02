@@ -99,11 +99,13 @@
 
 #ifdef _WIN32
 #include <malloc.h>
-static int posix_memalign(void **p, size_t align, size_t size)
+/* pages: compat/stdlib.h's posix_memalign aligns to 16 only */
+static int fake_memalign(void **p, size_t align, size_t size)
 {
 	*p = _aligned_malloc(size, align);
 	return *p ? 0 : ENOMEM;
 }
+#define posix_memalign(p, align, size) fake_memalign(p, align, size)
 #define free_aligned(p) _aligned_free(p)
 #else
 #define free_aligned(p) free(p)
