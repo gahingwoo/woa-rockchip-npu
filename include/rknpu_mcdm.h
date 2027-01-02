@@ -53,6 +53,7 @@
 #define RKNPU_FN_MCDM_TRIO      0x8F3   /* RKNPU_MCDM_CAP_TRIO, and the two after it */
 #define RKNPU_FN_MCDM_TRIO_WAIT 0x8F4
 #define RKNPU_FN_MCDM_TRIO_INFO 0x8F5
+#define RKNPU_FN_MCDM_ACCT_END  0x8F6   /* RKNPU_MCDM_CAP_ACCT */
 #define IOCTL_RKNPU_MCDM_INFO   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_INFO, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_RKNPU_MCDM_ALLOC  CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_ALLOC, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_RKNPU_MCDM_SYNC   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_SYNC, METHOD_BUFFERED, FILE_READ_ACCESS)
@@ -61,6 +62,8 @@
     CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_TRIO_WAIT, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_RKNPU_MCDM_TRIO_INFO \
     CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_TRIO_INFO, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_RKNPU_MCDM_ACCT_END \
+    CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_ACCT_END, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 /* rknpu_mcdm_info.caps */
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
@@ -71,6 +74,8 @@
 /* 0x20 was RKNPU_MCDM_CAP_WIDE (32-byte stream reads, no gain; never released) */
 #define RKNPU_MCDM_CAP_CACHED   0x00000040u /* RKNPU_MCDM_ALLOC_CACHED, RKNPU_MCDM_JOB_SYNC, MCDM_SYNC */
 #define RKNPU_MCDM_CAP_TRIO     0x00000080u /* MCDM_TRIO, MCDM_TRIO_WAIT, MCDM_TRIO_INFO */
+
+#define RKNPU_MCDM_CAP_ACCT     0x00000200u /* rknpu_mcdm_acct, MCDM_TRIO_ACCT_END (0x100 is chains') */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -477,6 +482,7 @@ typedef struct rknpu_mcdm_trio_wait_out {
 
 /* MCDM_TRIO_INFO, out: the calling device's name for MCDM_TRIO, and the
  * driver's counters since it started. */
+#define RKNPU_MCDM_TRIO_INFO_V1_SIZE 84u    /* up to held_busy */
 typedef struct rknpu_mcdm_trio_info {
     unsigned int version;               /* RKNPU_MCDM_TRIO_VERSION */
     unsigned int device;                /* not 0 */
@@ -489,7 +495,40 @@ typedef struct rknpu_mcdm_trio_info {
     unsigned int holds;                 /* times Windows took a heap back and no job could start */
     unsigned int held_jobs;             /* times a running job was waited for then */
     unsigned int held_busy;             /* jobs not started because of that */
+    /* RKNPU_MCDM_CAP_ACCT, per core: what the trio jobs ran and what packets said */
+    unsigned int acct_packets[RKNPU_NUM_CORES];     /* that lasted */
+    unsigned int acct_empty[RKNPU_NUM_CORES];       /* with too little to say: ended at once */
+    unsigned int acct_cut[RKNPU_NUM_CORES];         /* of acct_packets: ended early, for one of the reasons above */
+    unsigned int acct_max_us[RKNPU_NUM_CORES];      /* the longest */
+    unsigned int acct_late_us[RKNPU_NUM_CORES];     /* the latest end after its time */
+    unsigned int reserved;
+    unsigned long long ran_us[RKNPU_NUM_CORES];     /* the jobs: first OPERATION_ENABLE to last interrupt */
+    unsigned long long told_us[RKNPU_NUM_CORES];    /* the packets */
+    unsigned long long dropped_us[RKNPU_NUM_CORES]; /* ran, and too old to say */
 } rknpu_mcdm_trio_info;
+
+/*
+ * The accounting packet: dxgkrnl, and so Task Manager, does not see MCDM_TRIO
+ * jobs. Now and then the caller renders this command on a core's node. It runs
+ * nothing: the driver completes it once it has lasted as long as the core's
+ * trio jobs ran and no packet has said so yet, less RKNPU_MCDM_ACCT_SPARE_US,
+ * and at most RKNPU_MCDM_ACCT_MAX_US. It ends at once when there is less than
+ * RKNPU_MCDM_ACCT_MIN_US to say, when a job is rendered on the node, and for a
+ * preemption, a reset, a sleep, MCDM_ACCT_END or the end of its process; what
+ * is left is for the next one. Trio jobs start and end beside it.
+ */
+#define RKNPU_MCDM_ACCT_MAGIC       0x43414E52u     /* "RNAC" */
+#define RKNPU_MCDM_ACCT_PERIOD_US   100000u         /* what the transport leaves between two */
+#define RKNPU_MCDM_ACCT_MIN_US      4000u
+#define RKNPU_MCDM_ACCT_SPARE_US    2000u           /* the timer may be that late and nothing is overstated */
+#define RKNPU_MCDM_ACCT_MAX_US      150000u         /* far under TdrDelay (2 s) */
+#define RKNPU_MCDM_ACCT_KEEP_US     200000u         /* what is not said by then is dropped */
+typedef struct rknpu_mcdm_acct {
+    unsigned int magic;                 /* RKNPU_MCDM_ACCT_MAGIC */
+    unsigned int version;               /* RKNPU_MCDM_TRIO_VERSION */
+    unsigned int core;                  /* the context's node */
+    unsigned int reserved;              /* 0 */
+} rknpu_mcdm_acct;
 
 /* A MCDM_TRIO input of len bytes: 1 if its jobs may be looked at. */
 RKNPU_INLINE int rknpu_mcdm_trio_ok(const rknpu_mcdm_trio_in *t, unsigned int len)
@@ -540,7 +579,7 @@ typedef char rknpu_mcdm_job_size_check[sizeof(rknpu_mcdm_job) == 32 + 8 * RKNPU_
 typedef char rknpu_mcdm_trio_in_size_check[sizeof(rknpu_mcdm_trio_in) == 64 ? 1 : -1];
 typedef char rknpu_mcdm_trio_out_size_check[sizeof(rknpu_mcdm_trio_out) == RKNPU_MCDM_TRIO_OUT_V1 + 32 ? 1 : -1];
 typedef char rknpu_mcdm_trio_wait_size_check[sizeof(rknpu_mcdm_trio_wait_in) == 16 ? 1 : -1];
-typedef char rknpu_mcdm_trio_info_size_check[sizeof(rknpu_mcdm_trio_info) == 84 ? 1 : -1];
+typedef char rknpu_mcdm_trio_info_size_check[sizeof(rknpu_mcdm_trio_info) == 84 + 64 + 72 + 4 ? 1 : -1];
 typedef char rknpu_mcdm_status_size_check[sizeof(rknpu_mcdm_status) == 64 ? 1 : -1];
 
 #endif /* RKNPU_MCDM_H */

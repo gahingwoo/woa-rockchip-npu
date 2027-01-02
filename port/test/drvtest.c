@@ -47,6 +47,7 @@ struct test_file { FILE_CONTEXT F; PEPROCESS P; };
 struct test_file { struct { BOOLEAN Admin, Closed; PNPU_DOM Dom; } F; PEPROCESS P; };
 #define CTX_OF(o) (&((struct test_file *)(o))->F)
 VOID NpuMcdmCoreKick(PDEVICE_CONTEXT c, ULONG n) { (void)c, (void)n; }
+VOID NpuMcdmProcessExit(VOID) {}
 static NPU_WAITLOCK locks[2];
 static int nlocks;
 NTSTATUS NpuMcdmLockCreate(NPU_LOCK *l)

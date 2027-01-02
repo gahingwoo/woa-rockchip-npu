@@ -21,6 +21,7 @@
 #include "charsiu_rk3588.h"
 #include "rknpu_regcmd.h"
 #include "../rknpu_xport.h"
+#include "rknpu_mcdm.h"
 #include "triosim.h"
 
 #define WORK    256u
@@ -219,6 +220,26 @@ int main(void)
 		for (k = 0; k < 3; k++)
 			CHECK((r = collect(k, 0)) == 0 && right(k), "evicted: core %u says %d", k, r);
 		good(7, 3, 1);
+	}
+	/* what Task Manager is told: with the switches as they are, nearly all of it */
+	if (!evict) {
+		int on = trio && !(getenv("CHARSIU_MCDM_TRIO_ACCT") && !strcmp(getenv("CHARSIU_MCDM_TRIO_ACCT"), "0")), err = 0;
+		rknpu_mcdm_trio_info a, b;
+		struct rkx *x0 = rkx_open(NULL, &err);
+		unsigned got = 0;
+
+		r = rkx_ioctl(x0, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &a, sizeof(a), &got);
+		for (i = 0; i < 1500; i++)
+			good(7, 4, i & 1);              /* over half a second */
+		r |= rkx_ioctl(x0, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &b, sizeof(b), &got);
+		for (k = 0; k < 3; k++) {
+			unsigned long long ran = b.ran_us[k] - a.ran_us[k], told = b.told_us[k] - a.told_us[k];
+			unsigned n_p = b.acct_packets[k] - a.acct_packets[k];
+
+			CHECK(!r && (on ? told + 250000 > ran && told <= ran + 200000 && n_p >= 4 && n_p <= 8 : !n_p && !told),
+			      "core %u: ran %llu us, told %llu in %u packets", k, ran, told, n_p);
+		}
+		rkx_close(x0);
 	}
 	/* a device that closes with a job kept, and one running */
 	submit(0, 1, 0);

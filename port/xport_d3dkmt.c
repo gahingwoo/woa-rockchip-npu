@@ -97,6 +97,11 @@ struct rkx_kmt {
     unsigned long long esc_jobs, esc_sub_us, esc_waits, esc_wait_us, esc_hw_us, esc_busy;    /* M3 escaped jobs */
     struct rkx_mcdm_stages stages;
     unsigned int trio;                  /* this device's name in MCDM_TRIO; 0: CHARSIU_MCDM_TRIO is off */
+    int acct;                           /* and its accounting packets (trio_account) */
+    struct {
+        unsigned long long t;           /* the last one, or the first job */
+        unsigned long long jobs;        /* started since */
+    } said[RKNPU_NUM_CORES];
 };
 
 static KMT_THUNKS kmt;
@@ -128,6 +133,7 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
                      getenv("CHARSIU_MCDM_ESCAPE_TASKS"), &cfg);
     cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
     cfg.trio_tasks = rkx_trio_tasks_of(getenv("CHARSIU_MCDM_TRIO"));
+    cfg.acct = !(getenv("CHARSIU_MCDM_TRIO_ACCT") && !strcmp(getenv("CHARSIU_MCDM_TRIO_ACCT"), "0"));
     return TRUE;
 }
 
@@ -925,6 +931,7 @@ static struct {
      * jobs (how long the last one kept had waited by then), sent in parts; and
      * escapes over 200 us, jobs seen over 500 us after the NPU's own time */
     unsigned long long rounds, late, late_us, late_max, split, slow, slow_max, unseen, unseen_max, old_waits;
+    volatile LONG accts, acct_us;       /* trio_account's packets, and its time */
     unsigned long long own_us;          /* in SUBMIT, this process's part: all but the escape */
     unsigned long long phase_ns[RKNPU_MCDM_TRIO_PHASES], phased;
     unsigned long long sends, jobs, started, busy, refused, failed, whole, us, drv_us, kept_us, slept;
@@ -997,6 +1004,9 @@ static void trio_send(void)
         if (out.status[i] >= 0) {
             p->trio = 2;
             p->t0 = t0;
+            if (k->said[p->core].t == 0)
+                k->said[p->core].t = t1;
+            k->said[p->core].jobs++;
             p->render_us = (unsigned int)(t1 - t0);
             k->clean_ranges += trio.job[i].sync.cleans;
             k->inval_ranges += trio.job[i].sync.invals;
@@ -1069,6 +1079,64 @@ static void trio_wait_for(struct rkx_kmt *k, unsigned int slot, unsigned long lo
             trio_send();
     }
     ReleaseSRWLockExclusive(&trio.lock);
+}
+
+/*
+ * CHARSIU_MCDM_TRIO_ACCT: the packet that tells dxgkrnl how long core `core`'s
+ * jobs ran (include/rknpu_mcdm.h rknpu_mcdm_acct), if one is due. From a WAIT
+ * whose job still runs, when this thread has nothing else to do; `idle` 0 is
+ * any other, and only when the packet is overdue. No lock held.
+ */
+static void trio_account(struct rkx_kmt *k, unsigned int core, int idle)
+{
+    unsigned long long now, t1;
+    struct kmt_node *d;
+    rknpu_mcdm_acct *cmd;
+    KMT_RENDER rd;
+    LONG st;
+    int r;
+
+    if (!k->acct || !k->said[core].jobs)
+        return;
+    now = now_us();
+    if (now - k->said[core].t < (idle ? 1 : 2) * (unsigned long long)RKNPU_MCDM_ACCT_PERIOD_US)
+        return;
+    AcquireSRWLockExclusive(&k->lock);
+    d = k->acct && k->said[core].jobs ? node_get(k, core, &r) : NULL;
+    if (!d) {
+        ReleaseSRWLockExclusive(&k->lock);
+        return;
+    }
+    cmd = (rknpu_mcdm_acct *)d->cmd;
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->magic = RKNPU_MCDM_ACCT_MAGIC;
+    cmd->version = RKNPU_MCDM_TRIO_VERSION;
+    cmd->core = core;
+    memset(&rd, 0, sizeof(rd));
+    rd.hContext = d->ctx;
+    rd.CommandLength = sizeof(*cmd);
+    rd.NewCommandBufferSize = d->cmd_size;
+    rd.NewAllocationListSize = d->alist_size;
+    rd.NewPatchLocationListSize = d->plist_size;
+    st = kmt.Render(&rd);
+    t1 = now_us();
+    if (st >= 0) {
+        if (rd.pNewCommandBuffer)
+            d->cmd = (unsigned char *)rd.pNewCommandBuffer;
+        if (rd.pNewAllocationList)
+            d->alist = rd.pNewAllocationList;
+        if (rd.pNewPatchLocationList)
+            d->plist = rd.pNewPatchLocationList;
+    } else {
+        k->acct = 0;
+        fprintf(stderr, "charsiu: rknpumcdm: the packet that shows the NPU's work in Task Manager was refused "
+                "(0x%08lx): no more of them\n", (unsigned long)st);
+    }
+    k->said[core].t = now;
+    k->said[core].jobs = 0;
+    ReleaseSRWLockExclusive(&k->lock);
+    InterlockedIncrement(&trio.accts);
+    InterlockedExchangeAdd(&trio.acct_us, (LONG)(t1 - now));
 }
 
 /* MCDM_TRIO_WAIT: until the job has ended, or ms. 1 if it has. */
@@ -1290,6 +1358,10 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
     }
     d = &k->node[p.core];
     done = status_ready(k, slot, w.seqno);
+    if (p.trio && k->acct) {
+        trio_account(k, p.core, !done);
+        done = status_ready(k, slot, w.seqno);
+    }
     if (!done && (w.flags & RKNPU_WAIT_POLL)) {
         o.core = p.core;
         o.result = RKNPU_JOB_RUNNING;
@@ -1604,10 +1676,11 @@ static const char *render_init(struct rkx_kmt *k)
         rknpu_mcdm_trio_info ti;
 
         if (cfg.queue == 1 && (mi.caps & RKNPU_MCDM_CAP_TRIO) &&
-            !kmt_ioctl1(k, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti), &got) && got >= sizeof(ti) &&
-            ti.version == RKNPU_MCDM_TRIO_VERSION)
+            !kmt_ioctl1(k, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti), &got) && got >= RKNPU_MCDM_TRIO_INFO_V1_SIZE &&
+            ti.version == RKNPU_MCDM_TRIO_VERSION) {
             k->trio = ti.device;
-        else if (InterlockedIncrement(&said) == 1)
+            k->acct = cfg.acct && (mi.caps & RKNPU_MCDM_CAP_ACCT);
+        } else if (InterlockedIncrement(&said) == 1)
             fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_TRIO is set, but %s: every job is rendered\n",
                     cfg.queue != 1 ? "CHARSIU_MCDM_QUEUE is above 1" : "the driver does not have it");
     }
@@ -1736,9 +1809,11 @@ static void trio_say(void)
             (double)trio.drv_us / trio.sends, (double)trio.kept_us / trio.jobs, trio.busy, trio.refused, trio.failed);
     fprintf(stderr, "charsiu: rknpumcdm trio rounds: %llu; %llu sent only by the wait for them (%.1f us after their last "
             "SUBMIT, at most %llu), %llu in more than one escape, %llu waits for older jobs; %llu escapes over 200 us "
-            "(at most %llu), %llu jobs seen over 500 us after the NPU's own time (at most %llu)\n", trio.rounds, trio.late,
+            "(at most %llu), %llu jobs seen over 500 us after the NPU's own time (at most %llu); %d accounting packets, "
+            "%.1f us each\n", trio.rounds, trio.late,
             trio.late ? (double)trio.late_us / trio.late : 0.0, trio.late_max, trio.split, trio.old_waits, trio.slow,
-            trio.slow_max, trio.unseen, trio.unseen_max);
+            trio.slow_max, trio.unseen, trio.unseen_max, (int)trio.accts,
+            trio.accts ? (double)trio.acct_us / trio.accts : 0.0);
     if (trio.phased) {
         double p = 1000.0 * (double)trio.phased, drv = 0;
         unsigned int i;
@@ -1771,6 +1846,12 @@ void rkx_kmt_close(struct rkx_kmt *k)
         static LONG said;
 
         trio_flush();
+        /* a packet that still lasts would hold up the contexts' end */
+        if (k->acct) {
+            unsigned int got = 0;
+
+            (void)kmt_ioctl1(k, IOCTL_RKNPU_MCDM_ACCT_END, NULL, 0, NULL, 0, &got);
+        }
         if (stats_on() && trio.sends && InterlockedIncrement(&said) == 1)
             trio_say();
     }

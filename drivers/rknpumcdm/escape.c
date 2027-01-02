@@ -166,10 +166,20 @@ NmMcdmIoctl(
             *Info = sizeof(rknpu_mcdm_trio_wait_out);
         return status;
     } else if (Code == IOCTL_RKNPU_MCDM_TRIO_INFO) {
-        if (Req->Out == NULL || Req->OutLen < sizeof(rknpu_mcdm_trio_info))
+        rknpu_mcdm_trio_info ti;
+
+        /* a caller that knows fewer fields gets those */
+        if (Req->Out == NULL || Req->OutLen < RKNPU_MCDM_TRIO_INFO_V1_SIZE)
             return STATUS_BUFFER_TOO_SMALL;
-        NmTrioInfo(A, Dev, (rknpu_mcdm_trio_info *)Req->Out);
-        *Info = sizeof(rknpu_mcdm_trio_info);
+        NmTrioInfo(A, Dev, &ti);
+        *Info = Req->OutLen < sizeof(ti) ? Req->OutLen : sizeof(ti);
+        RtlCopyMemory(Req->Out, &ti, *Info);
+        return STATUS_SUCCESS;
+    } else if (Code == IOCTL_RKNPU_MCDM_ACCT_END) {
+        ULONG n;
+
+        for (n = 0; n < NM_CORE_NODES; n++)
+            NmAcctEnd(A, n, Dev);
         return STATUS_SUCCESS;
     } else {
         rknpu_mcdm_alloc_in in;
@@ -298,7 +308,8 @@ NmEscape(
     /* the Render path's own codes, answered here */
     if (h->ioctl == IOCTL_RKNPU_MCDM_INFO || h->ioctl == IOCTL_RKNPU_MCDM_ALLOC ||
         h->ioctl == IOCTL_RKNPU_MCDM_SYNC || h->ioctl == IOCTL_RKNPU_MCDM_TRIO ||
-        h->ioctl == IOCTL_RKNPU_MCDM_TRIO_WAIT || h->ioctl == IOCTL_RKNPU_MCDM_TRIO_INFO) {
+        h->ioctl == IOCTL_RKNPU_MCDM_TRIO_WAIT || h->ioctl == IOCTL_RKNPU_MCDM_TRIO_INFO ||
+        h->ioctl == IOCTL_RKNPU_MCDM_ACCT_END) {
         status = NmMcdmIoctl(a, dev, &req, h->ioctl, &got);
     } else if (h->ioctl == IOCTL_RKNPU_SUBMIT) {
         /* M1: a core whose dxgkrnl queue has work is busy for SUBMIT, and

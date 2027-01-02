@@ -277,6 +277,7 @@ NmFree(
     _In_ NM_ADAPTER *A
     )
 {
+    NmTrioFree(A);
     NpuM3FreeAll(&A->Npu);
     NpuMmuFree(&A->Npu);
     NpuMcdmLockDelete(&A->PageLock);
@@ -653,13 +654,16 @@ NmSetPowerState(
     if (Uid == DISPLAY_ADAPTER_HW_ID && a)
         NmLog(a, L"AdapterPowerState", (ULONG)State);
     if (Uid == DISPLAY_ADAPTER_HW_ID && a && a->Started) {
+        ULONG n;
+
         if (State != PowerDeviceD0 && !a->PoweredDown) {
             a->PoweredDown = TRUE;
+            for (n = 0; n < NM_CORE_NODES; n++)
+                NmAcctEnd(a, n, NULL);
             NpuMcdmPowerDown(&a->Npu);
             NmTrioCutOff(a);
         } else if (State == PowerDeviceD0 && a->PoweredDown) {
             NTSTATUS status = NpuMcdmPowerUp(&a->Npu);
-            ULONG n;
 
             a->PoweredDown = FALSE;
             NmLog(a, L"PowerUp", (ULONG)status);

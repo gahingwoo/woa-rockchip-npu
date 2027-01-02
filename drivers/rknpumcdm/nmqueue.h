@@ -89,7 +89,9 @@ typedef struct nmq_node {
     unsigned char FaultHeld;        /* Q[Head] faulted and dxgkrnl was told DMA_FAULTED */
     unsigned char Resetting;        /* a reset is under way: start nothing */
     unsigned char ResetFirst;       /* a failed job's core is reset before any other job (NpuPerProcess) */
-    unsigned char Pad[2];
+    unsigned char Acct;             /* an accounting packet (AcctFence) lasts; the queue is empty */
+    unsigned char Pad;
+    unsigned int AcctFence;
     unsigned int PreemptFence;
     unsigned int LastCompleted;
     unsigned int LastSubmitted;
@@ -242,6 +244,31 @@ static __inline void nmq_complete(nmq_node *q, int ok, int fault_report, int sta
         return;
     }
     nmq_advance(q, ops, notes, count);
+}
+
+/*
+ * The accounting packet (trio.c): a fence that completes when the driver says
+ * so, with nothing on the core. 1: it lasts, until nmq_acct_end. 0: something
+ * is queued or runs, and it is an empty entry like any other. It never has
+ * anything behind it: the driver ends it before it pushes, preempts or aborts.
+ */
+static __inline int nmq_acct_begin(nmq_node *q, unsigned int fence)
+{
+    if (q->Acct || q->Running || q->Count != 0)
+        return 0;
+    q->Acct = 1;
+    q->AcctFence = fence;
+    q->LastSubmitted = fence;
+    return 1;
+}
+
+static __inline void nmq_acct_end(nmq_node *q, nmq_note *notes, unsigned int *count)
+{
+    if (!q->Acct)
+        return;
+    q->Acct = 0;
+    q->LastCompleted = q->AcctFence;
+    nmq_note_add(notes, count, NMQ_NOTE_COMPLETED, q->Node, q->AcctFence, 0, 0);
 }
 
 /* DxgkDdiPreemptCommand on this node. */

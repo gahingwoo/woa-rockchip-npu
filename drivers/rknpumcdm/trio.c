@@ -43,6 +43,10 @@
  *             An engine or adapter reset of dxgkrnl's stops a trio job on the
  *             core too.
  *
+ *   Task Manager   shows what dxgkrnl's packets last. An accounting packet
+ *             (rknpu_mcdm_acct, below) is one that lasts as long as trio jobs
+ *             ran.
+ *
  *   sleep     NpuMcdmPowerDown and NmStopDevice stop the cores under JobLock;
  *             NmTrioCutOff then writes the status of what was cut off. Every
  *             start is under JobLock, after a look at InterruptsConnected.
@@ -101,6 +105,8 @@ NmTrioEndLocked(
         InterlockedIncrement(&core->JobsCompleted);
     }
     q->Trio.Active = 0;
+    if (j->T0.QuadPart != 0 && j->T1.QuadPart > j->T0.QuadPart)
+        q->Trio.Ran += j->T1.QuadPart - j->T0.QuadPart;
     if (j->Result == RKNPU_JOB_DONE) {
         InterlockedIncrement(&q->Trio.Completed);
         return;
@@ -389,6 +395,272 @@ NmTrioDpc(
     }
 }
 
+/* ------------------------------------------------ the accounting packet */
+
+/* whose packets end when a process does: this driver has one adapter */
+static KSPIN_LOCK NmAcctLock;
+static NM_ADAPTER *NmAcctAdapter;
+
+static __forceinline LONGLONG
+NmUsToQpc(
+    _In_ NM_ADAPTER *A,
+    _In_ LONGLONG Us
+    )
+{
+    return Us * A->Npu.QpcFreq.QuadPart / 1000000;
+}
+
+/* Core N's packet, if one lasts, is over: what it said is counted, and its
+ * fence completes with Notes. The interrupt lock held, inside NmSync. */
+VOID
+NmAcctEndLocked(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _In_ BOOLEAN Cut,
+    _Inout_updates_(NM_NOTES_MAX) NM_NOTE *Notes,
+    _Inout_ unsigned int *Count
+    )
+{
+    NM_NODE *q = &A->Node[N];
+    NM_TRIO *t = &q->Trio;
+    LONGLONG now, last;
+
+    if (!q->S.Acct)
+        return;
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
+    last = now - t->AcctStart;
+    t->Told += last;
+    t->AcctPackets++;
+    if (Cut && now < t->AcctDue)
+        t->AcctCut++;
+    if (last > t->AcctMax)
+        t->AcctMax = last;
+    if (now - t->AcctDue > t->AcctLate)
+        t->AcctLate = now - t->AcctDue;
+    nmq_acct_end(&q->S, Notes, Count);
+}
+
+typedef struct _NM_ACCT {
+    NM_ADAPTER *A;
+    ULONG N;
+    ULONG Fence;            /* NmSyncAcctBegin */
+    NM_DEVICE *Dev;
+    PEPROCESS Process;      /* NmSyncAcctEnd: only its packet */
+    BOOLEAN Cut;            /* NmSyncAcctEnd: before its time too */
+    LONGLONG Left;          /* out: QPC ticks it still has to last; 0 none lasts */
+    NTSTATUS Status;
+} NM_ACCT;
+
+static BOOLEAN
+NmSyncAcctBegin(
+    _In_ PVOID Context
+    )
+{
+    NM_ACCT *x = (NM_ACCT *)Context;
+    NM_ADAPTER *a = x->A;
+    NM_NODE *q = &a->Node[x->N];
+    NM_TRIO *t = &q->Trio;
+    CORE_STATE *core = &a->Npu.Core[x->N];
+    LONGLONG owed, keep = NmUsToQpc(a, RKNPU_MCDM_ACCT_KEEP_US);
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
+
+    NpuIntLock(core);
+    NmAcctEndLocked(a, x->N, TRUE, notes, &count);      /* the one before */
+    owed = t->Ran - t->Told - t->Dropped;
+    if (owed > keep) {
+        t->Dropped += owed - keep;
+        owed = keep;
+    }
+    if (a->Started && !a->PoweredDown && owed >= NmUsToQpc(a, RKNPU_MCDM_ACCT_MIN_US) &&
+        nmq_acct_begin(&q->S, x->Fence)) {
+        x->Left = owed - NmUsToQpc(a, RKNPU_MCDM_ACCT_SPARE_US);
+        if (x->Left > NmUsToQpc(a, RKNPU_MCDM_ACCT_MAX_US))
+            x->Left = NmUsToQpc(a, RKNPU_MCDM_ACCT_MAX_US);
+        t->AcctStart = KeQueryPerformanceCounter(NULL).QuadPart;
+        t->AcctDue = t->AcctStart + x->Left;
+        t->AcctDev = x->Dev;
+        t->AcctProcess = x->Dev != NULL ? x->Dev->Process : NULL;
+        x->Status = STATUS_SUCCESS;
+    } else {
+        NM_QJOB empty;
+
+        /* nothing to say, or not now: an empty entry, in its turn */
+        RtlZeroMemory(&empty, FIELD_OFFSET(NM_QJOB, Tasks));
+        empty.Fence = x->Fence;
+        t->AcctEmpty++;
+        x->Status = nmq_push(&q->S, &empty, &a->QOps, notes, &count) == 0 ? STATUS_SUCCESS :
+                    STATUS_INSUFFICIENT_RESOURCES;
+    }
+    NpuIntUnlock(core);
+    if (count) {
+        NmNotify(a, notes, count);
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+static BOOLEAN
+NmSyncAcctEnd(
+    _In_ PVOID Context
+    )
+{
+    NM_ACCT *x = (NM_ACCT *)Context;
+    NM_ADAPTER *a = x->A;
+    NM_NODE *q = &a->Node[x->N];
+    CORE_STATE *core = &a->Npu.Core[x->N];
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
+
+    NpuIntLock(core);
+    if (q->S.Acct && (x->Dev == NULL || q->Trio.AcctDev == x->Dev) &&
+        (x->Process == NULL || q->Trio.AcctProcess == x->Process)) {
+        LONGLONG left = q->Trio.AcctDue - KeQueryPerformanceCounter(NULL).QuadPart;
+
+        if (x->Cut || left <= 0)
+            NmAcctEndLocked(a, x->N, x->Cut, notes, &count);
+        else
+            x->Left = left;
+    }
+    NpuIntUnlock(core);
+    if (count) {
+        NmNotify(a, notes, count);
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    return TRUE;
+}
+
+/* Left ticks from now, rounded down: the timer is late as it is. */
+static VOID
+NmAcctArm(
+    _In_ NM_ADAPTER *A,
+    _In_ NM_TRIO *T,
+    _In_ LONGLONG Left
+    )
+{
+    LONGLONG due = Left * 10000000 / A->Npu.QpcFreq.QuadPart;
+
+    (VOID)ExSetTimer(T->AcctTimer, due > 0 ? -due : -1, 0, NULL);
+}
+
+static EXT_CALLBACK NmAcctTimer;
+
+/* DISPATCH_LEVEL. One that was set for a packet already over finds the next
+ * one not due, or none. */
+static VOID
+NmAcctTimer(
+    _In_ PEX_TIMER Timer,
+    _In_opt_ PVOID Context
+    )
+{
+    NM_TRIO *t = (NM_TRIO *)Context;
+    NM_ACCT x;
+
+    UNREFERENCED_PARAMETER(Timer);
+    RtlZeroMemory(&x, sizeof(x));
+    x.A = t->A;
+    x.N = t->N;
+    (VOID)NmSync(t->A, NmSyncAcctEnd, &x);
+    if (x.Left > 0)
+        NmAcctArm(t->A, t, x.Left);
+}
+
+/* DxgkDdiRender of one: its timer. PASSIVE_LEVEL. */
+NTSTATUS
+NmAcctRender(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N
+    )
+{
+    NM_TRIO *t = &A->Node[N].Trio;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!A->Started)
+        return STATUS_DEVICE_NOT_READY;
+    if (t->AcctTimer != NULL)
+        return STATUS_SUCCESS;
+    NpuLockAcquire(A->Npu.JobLock);
+    if (t->AcctTimer == NULL) {
+        t->A = A;
+        t->N = N;
+        /* high resolution: an ordinary one may be 15 ms late */
+        t->AcctTimer = ExAllocateTimer(NmAcctTimer, t, EX_TIMER_HIGH_RESOLUTION);
+        if (t->AcctTimer == NULL)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    NpuLockRelease(A->Npu.JobLock);
+    return status;
+}
+
+/* DxgkDdiSubmitCommand of one. DISPATCH_LEVEL. */
+NTSTATUS
+NmAcctSubmit(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _In_ ULONG Fence,
+    _In_opt_ NM_DEVICE *Dev
+    )
+{
+    NM_ACCT x;
+    NTSTATUS status;
+
+    RtlZeroMemory(&x, sizeof(x));
+    x.A = A;
+    x.N = N;
+    x.Fence = Fence;
+    x.Dev = Dev;
+    x.Status = STATUS_UNSUCCESSFUL;
+    status = NmSync(A, NmSyncAcctBegin, &x);
+    if (x.Left > 0)
+        NmAcctArm(A, &A->Node[N].Trio, x.Left);
+    return NT_SUCCESS(status) ? x.Status : status;
+}
+
+/* Core N's packet ends now (Dev: if it is Dev's). IRQL <= DISPATCH_LEVEL. */
+VOID
+NmAcctEnd(
+    _In_ NM_ADAPTER *A,
+    _In_ ULONG N,
+    _In_opt_ const NM_DEVICE *Dev
+    )
+{
+    NM_ACCT x;
+
+    if (!A->Node[N].S.Acct)
+        return;
+    RtlZeroMemory(&x, sizeof(x));
+    x.A = A;
+    x.N = N;
+    x.Dev = (NM_DEVICE *)Dev;
+    x.Cut = TRUE;
+    (VOID)NmSync(A, NmSyncAcctEnd, &x);
+}
+
+/* A process ends, and this runs in it (m3.c NpuProcessNotify): dxgkrnl waits
+ * for its packets before it lets its contexts go. */
+VOID
+NpuMcdmProcessExit(
+    VOID
+    )
+{
+    NM_ACCT x;
+    KIRQL irql;
+    ULONG n;
+
+    KeAcquireSpinLock(&NmAcctLock, &irql);
+    for (n = 0; n < NM_CORE_NODES && NmAcctAdapter != NULL; n++) {
+        if (!NmAcctAdapter->Node[n].S.Acct)
+            continue;
+        RtlZeroMemory(&x, sizeof(x));
+        x.A = NmAcctAdapter;
+        x.N = n;
+        x.Process = PsGetCurrentProcess();
+        x.Cut = TRUE;
+        (VOID)NmSync(NmAcctAdapter, NmSyncAcctEnd, &x);
+    }
+    KeReleaseSpinLock(&NmAcctLock, irql);
+}
+
 /* ------------------------------------------- devices, start, stop, sleep */
 
 /* From NmAddDevice. */
@@ -472,7 +744,18 @@ NmTrioStopping(
     )
 {
     PKTHREAD thread;
+    KIRQL irql;
+    ULONG n;
 
+    KeAcquireSpinLock(&NmAcctLock, &irql);
+    if (NmAcctAdapter == A)
+        NmAcctAdapter = NULL;
+    KeReleaseSpinLock(&NmAcctLock, irql);
+    for (n = 0; n < NM_CORE_NODES; n++) {
+        NmAcctEnd(A, n, NULL);
+        if (A->Node[n].Trio.AcctTimer != NULL)
+            (VOID)ExCancelTimer(A->Node[n].Trio.AcctTimer, NULL);
+    }
     NpuLockAcquire(A->Npu.JobLock);
     A->TrioOff = TRUE;
     thread = A->TrioThread;
@@ -492,9 +775,29 @@ NmTrioStarting(
     _In_ NM_ADAPTER *A
     )
 {
+    KIRQL irql;
+
     NpuLockAcquire(A->Npu.JobLock);
     A->TrioOff = FALSE;
     NpuLockRelease(A->Npu.JobLock);
+    KeAcquireSpinLock(&NmAcctLock, &irql);
+    NmAcctAdapter = A;
+    KeReleaseSpinLock(&NmAcctLock, irql);
+}
+
+/* NmFree: the adapter goes. PASSIVE_LEVEL. */
+VOID
+NmTrioFree(
+    _In_ NM_ADAPTER *A
+    )
+{
+    ULONG n;
+
+    for (n = 0; n < NM_CORE_NODES; n++)
+        if (A->Node[n].Trio.AcctTimer != NULL) {
+            (VOID)ExDeleteTimer(A->Node[n].Trio.AcctTimer, TRUE, TRUE, NULL);
+            A->Node[n].Trio.AcctTimer = NULL;
+        }
 }
 
 /* ---------------------------------------------------------- the escapes */
@@ -766,7 +1069,19 @@ NmTrioInfo(
     Info->device = Dev->Id;
     for (n = 0; n < NM_CORE_NODES; n++) {
         const NM_TRIO *t = &A->Node[n].Trio;
+        LONGLONG hz = A->Npu.QpcFreq.QuadPart, told = t->Told;
 
+        /* a packet that lasts counts as far as it has come */
+        if (A->Node[n].S.Acct)
+            told += KeQueryPerformanceCounter(NULL).QuadPart - t->AcctStart;
+        Info->acct_packets[n] = t->AcctPackets;
+        Info->acct_empty[n] = t->AcctEmpty;
+        Info->acct_cut[n] = t->AcctCut;
+        Info->acct_max_us[n] = NmQpcToUs(A, t->AcctMax);
+        Info->acct_late_us[n] = NmQpcToUs(A, t->AcctLate);
+        Info->ran_us[n] = (unsigned long long)(t->Ran / hz * 1000000 + t->Ran % hz * 1000000 / hz);
+        Info->told_us[n] = (unsigned long long)(told / hz * 1000000 + told % hz * 1000000 / hz);
+        Info->dropped_us[n] = (unsigned long long)(t->Dropped / hz * 1000000 + t->Dropped % hz * 1000000 / hz);
         Info->started[n] = (unsigned int)t->Started;
         Info->completed[n] = (unsigned int)t->Completed;
         Info->failed[n] = (unsigned int)t->Failed;

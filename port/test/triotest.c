@@ -129,12 +129,56 @@ NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN alertable, LARGE_INTEGER *t)
     return KeWaitForSingleObject(&never, Executive, KernelMode, alertable, t);
 }
 
+/* the driver's timers: each may be `timer_late` after its time */
+struct test_timer { EXT_CALLBACK *fn; PVOID ctx; int set; long long due; };
+static struct test_timer timers[8];
+static long long timer_late;
+
+PEX_TIMER ExAllocateTimer(EXT_CALLBACK *fn, PVOID arg, ULONG attr)
+{
+    unsigned i;
+
+    CHECK(attr == EX_TIMER_HIGH_RESOLUTION, "a timer that is 15 ms late");
+    for (i = 0; i < ARRAYSIZE(timers) && timers[i].fn; i++)
+        ;
+    if (i == ARRAYSIZE(timers))
+        die("no timer");
+    timers[i] = (struct test_timer){ fn, arg, 0, 0 };
+    return &timers[i];
+}
+BOOLEAN ExSetTimer(PEX_TIMER t, LONGLONG due, LONGLONG period, PVOID par)
+{
+    BOOLEAN was = (BOOLEAN)t->set;
+
+    (void)par;
+    if (due >= 0 || period || int_held)
+        die("ExSetTimer");
+    t->set = 1;
+    t->due = now + -due * MHZ / 10;
+    return was;
+}
+BOOLEAN ExCancelTimer(PEX_TIMER t, PVOID par) { (void)par; t->set = 0; return TRUE; }
+BOOLEAN ExDeleteTimer(PEX_TIMER t, BOOLEAN cancel, BOOLEAN wait, PVOID par)
+{
+    (void)par;
+    if (!cancel || !wait)
+        die("a timer that may still run");
+    memset(t, 0, sizeof(*t));
+    return TRUE;
+}
+
 static int threads_run(void)
 {
     unsigned i, ran = 0;
 
     if (running)
         return 0;
+    for (i = 0; i < ARRAYSIZE(timers); i++)
+        if (timers[i].set && now >= timers[i].due + timer_late && !int_held) {
+            timers[i].set = 0;
+            timers[i].fn(&timers[i], timers[i].ctx);
+            ran++;
+        }
     for (i = 0; i < nthreads; i++) {
         struct test_thread *t = threads[i];
 
@@ -151,6 +195,9 @@ static long long threads_next(long long at)
 {
     unsigned i;
 
+    for (i = 0; i < ARRAYSIZE(timers); i++)
+        if (timers[i].set && timers[i].due + timer_late < at)
+            at = timers[i].due + timer_late;
     for (i = 0; i < nthreads; i++)
         if (!threads[i]->Over && threads[i]->Started && threads[i]->WaitEnd && threads[i]->WaitEnd < at)
             at = threads[i]->WaitEnd;
@@ -299,7 +346,22 @@ static struct {
     UINT next, done;            /* fences */
     UINT preempt;               /* asked and not answered */
     unsigned preempts;
+    unsigned live;              /* packets out: the node runs, for Task Manager */
+    long long since, ran;
 } vid[NM_CORE_NODES];
+
+static void vid_count(ULONG node)
+{
+    unsigned i, live = 0;
+
+    for (i = 0; i < ARRAYSIZE(vid[node].q); i++)
+        live += vid[node].q[i].live != 0;
+    if (live && !vid[node].live)
+        vid[node].since = now;
+    if (!live && vid[node].live)
+        vid[node].ran += now - vid[node].since;
+    vid[node].live = live;
+}
 
 static NTSTATUS cb_sync(HANDLE h, PKSYNCHRONIZE_ROUTINE fn, PVOID c, ULONG msg, BOOLEAN *ret)
 {
@@ -319,6 +381,7 @@ static void vid_submit(ULONG node, struct dxg_sub *s)
     a.DmaBufferPrivateDataSubmissionEndOffset = sizeof(s->priv);
     a.SubmissionFenceId = s->fence = ++vid[node].next;
     a.NodeOrdinal = node;
+    vid_count(node);
     if (!NT_SUCCESS(NmSubmitCommand(ad, &a)))
         die("SubmitCommand");
 }
@@ -338,6 +401,7 @@ static void cb_notify(HANDLE h, const DXGKARGCB_NOTIFY_INTERRUPT_DATA *n)
         for (i = 0; i < ARRAYSIZE(vid[node].q); i++)
             if (vid[node].q[i].live && vid[node].q[i].fence <= vid[node].done)
                 vid[node].q[i].live = 0;
+        vid_count(node);
     } else if (n->InterruptType == DXGK_INTERRUPT_DMA_PREEMPTED) {
         node = n->DmaPreempted.NodeOrdinal;
         CHECK(n->DmaPreempted.PreemptionFenceId == vid[node].preempt, "a preemption nobody asked for");
@@ -776,6 +840,14 @@ static NTSTATUS render(struct prog *d, ULONG core, int mode, struct job **jp)
     return st;
 }
 
+/* an accounting packet, as the transport makes one */
+static NTSTATUS acct(struct prog *d, ULONG core)
+{
+    rknpu_mcdm_acct c = { RKNPU_MCDM_ACCT_MAGIC, RKNPU_MCDM_TRIO_VERSION, core, 0 };
+
+    return render_cmd(d, core, &c, sizeof(c), NULL, 0);
+}
+
 /* what a preemption or a reset handed back goes in again, in its order */
 static void vid_again(ULONG node, UINT after)
 {
@@ -811,6 +883,7 @@ static void engine_reset(ULONG node)
     for (i = 0; i < ARRAYSIZE(vid[node].q); i++)
         if (vid[node].q[i].live && vid[node].q[i].fence <= a.LastAbortedFenceId)
             vid[node].q[i].live = 0;
+    vid_count(node);
     vid_again(node, a.LastAbortedFenceId);
 }
 
@@ -854,6 +927,8 @@ static void sim_start(int per)
     memset(hw, 0, sizeof(hw));
     memset(dpc_owed, 0, sizeof(dpc_owed));
     memset(vid, 0, sizeof(vid));
+    memset(hw_busy, 0, sizeof(hw_busy));
+    timer_late = 0;
     powered = 1;
     dsm_fails = 0;
     mmu_survives = 0;
@@ -886,7 +961,11 @@ static void sim_start(int per)
 /* NmSetPowerState */
 static void sleep_now(void)
 {
+    ULONG n;
+
     ad->PoweredDown = TRUE;
+    for (n = 0; n < NM_CORE_NODES; n++)
+        NmAcctEnd(ad, n, NULL);
     NpuMcdmPowerDown(ctx);
     NmTrioCutOff(ad);
     deliver();
@@ -931,6 +1010,7 @@ static void sim_stop(void)
     CHECK(ad->TrioHold == 0, "the hold is not let go");
     CHECK(IsListEmpty(&ad->Devs), "a device is left");
     threads_gone();
+    NmTrioFree(ad);
     for (i = 0; i < NM_CORE_NODES; i++)
         parked |= ctx->Core[i].MmuParked;
     ctx->Regs = NULL;
@@ -1438,6 +1518,188 @@ static void c_sleep(void)
     three_gone();
 }
 
+/* ---- the accounting packet ---- */
+
+static void infos(rknpu_mcdm_trio_info *ti)
+{
+    if (!NT_SUCCESS(escape(pr[0], IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, ti, sizeof(*ti))))
+        die("TRIO_INFO");
+}
+
+/* core 1 works for about ms milliseconds */
+static void work(unsigned ms)
+{
+    struct one o = { pr[1], 1, J_ENDS, 2, 0, NULL, NULL };
+    rknpu_mcdm_trio_out out;
+    unsigned i;
+
+    for (i = 0; i < ms * 5; i++) {
+        trio(pr[1], &o, 1, &out);
+        if (!out.started || finish(pr[1], o.j, 1000) != RKNPU_JOB_DONE) {
+            CHECK(0, "a job beside the packet: 0x%08x", (unsigned)out.status[0]);
+            return;
+        }
+    }
+}
+/* how long core 1's packet lasts from here, us */
+static long long lasts(long long most)
+{
+    long long t0 = now;
+
+    while (ad->Node[1].S.Acct && now - t0 < most * MHZ)
+        run_us(10);
+    return (now - t0) / MHZ;
+}
+
+static void c_acct(void)
+{
+    rknpu_mcdm_trio_info ti, t2;
+    rknpu_mcdm_trio_out out;
+    struct one o;
+    struct job *j;
+    DXGKARG_QUERYENGINESTATUS qs;
+    long long t, busy;
+    UINT was;
+    unsigned i, n;
+
+    three(0, 1);
+    pr[1]->cx[1] = NULL;
+    /* nothing to say: over at once */
+    CHECK(NT_SUCCESS(acct(pr[1], 1)) && !ad->Node[1].S.Acct && vid[1].done == vid[1].next, "a packet with nothing to say");
+    work(1);
+    acct(pr[1], 1);
+    CHECK(vid[1].done == vid[1].next, "one with too little");
+    /* as long as the jobs ran, no longer, and the next ones run beside it */
+    work(20);
+    busy = hw_busy[1];
+    t = now;
+    acct(pr[1], 1);
+    CHECK(ad->Node[1].S.Acct, "20 ms and no packet");
+    memset(&qs, 0, sizeof(qs));
+    qs.NodeOrdinal = 1;
+    NmQueryEngineStatus(ad, &qs);
+    CHECK(qs.EngineStatus.Responsive, "a node that counts is not stuck");
+    work(5);
+    CHECK(ad->Node[1].S.Acct && now - t > 5000 * MHZ, "the packet ended with the first job");
+    lasts(100000);
+    t = (now - t) / MHZ;
+    CHECK(t > busy / MHZ - 2500 && t < busy / MHZ, "%lld us for %lld us of work", t, busy / MHZ);
+    infos(&ti);
+    CHECK(ti.acct_packets[1] == 1 && ti.acct_empty[1] == 2 && ti.acct_cut[1] == 0 && ti.told_us[1] <= ti.ran_us[1] &&
+          !ti.acct_packets[0] && !ti.acct_packets[2], "%u %u %u", ti.acct_packets[1], ti.acct_empty[1], ti.acct_cut[1]);
+    /* ten in a row: what dxgkrnl saw is what the core did, a little less */
+    for (i = 0; i < 10; i++) {
+        work(20);
+        acct(pr[1], 1);
+    }
+    lasts(200000);
+    infos(&ti);
+    CHECK(ti.ran_us[1] * (unsigned)MHZ <= (unsigned long long)hw_busy[1] + 2000u * MHZ &&
+          ti.ran_us[1] + 2000 >= (unsigned long long)hw_busy[1] / MHZ, "ran %llu, the core %lld", ti.ran_us[1], hw_busy[1] / MHZ);
+    CHECK(vid[1].ran <= hw_busy[1] && vid[1].ran > hw_busy[1] - 5000 * MHZ, "dxgkrnl saw %lld us of %lld", vid[1].ran / MHZ,
+          hw_busy[1] / MHZ);
+    /* a rendered job, a preemption, a reset, a sleep, its process's end, its device's */
+    for (i = 0; i < 7; i++) {
+        work(20);
+        infos(&ti);
+        acct(pr[1], 1);
+        run_us(1000);
+        CHECK(ad->Node[1].S.Acct, "case %u was not set up", i);
+        t = now;
+        was = vid[1].done;
+        switch (i) {
+        case 0:
+            render(pr[0], 1, J_ENDS, &j);
+            CHECK(!ad->Node[1].S.Acct && finish(pr[0], j, 1000) == RKNPU_JOB_DONE && now - t < 400 * MHZ, "the job waited");
+            j->seq = 0;
+            break;
+        case 1:
+            n = vid[1].preempts;
+            preempt(1);
+            CHECK(vid[1].preempts == n + 1 && vid[1].done == was + 1, "a preemption");
+            vid_again(1, vid[1].done);
+            break;
+        case 2:
+            engine_reset(1);
+            CHECK(ad->Node[1].S.LastAborted == was + 1 && vid[1].done == was + 1 && !n_resets, "a reset: a core was reset");
+            break;
+        case 3:
+            sleep_now();
+            CHECK(vid[1].done == was + 1, "a sleep");
+            acct(pr[1], 1);
+            CHECK(!ad->Node[1].S.Acct && vid[1].done == vid[1].next, "a packet while asleep");
+            wake_up();
+            break;
+        case 4:
+            cur = &procs[1];
+            notify(NULL, NULL, FALSE);
+            CHECK(ad->Node[1].S.Acct, "another process's end");
+            cur = &procs[0];
+            notify(NULL, NULL, FALSE);
+            break;
+        case 5:
+            escape(pr[0], IOCTL_RKNPU_MCDM_ACCT_END, NULL, 0, NULL, 0);
+            CHECK(ad->Node[1].S.Acct, "another device's");
+            escape(pr[1], IOCTL_RKNPU_MCDM_ACCT_END, NULL, 0, NULL, 0);
+            break;
+        default:        /* the next one: the rest is its */
+            acct(pr[1], 1);
+            CHECK(vid[1].done == was + 1 && ad->Node[1].S.Acct, "two at once");
+            lasts(200000);
+            break;
+        }
+        CHECK(!ad->Node[1].S.Acct && (i == 6 || now - t < 400 * MHZ), "case %u: it did not end", i);
+        infos(&t2);
+        CHECK(t2.acct_cut[1] == ti.acct_cut[1] + 1, "case %u: %u cut", i, t2.acct_cut[1] - ti.acct_cut[1]);
+        /* the rest is not lost */
+        if (i != 6) {
+            acct(pr[1], 1);
+            CHECK(lasts(200000) > 15000, "case %u: the rest was lost", i);
+        }
+    }
+    /* a job that ran a second: no packet near the TDR's time, and the old part dropped */
+    o = (struct one){ pr[1], 1, J_HANGS, 1, 0, NULL, NULL };
+    trio(pr[1], &o, 1, &out);
+    finish(pr[1], o.j, 2000000);
+    run_us(1000);
+    acct(pr[1], 1);
+    t = lasts(2000000);
+    CHECK(t <= RKNPU_MCDM_ACCT_MAX_US + 20 && t > RKNPU_MCDM_ACCT_MAX_US - 1000, "%lld us", t);
+    acct(pr[1], 1);
+    t = lasts(2000000);
+    CHECK(t < 50000, "then %lld us", t);
+    infos(&ti);
+    CHECK(ti.dropped_us[1] > 700000, "%llu dropped", ti.dropped_us[1]);
+    /* a timer far too late: counted, and made up for, not repeated */
+    work(20);
+    timer_late = 10000 * MHZ;
+    acct(pr[1], 1);
+    lasts(200000);
+    timer_late = 0;
+    infos(&ti);
+    CHECK(ti.acct_late_us[1] >= 9900, "%u us late", ti.acct_late_us[1]);
+    work(5);
+    acct(pr[1], 1);
+    CHECK(!ad->Node[1].S.Acct, "said twice");
+    infos(&ti);
+    CHECK(ti.told_us[1] <= ti.ran_us[1] + 10000, "told %llu of %llu", ti.told_us[1], ti.ran_us[1]);
+    /* wrong ones */
+    {
+        rknpu_mcdm_acct c = { RKNPU_MCDM_ACCT_MAGIC, RKNPU_MCDM_TRIO_VERSION, 0, 0 };
+
+        CHECK(!NT_SUCCESS(render_cmd(pr[1], 1, &c, sizeof(c), NULL, 0)), "another core's");
+        c.core = 1;
+        c.reserved = 1;
+        CHECK(!NT_SUCCESS(render_cmd(pr[1], 1, &c, sizeof(c), NULL, 0)), "a field that is not 0");
+    }
+    /* the device stops while one lasts */
+    work(20);
+    acct(pr[1], 1);
+    stop_device();
+    CHECK(!ad->Node[1].S.Acct && vid[1].done == vid[1].next, "the device stopped");
+    three_gone();
+}
+
 /* ---- anything, in any order --------------------------------------------------- */
 
 static unsigned long max_steps = 6000;
@@ -1465,7 +1727,7 @@ static void cache_noise(void)
 static void c_random(void)
 {
     struct prog *p[6] = { NULL };
-    unsigned long steps, ran = 0, done = 0, failed = 0, renders = 0, busy = 0, asleep = 0, killed = 0, moved = 0;
+    unsigned long accts = 0, steps, ran = 0, done = 0, failed = 0, renders = 0, busy = 0, asleep = 0, killed = 0, moved = 0;
     unsigned i, k, s;
 
     for (steps = 0; steps < max_steps && !bad; steps++) {
@@ -1506,6 +1768,15 @@ static void c_random(void)
                     engine_reset(node);
                 else
                     vid_again(node, was);
+            }
+        } else if (k == 7 && d->p >= 0) {
+            ULONG core = rnd(3), q = 0;
+
+            for (s = 0; s < ARRAYSIZE(vid[core].q); s++)
+                q += (ULONG)vid[core].q[s].live;
+            if (q < 4 && !asleep) {
+                acct(d, core);
+                accts++;
             }
         } else if (k == 5 && !asleep && rnd(4) == 0) {
             engine_reset(rnd(3));
@@ -1585,6 +1856,12 @@ static void c_random(void)
                   p[i]->j[s].seq, i);
         prog_free(p[i]);
     }
+    CHECK(accts > 50, "%lu accounting packets", accts);
+    for (i = 0; i < 3; i++) {
+        const NM_TRIO *tr = &ad->Node[i].Trio;
+
+        CHECK(tr->Told <= tr->Ran && !ad->Node[i].S.Acct, "core %u: told %lld of %lld us", i, tr->Told / MHZ, tr->Ran / MHZ);
+    }
     CHECK(ran > max_steps / 12 && done > max_steps / 8, "only %lu ran and %lu were right", ran, done);
     if (verbose || max_steps > 6000)
         printf("  %lu trio jobs, %lu busy, %lu renders; %lu right, %lu failed; %lu kills, %lu heap moves, %lu resets\n", ran,
@@ -1603,6 +1880,7 @@ int main(int argc, char **argv)
         { "VidMm takes a heap", c_evicted },
         { "a process ends with jobs running", c_exit },
         { "sleep, and the device stops", c_sleep },
+        { "the accounting packet", c_acct },
         { "random steps", c_random },
     };
     unsigned long long seed = argc > 1 ? strtoull(argv[1], NULL, 0) : 1;

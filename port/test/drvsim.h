@@ -257,6 +257,7 @@ static struct hw_core {
 #ifdef SIM_TRIO
     uint64_t in, out;           /* what its stream says: 0 none */
     ULONG words;                /* the entries the PC fetches */
+    long long on;               /* when it started */
 #endif
     int running, mode, dirty;
     long long ends;             /* when it does it */
@@ -291,6 +292,7 @@ static int core_of(ULONG off, ULONG *reg, int *inst)
 static void hw_read_stream(int n);      /* OPERATION_ENABLE */
 static void hw_compute(int n);          /* and the task's end */
 static int trio_unreset(int n);
+static long long hw_busy[3];            /* how long the cores ran */
 #endif
 
 /* the job on core n goes as far as it can by now */
@@ -301,6 +303,9 @@ static void hw_tick(int n)
     if (!h->running || now < h->ends || h->mode == J_HANGS)
         return;
     h->running = 0;
+#ifdef SIM_TRIO
+    hw_busy[n] += h->ends - h->on;
+#endif
     if (h->mode == J_FAULTS) {
         h->dirty = 1;
         h->mmu[0].raw |= RK_MMU_IRQ_PAGE_FAULT;
@@ -480,6 +485,10 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
         if (!h->op) {
             if (h->running)
                 h->dirty = 1;           /* cut off in the middle */
+#ifdef SIM_TRIO
+            if (h->running)
+                hw_busy[n] += now - h->on;
+#endif
             h->running = 0;
             break;
         }
@@ -492,6 +501,7 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
         h->next = J_ENDS;
         h->buf = h->next_buf;
 #ifdef SIM_TRIO
+        h->on = now;
         hw_read_stream(n);
 #endif
         h->ends = now + 100 * MHZ;

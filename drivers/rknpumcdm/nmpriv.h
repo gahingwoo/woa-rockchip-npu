@@ -31,6 +31,7 @@
 #include "rknpu_mcdm.h"
 
 #define NM_DMA_PRIV_MAGIC       0x31504D4Eu     /* "NMP1" */
+#define NM_DMA_ACCT_MAGIC       0x31414D4Eu     /* "NMA1": an accounting packet, nothing else in the record */
 #define NM_SLOTS                4u              /* a context's stream slots */
 
 /* An output range of a cached heap, invalidated when the job has ended. */
@@ -99,6 +100,15 @@ static __inline NM_DMA_PRIV *nm_priv_find(void *base, unsigned int size, unsigne
         p->Invals > RKNPU_MCDM_INVALS_MAX)
         return 0;
     return p;
+}
+
+/* SubmitCommand: is this submission an accounting packet? As nm_priv_find. */
+static __inline int nm_priv_acct(const void *base, unsigned int size, unsigned int start, unsigned int end)
+{
+    if (base == 0 || start > size || size - start < sizeof(NM_DMA_PRIV) ||
+        (end != start && (end < start || end - start < sizeof(NM_DMA_PRIV))))
+        return 0;
+    return ((const NM_DMA_PRIV *)((const unsigned char *)base + start))->Magic == NM_DMA_ACCT_MAGIC;
 }
 
 typedef char nm_dma_priv_size_check[sizeof(NM_DMA_PRIV) % 8 == 0 ? 1 : -1];

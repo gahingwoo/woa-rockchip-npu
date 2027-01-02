@@ -273,6 +273,7 @@ overrides it.
 | `CHARSIU_NPU_WAIT` | 1 | | 0: when another process has the NPU, give up at once instead of waiting |
 | `CHARSIU_MCDM_CACHED` | 1 on RK3588 | | 0: write-combined heaps, as before. 1: cached heaps. The driver writes a job's inputs back to memory before it starts and invalidates its outputs when it ends. `npu_cache_test.exe` tests it. Off when `ESCAPE_TASKS` or `ALIST=status` is set, unless this is set to 1; then those two are ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps |
 | `CHARSIU_MCDM_TRIO` | 0 | | 1: the small jobs of a round (at most 16 tasks, one a core) go in one escape and start at once, past dxgkrnl. N > 1: at most N tasks. See "MCDM_TRIO" below |
+| `CHARSIU_MCDM_TRIO_ACCT` | 1 | | 0: Task Manager is not told of MCDM_TRIO jobs. Only with `CHARSIU_MCDM_TRIO` |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
@@ -348,10 +349,17 @@ the core has other work or a heap is away, is rendered.
 
 dxgkrnl does not know these jobs, so:
 
-- Task Manager's NPU graph does not show them. Its numbers come from
-  dxgkrnl's scheduler, which counts only its own packets, and no documented
-  interface takes the running time of other work. The "RK3576 NPU"
-  performance counters, which the driver keeps itself, do count them.
+- Task Manager's NPU graph does not show them by itself. Its numbers come
+  from dxgkrnl's scheduler, which counts only its own packets, and no
+  documented interface takes the running time of other work. So about every
+  100 ms each core that did such jobs gets an accounting packet: a render
+  that runs nothing and lasts as long as the jobs ran and no packet has said
+  yet. The graph follows the real load about 100 ms late. Jobs start and end
+  beside the packet. It ends at once for a rendered job, a preemption, a
+  reset, a sleep and the end of the process; what is left goes into the next
+  one. It lasts 150 ms at most. Work older than 200 ms is not told.
+  `npumcdmtest stats` shows the time the jobs ran and the time the packets
+  told. `CHARSIU_MCDM_TRIO_ACCT=0` turns them off. Not run on a board yet.
 - The driver keeps them out of memory that Windows takes back. Before a heap
   leaves the NPU's IOMMU no such job can start, and one that runs, on any
   core, is waited for, or after 250 ms stopped and its core reset.

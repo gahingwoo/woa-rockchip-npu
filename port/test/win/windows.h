@@ -63,6 +63,7 @@ HMODULE LoadLibraryA(LPCSTR name);
 FARPROC GetProcAddress(HMODULE m, LPCSTR name);
 
 #define InterlockedIncrement(p) __sync_add_and_fetch((p), 1)
+#define InterlockedExchangeAdd(p, v) __sync_fetch_and_add((p), (v))
 #define InterlockedExchange(p, v) __sync_lock_test_and_set((p), (v))
 #define MemoryBarrier() __sync_synchronize()
 

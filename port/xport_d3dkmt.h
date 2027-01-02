@@ -224,10 +224,16 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         A job that cannot start so is rendered. N > 1: jobs
  *                         of at most N tasks (1 stands for 16). dxgkrnl does
  *                         not see these jobs, so Task Manager's NPU graph
- *                         does not either. Works with cached heaps. Off
+ *                         does not by itself: CHARSIU_MCDM_TRIO_ACCT. Works with cached heaps. Off
  *                         with CHARSIU_MCDM_QUEUE above 1
  *
- * CHARSIU_MCDM_FAST sets none of the last five.
+ *   CHARSIU_MCDM_TRIO_ACCT  1 (default, with CHARSIU_MCDM_TRIO): about every
+ *                         100 ms a packet on each core that did such jobs, which
+ *                         runs nothing and lasts as long as they ran, so that
+ *                         Task Manager's graph is right (rknpu_mcdm_acct). 0:
+ *                         none
+ *
+ * CHARSIU_MCDM_FAST sets none of the last six.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -243,6 +249,7 @@ struct rkx_mcdm_cfg {
     unsigned int escape_tasks;      /* 0, or SUBMITs of at most this many tasks go by escape */
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
     unsigned int trio_tasks;        /* CHARSIU_MCDM_TRIO (mcdm_trio.h): 0 off */
+    int acct;                       /* CHARSIU_MCDM_TRIO_ACCT, default 1 */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -278,6 +285,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->escape_tasks = 0;
     c->rewait = 1;
     c->trio_tasks = 0;
+    c->acct = 1;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */

@@ -1299,6 +1299,32 @@ NmRender(
         return STATUS_INVALID_PARAMETER;
     q = &a->Node[ctx->Node];
 
+    if (Arg->CommandLength == sizeof(rknpu_mcdm_acct)) {
+        rknpu_mcdm_acct acct;
+        NM_DMA_PRIV *rec0 = (NM_DMA_PRIV *)Arg->pDmaBufferPrivateData;
+
+        /* an accounting packet (trio.c): no job is this short */
+        __try {
+            RtlCopyMemory(&acct, Arg->pCommand, sizeof(acct));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (acct.magic != RKNPU_MCDM_ACCT_MAGIC || acct.version != RKNPU_MCDM_TRIO_VERSION ||
+            acct.core != ctx->Node || acct.reserved != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!dev->Admitted)
+            return STATUS_ACCESS_DENIED;
+        status = NmAcctRender(a, ctx->Node);
+        if (!NT_SUCCESS(status))
+            return status;
+        RtlZeroMemory(rec0, sizeof(*rec0));
+        rec0->Magic = NM_DMA_ACCT_MAGIC;
+        rec0->Ctx = ctx;
+        Arg->pDmaBufferPrivateData = rec0 + 1;
+        NmMarkDmaBuffer(Arg);
+        return STATUS_SUCCESS;
+    }
+
     /* pCommand is the caller's buffer, mapped in its process */
     len = Arg->CommandLength < sizeof(job) ? Arg->CommandLength : (ULONG)sizeof(job);
     RtlZeroMemory(&job, sizeof(job));
@@ -1345,6 +1371,9 @@ NmRender(
     if (!a->Npu.Mmu.On || a->Npu.Soc->Rules->shared_cbuf)
         return STATUS_NOT_SUPPORTED;
 
+    /* a job comes: dxgkrnl need not wait for a packet that only counts */
+    if (q->S.Acct)
+        NmAcctEnd(a, ctx->Node, NULL);
     NmNodeResetIfOwed(a, ctx->Node);
     status = NmCtxRingEnsure(a, ctx);
     if (!NT_SUCCESS(status))
@@ -1787,6 +1816,7 @@ NmSyncQueue(
     unsigned int count = 0;
 
     NpuIntLock(core);
+    NmAcctEndLocked(s->A, s->Node, TRUE, notes, &count);
     s->Status = nmq_push(&s->A->Node[s->Node].S, s->Job, &s->A->QOps, notes, &count) == 0 ?
                 STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     NpuIntUnlock(core);
@@ -1847,6 +1877,12 @@ NmSubmitCommand(
         d.Fence = Arg->SubmissionFenceId;
         return NmSync(a, NmSyncDone, &d);
     }
+    if (!Arg->Flags.Paging &&
+        nm_priv_acct(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
+                     Arg->DmaBufferPrivateDataSubmissionStartOffset, Arg->DmaBufferPrivateDataSubmissionEndOffset))
+        return NmAcctSubmit(a, Arg->NodeOrdinal, Arg->SubmissionFenceId,
+                            ((NM_CONTEXT *)((const NM_DMA_PRIV *)((const UCHAR *)Arg->pDmaBufferPrivateData +
+                             Arg->DmaBufferPrivateDataSubmissionStartOffset))->Ctx)->Device);
     priv = Arg->Flags.Paging ? NULL :
            nm_priv_find(Arg->pDmaBufferPrivateData, Arg->DmaBufferPrivateDataSize,
                         Arg->DmaBufferPrivateDataSubmissionStartOffset,
@@ -1955,6 +1991,7 @@ NmSyncPreemptCore(
     unsigned int count = 0;
 
     NpuIntLock(core);
+    NmAcctEndLocked(p->A, p->Node, TRUE, notes, &count);
     nmq_preempt(&p->A->Node[p->Node].S, p->Fence, notes, &count);
     NpuIntUnlock(core);
     if (count) {
@@ -2047,8 +2084,18 @@ NmSyncAbort(
     NM_ABORT *x = (NM_ABORT *)Context;
     NM_NODE *q = &x->A->Node[x->Node];
     CORE_STATE *core = &x->A->Npu.Core[x->Node];
+    NM_NOTE notes[NM_NOTES_MAX];
+    unsigned int count = 0;
     int was = 0;
 
+    /* a packet that only counts has nothing to abort: it is done */
+    NpuIntLock(core);
+    NmAcctEndLocked(x->A, x->Node, TRUE, notes, &count);
+    NpuIntUnlock(core);
+    if (count) {
+        NmNotify(x->A, notes, count);
+        x->A->Dxgk.DxgkCbQueueDpc(x->A->Dxgk.DeviceHandle);
+    }
     NpuIntLock(core);
     if (q->S.Running && !q->S.FaultHeld) {
         /* still running: stopped and written as RKNPU_JOB_TIMEOUT; ended
@@ -2456,7 +2503,7 @@ NmMcdmInfo(
     /* the paging node's work (nmpage.h) */
     Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_CACHED;
     if (Info->caps & RKNPU_MCDM_CAP_RENDER)
-        Info->caps |= RKNPU_MCDM_CAP_TRIO;
+        Info->caps |= RKNPU_MCDM_CAP_TRIO | RKNPU_MCDM_CAP_ACCT;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;
     Info->paging_ops_node = (unsigned int)A->PageOpsNode;

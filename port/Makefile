@@ -326,6 +326,7 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	@# the whole way, by Render and by MCDM_TRIO; with VidMm taking the heaps before every second or seventh job
 	$(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_TRIO_ACCT=0 $(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=2 $(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=7 $(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 $(B)/host/npu_cache_test-trio 1 1

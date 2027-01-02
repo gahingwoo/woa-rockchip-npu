@@ -171,6 +171,16 @@ typedef struct _NM_TRIO {
     KEVENT Done;
     volatile LONG Waiters;  /* threads that want Done */
     volatile LONG Started, Completed, Failed, Stopped, Busy;
+    /* the accounting packet (the interrupt lock; nmq_node.Acct says it lasts) */
+    LONGLONG Ran, Told, Dropped;        /* QPC ticks: the jobs, the packets, and what no packet will say */
+    LONGLONG AcctStart, AcctDue;        /* QPC */
+    PEPROCESS AcctProcess;              /* compared, never followed */
+    NM_DEVICE *AcctDev;
+    LONGLONG AcctMax, AcctLate;
+    ULONG AcctPackets, AcctEmpty, AcctCut;
+    PEX_TIMER AcctTimer;                /* made at the first packet (JobLock) */
+    struct _NM_ADAPTER *A;
+    ULONG N;
 } NM_TRIO;
 
 typedef struct _NM_NODE {
@@ -298,6 +308,12 @@ VOID NmTrioRelease(_In_ NM_ADAPTER *A);
 VOID NmTrioCutOff(_In_ NM_ADAPTER *A);
 VOID NmTrioStopping(_In_ NM_ADAPTER *A);
 VOID NmTrioStarting(_In_ NM_ADAPTER *A);
+VOID NmTrioFree(_In_ NM_ADAPTER *A);
+NTSTATUS NmAcctRender(_In_ NM_ADAPTER *A, _In_ ULONG N);
+NTSTATUS NmAcctSubmit(_In_ NM_ADAPTER *A, _In_ ULONG N, _In_ ULONG Fence, _In_opt_ NM_DEVICE *Dev);
+VOID NmAcctEndLocked(_In_ NM_ADAPTER *A, _In_ ULONG N, _In_ BOOLEAN Cut, _Inout_updates_(NM_NOTES_MAX) NM_NOTE *Notes,
+                     _Inout_ unsigned int *Count);
+VOID NmAcctEnd(_In_ NM_ADAPTER *A, _In_ ULONG N, _In_opt_ const NM_DEVICE *Dev);
 
 /* command.c */
 ULONG NmQpcToUs(_In_ NM_ADAPTER *A, _In_ LONGLONG Ticks);

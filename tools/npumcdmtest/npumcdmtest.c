@@ -159,7 +159,7 @@ static int trio_info(KMT_HANDLE adapter, rknpu_mcdm_trio_info *ti)
     r = escape_ioctl(adapter, cd.hDevice, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, ti, sizeof(*ti), &got, &st);
     dd.hDevice = cd.hDevice;
     (void)kmt.DestroyDevice(&dd);
-    if (!r && got >= sizeof(*ti))
+    if (!r && got >= RKNPU_MCDM_TRIO_INFO_V1_SIZE)
         return 1;
     memset(ti, 0, sizeof(*ti));
     return 0;
@@ -260,6 +260,13 @@ static void print_mcdm_info(KMT_HANDLE adapter)
                    "not started then\n", ti.started[0], ti.started[1], ti.started[2], ti.completed[0], ti.completed[1],
                    ti.completed[2], ti.failed[0], ti.failed[1], ti.failed[2], ti.stopped[0], ti.stopped[1],
                    ti.stopped[2], ti.busy[0], ti.busy[1], ti.busy[2], ti.refused, ti.holds, ti.held_jobs, ti.held_busy);
+        if (ti.device && (mi.caps & RKNPU_MCDM_CAP_ACCT))
+            for (i = 0; i < mi.cores && i < RKNPU_NUM_CORES; i++)
+                printf("  core %u: MCDM_TRIO jobs ran %.1f ms, accounting packets told dxgkrnl %.1f ms (%.1f%%): %u that lasted "
+                       "(%u ended early, longest %u us, at most %u us late), %u with nothing to tell; %.1f ms dropped as too "
+                       "old\n", i, ti.ran_us[i] / 1000.0, ti.told_us[i] / 1000.0,
+                       ti.ran_us[i] ? 100.0 * (double)ti.told_us[i] / (double)ti.ran_us[i] : 0.0, ti.acct_packets[i],
+                       ti.acct_cut[i], ti.acct_max_us[i], ti.acct_late_us[i], ti.acct_empty[i], ti.dropped_us[i] / 1000.0);
     }
     if (mcdm_paging(&mi, got)) {
         printf("  paging node %u: PagingOnNode %s, %u packets (longest %u us, deepest queue %u), operations %u on "

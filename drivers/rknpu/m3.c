@@ -1222,6 +1222,9 @@ NpuProcessNotify(
     UNREFERENCED_PARAMETER(ProcessId);
     if (Create)
         return;
+#ifdef RKNPU_MCDM
+    NpuMcdmProcessExit();
+#endif
     /* the process's last thread is here, in its context */
     ExAcquireFastMutex(&NpuMapLock);
     for (e = NpuMaps.Flink; e != &NpuMaps; e = next) {

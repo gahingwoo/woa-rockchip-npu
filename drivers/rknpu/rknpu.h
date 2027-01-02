@@ -605,6 +605,7 @@ BOOLEAN NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_
                            _In_ LONGLONG SubmitQpc);
 BOOLEAN NpuMcdmJobStopLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
+VOID NpuMcdmProcessExit(VOID);          /* rknpumcdm/trio.c: in the process that ends */
 VOID NpuMcdmPowerDown(_In_ PDEVICE_CONTEXT Ctx);
 NTSTATUS NpuMcdmPowerUp(_In_ PDEVICE_CONTEXT Ctx);
 VOID NpuMcdmCoreKick(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);   /* rknpumcdm/command.c */

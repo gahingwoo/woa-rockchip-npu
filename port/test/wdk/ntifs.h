@@ -188,6 +188,13 @@ void ExReleaseFastMutex(FAST_MUTEX *m);
 static inline void KeInitializeSpinLock(KSPIN_LOCK *l) { l->Held = 0; }
 static inline void KeAcquireSpinLock(KSPIN_LOCK *l, KIRQL *o) { l->Held++; *o = 0; }
 static inline void KeReleaseSpinLock(KSPIN_LOCK *l, KIRQL o) { l->Held--; (void)o; }
+typedef struct test_timer *PEX_TIMER;
+typedef void EXT_CALLBACK(PEX_TIMER t, PVOID ctx);
+#define EX_TIMER_HIGH_RESOLUTION 4u
+PEX_TIMER ExAllocateTimer(EXT_CALLBACK *fn, PVOID ctx, ULONG attr);
+BOOLEAN ExSetTimer(PEX_TIMER t, LONGLONG due, LONGLONG period, PVOID par);
+BOOLEAN ExCancelTimer(PEX_TIMER t, PVOID par);
+BOOLEAN ExDeleteTimer(PEX_TIMER t, BOOLEAN cancel, BOOLEAN wait, PVOID par);
 typedef struct test_thread *PKTHREAD;
 typedef void KSTART_ROUTINE(PVOID);
 extern PVOID test_thread_type;
