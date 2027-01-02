@@ -74,8 +74,8 @@ writes it and many Hugging Face repositories carry it, named
 A convolution is taken if it has one group, two dimensions, constant int8 or
 uint8 weights with one scale and zero point or one a kernel, no dilation,
 kernels up to 31 x 31, strides up to 7, borders up to 15 and narrower than the
-kernel, and a channel count and size known when the model is loaded (the number
-of images may be open). Uneven borders, `auto_pad` and a bias are fine.
+kernel, at most 65536 weights a kernel, and an input of at most 2047 x 2047
+whose size is known when the model is loaded (the number of images may be open). Uneven borders, `auto_pad` and a bias are fine.
 Depthwise convolutions, transposed ones, one-dimensional ones, 16-bit and 4-bit
 types, and a `Relu` between `Conv` and `QuantizeLinear` are not taken.
 
