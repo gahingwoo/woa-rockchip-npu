@@ -192,8 +192,10 @@ pkill -f "$T/bin/charsiu_serve.exe" || true
 
 # ---- rm keeps the model in use unless told twice, and takes its cache along
 cs rm "$F" > /dev/null 2>&1 && fail "rm removed the model in use"
+: > "$T/home/models/$F.wcache.pk"
 cs rm -f "$F" | grep -q 'removed' || fail "rm -f"
 [ ! -f "$T/home/models/$F" ] && [ ! -f "$T/home/models/$F.wcache" ] || fail "rm left a file"
+[ ! -f "$T/home/models/$F.wcache.pk" ] || fail "rm left the packed weights"
 [ ! -f "$T/home/models/$F.aclip" ] || fail "rm left the model's step table"
 
 # ---- a sha256 that does not match deletes the download

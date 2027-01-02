@@ -1264,14 +1264,17 @@ function Invoke-Rm([string[]]$A) {
         }
         Remove-Item -LiteralPath $t -Force
         Write-Output "removed $t"
-        if (Test-Path -LiteralPath "$t.wcache") { Remove-Item -LiteralPath "$t.wcache" -Force; Write-Output "removed $t.wcache" }
+        # the weight cache, beside the model or in the user's folder; on the
+        # RK3576 the packed weights are a second file, .pk, of the same size
+        $uc = Get-UserCachePath $t
+        foreach ($own in @("$t.wcache", "$t.wcache.pk", $uc, "$uc.pk")) {
+            if (Test-Path -LiteralPath $own) { Remove-Item -LiteralPath $own -Force; Write-Output "removed $own" }
+        }
         # its int4 step table (charsiu pull) belongs to that file and no other
         if (Test-Path -LiteralPath "$t.aclip") { Remove-Item -LiteralPath "$t.aclip" -Force; Write-Output "removed $t.aclip" }
         foreach ($own in @(Get-ChildItem -Path (Join-Path (Get-AclipDir) '*') -Filter "$([IO.Path]::GetFileName($t)).*.aclip" -File -ErrorAction SilentlyContinue)) {
             Remove-Item -LiteralPath $own.FullName -Force; Write-Output "removed $($own.FullName)"
         }
-        $uc = Get-UserCachePath $t
-        if (Test-Path -LiteralPath $uc) { Remove-Item -LiteralPath $uc -Force; Write-Output "removed $uc" }
     }
     exit $rc
 }
