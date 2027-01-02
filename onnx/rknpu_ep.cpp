@@ -1,16 +1,18 @@
 /*
  * rknpu_ep.cpp - an ONNX Runtime plugin execution provider for the RK3588 NPU
  *
- * It takes one operator, MatMulInteger with constant weights, and leaves the
- * rest to ONNX Runtime's CPU provider. The operator's result is int32 and
- * exact, so every answer can be held to the CPU's bit for bit:
+ * It takes MatMulInteger, and the convolutions ConvInteger, QLinearConv and
+ * DequantizeLinear-Conv-QuantizeLinear, each with constant weights, and leaves
+ * the rest to ONNX Runtime's CPU provider. The NPU's sums are int32 and exact,
+ * so every answer can be held to the CPU's bit for bit:
  *
  *   Y = sum (A - za) * (B - zb)
  *     = sum a' b' - zb' * rowsum(a') - za' * colsum(b') + K za' zb'
  *
  * with a' and b' the int8 view of A and B (a uint8 value and its zero point
  * both less 128). Only sum a' b' runs on the NPU; npu_gemm.c adds the rest
- * where it reads the NPU's output, on ONNX Runtime's own threads. A job that
+ * where it reads the NPU's output, on ONNX Runtime's own threads, and
+ * conv_layer.c does the same for a convolution, rounding included. A job that
  * fails or a result that is wrong turns the NPU off and the CPU computes the
  * node, this time and from then on.
  *
@@ -22,6 +24,7 @@
  */
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +36,7 @@
 #include <vector>
 
 #include "onnxruntime_c_api.h"
+#include "conv_layer.h"
 #include "npu_gemm.h"
 
 #ifdef _WIN32
@@ -77,6 +81,14 @@ struct Options {
 	 */
 	uint64_t min_weights = 4u << 20;
 	uint64_t min_macs = 0;
+	/*
+	 * Which convolutions. On the same board (2027-01-02) five were measured, of
+	 * 58 M to 236 M multiply-adds, and the NPU won all: by 3 to 7 times where a
+	 * byte the CPU packs or reads stands for 96 multiply-adds or more, by 1.2
+	 * times where for 18 (3 x 224 x 224, kernels of 7 x 7).
+	 */
+	uint64_t min_conv_macs = 50000000;
+	uint64_t conv_per_byte = 16;
 	int verify = 1;                 // 0 off, 1 a node's first NPU run, 2 every run
 };
 
@@ -92,6 +104,16 @@ struct Ep : OrtEp {
 		return n * k >= opt.min_weights &&
 		       (rows < 0 ? 128 : static_cast<uint64_t>(rows)) * n * k >= opt.min_macs;
 	}
+
+	// one image; the bytes: an input for each core at work, and int32 sums
+	bool worth(const conv_shape &s, unsigned oh, unsigned ow) const
+	{
+		uint64_t cells = static_cast<uint64_t>(s.n) * oh * ow, groups = (s.n + 31) / 32;
+		uint64_t macs = cells * s.c * s.kh * s.kw;
+		uint64_t bytes = conv_in_bytes(&s) * (groups < opt.cores ? groups : opt.cores) + cells * 4;
+
+		return macs >= opt.min_conv_macs && macs >= opt.conv_per_byte * bytes;
+	}
 };
 
 // what GetCapability and Compile read from one MatMulInteger node
@@ -106,15 +128,60 @@ struct Node {
 	std::vector<int32_t> zb;        // n of them, in the int8 view
 };
 
-struct Kernel : OrtNodeComputeInfo {
+// what this provider computes in place of one node, or of a QDQ group
+struct Fused : OrtNodeComputeInfo {
 	Ep *ep;
+	std::atomic<bool> checked{false};
+
+	virtual ~Fused() = default;
+	// the NPU's copy of the weights; under g_npu.lock
+	virtual void drop() = 0;
+};
+
+struct Kernel : Fused {
 	Node node;
 	size_t a_at = 0, za_at = 0;     // the fused node's inputs
 	std::vector<int8_t> q;          // n rows of k: the CPU's copy
 	std::vector<int32_t> colsum;    // of q's rows
 	bool zb = false;                // node.zb has a value that is not 0
 	gemm_mat *mat = nullptr;        // under g_npu.lock
-	std::atomic<bool> checked{false};
+
+	void drop() override
+	{
+		gemm_unpack(g_npu.dev, mat);
+	}
+};
+
+// what GetCapability and Compile read from one convolution
+struct ConvNode {
+	std::vector<const OrtNode *> nodes;     // one, or a QDQ group: the DequantizeLinears, Conv, QuantizeLinear
+	conv_shape s = {};
+	unsigned oh = 0, ow = 0;
+	std::string x, zx;              // names; zx empty: none, or a constant
+	bool x_unsigned = false;
+	int32_t zx_const = 0;           // in the int8 view
+	const OrtValueInfo *w = nullptr, *bias = nullptr;
+	bool w_unsigned = false;
+	std::vector<int32_t> zw;        // n of them, in the int8 view
+	bool quantised = false;         // 8 bits out; else int32, ConvInteger's
+	std::vector<float> scale;       // n of them: x's * w's / y's
+	int32_t zy = 0;
+	bool y_unsigned = false;
+};
+
+struct ConvKernel : Fused {
+	ConvNode node;
+	size_t x_at = 0, zx_at = 0;     // the fused node's inputs
+	std::vector<int8_t> q;          // the CPU's copy: n, kh, kw, c
+	std::vector<uint32_t> fixed;    // the bias, and the zero points' terms that x's does not change
+	std::vector<uint32_t> per_zx;   // what each unit of x's zero point adds
+	bool zw = false;                // node.zw has a value that is not 0
+	conv_mat *mat = nullptr;        // under g_npu.lock
+
+	void drop() override
+	{
+		conv_unpack(g_npu.dev, mat);
+	}
 };
 
 void say(const OrtApi *api, const OrtLogger *log, OrtLoggingLevel level, const std::string &what)
@@ -216,7 +283,7 @@ bool read_node(const OrtApi *api, const OrtNode *on, Node &r)
 	r.n = static_cast<unsigned>(d[1]);
 
 	// A: [..., M, K]
-	if (!shape_of(api, in[0], t, d) || !int8_type(t, r.a_unsigned) || d.size() < 2 ||
+	if (constant(api, in[0]) || !shape_of(api, in[0], t, d) || !int8_type(t, r.a_unsigned) || d.size() < 2 ||
 	    (d.back() >= 0 && d.back() != static_cast<int64_t>(r.k)) ||
 	    !name_of(api, in[0], r.a))
 		return false;
@@ -262,6 +329,369 @@ bool read_node(const OrtApi *api, const OrtNode *on, Node &r)
 	return true;
 }
 
+// ---- reading a convolution ---------------------------------------------------
+
+bool is_op(const OrtApi *api, const OrtNode *on, const char *op, bool contrib = false)
+{
+	const char *s = nullptr, *domain = nullptr;
+
+	return ok(api, api->Node_GetOperatorType(on, &s)) && s && !std::strcmp(s, op) &&
+	       ok(api, api->Node_GetDomain(on, &domain)) &&
+	       (!domain || !*domain || !std::strcmp(domain, "ai.onnx") ||
+		(contrib && !std::strcmp(domain, "com.microsoft")));
+}
+
+// the node's inputs, nullptr for those left out up to `least`
+bool inputs_of(const OrtApi *api, const OrtNode *on, size_t least, std::vector<const OrtValueInfo *> &in)
+{
+	size_t n = 0;
+
+	if (!ok(api, api->Node_GetNumInputs(on, &n)))
+		return false;
+	in.assign(n, nullptr);
+	if (n && !ok(api, api->Node_GetInputs(on, in.data(), n)))
+		return false;
+	if (n < least)
+		in.resize(least, nullptr);
+	return true;
+}
+
+// an attribute, or nullptr if the node does not have it
+const OrtOpAttr *attribute(const OrtApi *api, const OrtNode *on, const char *name)
+{
+	const OrtOpAttr *a = nullptr;
+
+	return ok(api, api->Node_GetAttributeByName(on, name, &a)) ? a : nullptr;
+}
+
+bool ints(const OrtApi *api, const OrtNode *on, const char *name, std::vector<int64_t> &v)
+{
+	const OrtOpAttr *a = attribute(api, on, name);
+	int64_t b[8];
+	size_t got = 0;
+
+	if (!a)
+		return true;
+	if (!ok(api, api->ReadOpAttr(a, ORT_OP_ATTR_INTS, b, sizeof(b), &got)))
+		return false;
+	got /= sizeof(int64_t);
+	v.assign(b, b + got);
+	return true;
+}
+
+bool integer(const OrtApi *api, const OrtNode *on, const char *name, int64_t &v)
+{
+	const OrtOpAttr *a = attribute(api, on, name);
+	size_t got = 0;
+
+	return !a || ok(api, api->ReadOpAttr(a, ORT_OP_ATTR_INT, &v, sizeof(v), &got));
+}
+
+bool text(const OrtApi *api, const OrtNode *on, const char *name, std::string &v)
+{
+	const OrtOpAttr *a = attribute(api, on, name);
+	char b[32] = "";
+	size_t got = 0;
+
+	if (!a)
+		return true;
+	if (!ok(api, api->ReadOpAttr(a, ORT_OP_ATTR_STRING, b, sizeof(b) - 1, &got)))
+		return false;
+	v.assign(b, got < sizeof(b) ? got : 0);
+	v.resize(std::strlen(v.c_str()));
+	return true;
+}
+
+// a constant scalar or a list of n: its data, and how many
+const void *constants(const OrtApi *api, const OrtValueInfo *v, size_t n, ONNXTensorElementDataType &t, size_t &have)
+{
+	std::vector<int64_t> d;
+
+	if (!constant(api, v) || !shape_of(api, v, t, d) || d.size() > 1)
+		return nullptr;
+	have = d.empty() ? 1 : static_cast<size_t>(d[0]);
+	return have == 1 || have == n ? constant_data(api, v) : nullptr;
+}
+
+// constant positive scales, one or n
+bool scales(const OrtApi *api, const OrtValueInfo *v, size_t n, std::vector<float> &out)
+{
+	ONNXTensorElementDataType t;
+	size_t have;
+	const float *p = static_cast<const float *>(constants(api, v, n, t, have));
+
+	if (!p || t != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+		return false;
+	out.assign(p, p + have);
+	for (float f : out)
+		if (!std::isfinite(f) || f <= 0)
+			return false;
+	return true;
+}
+
+// constant zero points, one or n, in the int8 view; none is 0 in the type itself
+bool zeros(const OrtApi *api, const OrtValueInfo *v, size_t n, bool is_unsigned, std::vector<int32_t> &out)
+{
+	ONNXTensorElementDataType t;
+	size_t have;
+	bool u;
+
+	out.assign(1, is_unsigned ? -128 : 0);
+	if (!v)
+		return true;
+	const void *p = constants(api, v, n, t, have);
+	if (!p || !int8_type(t, u) || u != is_unsigned)
+		return false;
+	out.resize(have);
+	for (size_t i = 0; i < have; i++)
+		out[i] = view(p, i, u);
+	return true;
+}
+
+// the kernel's strides and borders into s, which has the sizes
+bool geometry(const OrtApi *api, const OrtNode *on, conv_shape &s)
+{
+	std::vector<int64_t> dil, k, stride = { 1, 1 }, pad = { 0, 0, 0, 0 };
+	std::string same = "NOTSET";
+	int64_t group = 1;
+
+	if (!ints(api, on, "dilations", dil) || !ints(api, on, "kernel_shape", k) || !ints(api, on, "strides", stride) ||
+	    !ints(api, on, "pads", pad) || !integer(api, on, "group", group) || !text(api, on, "auto_pad", same))
+		return false;
+	for (int64_t d : dil)
+		if (d != 1)
+			return false;
+	if (group != 1 || stride.size() != 2 || pad.size() != 4 || (!k.empty() && (k.size() != 2 || k[0] != s.kh || k[1] != s.kw)))
+		return false;
+	for (int64_t v : stride)
+		if (v < 1 || v > 7)
+			return false;
+	if (same == "SAME_UPPER" || same == "SAME_LOWER") {
+		const int64_t in[2] = { s.h, s.w }, kernel[2] = { s.kh, s.kw };
+
+		for (int i = 0; i < 2; i++) {
+			int64_t all = ((in[i] + stride[i] - 1) / stride[i] - 1) * stride[i] + kernel[i] - in[i];
+
+			all = all < 0 ? 0 : all;
+			pad[i] = same == "SAME_UPPER" ? all / 2 : all - all / 2;
+			pad[i + 2] = all - pad[i];
+		}
+	} else if (same == "VALID") {
+		pad.assign(4, 0);
+	} else if (same != "NOTSET" && !same.empty()) {
+		return false;
+	}
+	for (int64_t v : pad)
+		if (v < 0 || v > 15)
+			return false;
+	s.sy = static_cast<unsigned>(stride[0]);
+	s.sx = static_cast<unsigned>(stride[1]);
+	s.pt = static_cast<unsigned>(pad[0]);
+	s.pl = static_cast<unsigned>(pad[1]);
+	s.pb = static_cast<unsigned>(pad[2]);
+	s.pr = static_cast<unsigned>(pad[3]);
+	return true;
+}
+
+// the DequantizeLinear that makes v and nothing but on's input, or nullptr
+const OrtNode *dequantised(const OrtApi *api, const OrtValueInfo *v, std::vector<const OrtValueInfo *> &in)
+{
+	const OrtNode *dq = nullptr;
+	size_t uses = 0;
+	int64_t block = 0;
+	bool out = true;
+
+	if (!v || !ok(api, api->ValueInfo_GetValueProducer(v, &dq, nullptr)) || !dq ||
+	    !is_op(api, dq, "DequantizeLinear", true) || !integer(api, dq, "block_size", block) || block ||
+	    !ok(api, api->ValueInfo_GetValueNumConsumers(v, &uses)) || uses != 1 ||
+	    !ok(api, api->ValueInfo_IsGraphOutput(v, &out)) || out || !inputs_of(api, dq, 3, in) || !in[0])
+		return nullptr;
+	return dq;
+}
+
+// one scale and zero point a kernel: the axis is the first
+bool first_axis(const OrtApi *api, const OrtNode *dq, int64_t rank)
+{
+	int64_t axis = 1;
+
+	return integer(api, dq, "axis", axis) && (axis == 0 || axis == -rank);
+}
+
+/*
+ * What the three forms have in common, once their inputs are sorted out. sx,
+ * sw and sy are nullptr for ConvInteger.
+ */
+bool read_conv(const OrtApi *api, const OrtNode *on, const OrtValueInfo *x, const OrtValueInfo *zx, const OrtValueInfo *w,
+	       const OrtValueInfo *zw, const OrtValueInfo *bias, const OrtValueInfo *sx, const OrtValueInfo *sw,
+	       const OrtValueInfo *sy, const OrtValueInfo *zy, ConvNode &r)
+{
+	ONNXTensorElementDataType t;
+	std::vector<int64_t> d;
+	std::vector<int32_t> z;
+	bool u;
+
+	// W: constant, n x c x kh x kw
+	if (!constant(api, w) || !shape_of(api, w, t, d) || !int8_type(t, r.w_unsigned) || d.size() != 4)
+		return false;
+	for (int64_t v : d)
+		if (v < 1 || v > 1 << 20)
+			return false;
+	r.w = w;
+	r.s.n = static_cast<unsigned>(d[0]);
+	r.s.c = static_cast<unsigned>(d[1]);
+	r.s.kh = static_cast<unsigned>(d[2]);
+	r.s.kw = static_cast<unsigned>(d[3]);
+
+	// X: [images, c, h, w], the last three known
+	if (!x || constant(api, x) || !shape_of(api, x, t, d) || !int8_type(t, r.x_unsigned) || d.size() != 4 ||
+	    d[1] != static_cast<int64_t>(r.s.c) || d[2] < 1 || d[2] > 1 << 20 || d[3] < 1 || d[3] > 1 << 20 ||
+	    !name_of(api, x, r.x))
+		return false;
+	r.s.h = static_cast<unsigned>(d[2]);
+	r.s.w = static_cast<unsigned>(d[3]);
+	if (!geometry(api, on, r.s) || !conv_ok(&r.s, &r.oh, &r.ow))
+		return false;
+
+	if (!zx || constant(api, zx)) {
+		if (!zeros(api, zx, 1, r.x_unsigned, z))
+			return false;
+		r.zx_const = z[0];
+	} else if (!shape_of(api, zx, t, d) || !int8_type(t, u) || u != r.x_unsigned || d.size() > 1 ||
+		   (d.size() == 1 && d[0] != 1) || !name_of(api, zx, r.zx)) {
+		return false;
+	}
+	if (!zeros(api, zw, r.s.n, r.w_unsigned, r.zw))
+		return false;
+	r.zw.resize(r.s.n, r.zw[0]);
+
+	if (bias) {
+		if (!constant(api, bias) || !shape_of(api, bias, t, d) || t != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
+		    d.size() != 1 || d[0] != static_cast<int64_t>(r.s.n))
+			return false;
+		r.bias = bias;
+	}
+	r.quantised = sx != nullptr;
+	if (r.quantised) {
+		std::vector<float> fx, fw, fy;
+
+		if (!scales(api, sx, 1, fx) || !scales(api, sw, r.s.n, fw) || !scales(api, sy, 1, fy) ||
+		    !zeros(api, zy, 1, r.y_unsigned, z))
+			return false;
+		r.zy = z[0] + (r.y_unsigned ? 128 : 0);
+		r.scale.resize(r.s.n);
+		// in floats and in this order, as ONNX Runtime has it
+		for (unsigned i = 0; i < r.s.n; i++) {
+			const float product = fx[0] * fw[fw.size() == 1 ? 0 : i];
+
+			r.scale[i] = product / fy[0];
+			if (!std::isfinite(r.scale[i]))
+				return false;
+		}
+	}
+	return true;
+}
+
+// Conv with its inputs dequantised and its output quantised, each for it alone
+bool read_qdq(const OrtApi *api, const OrtNode *on, ConvNode &r)
+{
+	std::vector<const OrtValueInfo *> in, x, w, b, q;
+	const OrtNode *dx, *dw, *db = nullptr, *qn = nullptr;
+	const OrtValueInfo *y = nullptr, *out = nullptr, *bias = nullptr;
+	ONNXTensorElementDataType t;
+	std::vector<int64_t> d;
+	size_t uses = 0, n = 0;
+	int64_t at = 0;
+	bool is_out = true;
+
+	if (!inputs_of(api, on, 3, in) || !(dx = dequantised(api, in[0], x)) || !(dw = dequantised(api, in[1], w)) ||
+	    (in[2] && !(db = dequantised(api, in[2], b))))
+		return false;
+	if (!ok(api, api->Node_GetNumOutputs(on, &n)) || n != 1 || !ok(api, api->Node_GetOutputs(on, &y, 1)) || !y ||
+	    !shape_of(api, y, t, d) || t != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+	    !ok(api, api->ValueInfo_GetValueNumConsumers(y, &uses)) || uses != 1 ||
+	    !ok(api, api->ValueInfo_IsGraphOutput(y, &is_out)) || is_out ||
+	    !ok(api, api->ValueInfo_GetValueConsumers(y, &qn, &at, 1)) || !qn || at != 0 ||
+	    !is_op(api, qn, "QuantizeLinear", true) || !inputs_of(api, qn, 3, q) ||
+	    !ok(api, api->Node_GetNumOutputs(qn, &n)) || n != 1 || !ok(api, api->Node_GetOutputs(qn, &out, 1)) || !out ||
+	    !shape_of(api, out, t, d) || !int8_type(t, r.y_unsigned))
+		return false;
+
+	// one scale for x and y; w's may be one a kernel, and the bias then too
+	if (!shape_of(api, w[1], t, d) || (!d.empty() && d[0] != 1 && !first_axis(api, dw, 4)))
+		return false;
+	if (db) {
+		std::vector<float> fx, fw, fb;
+		std::vector<int64_t> bd;
+		size_t count, have;
+
+		/*
+		 * ONNX Runtime makes the group a QLinearConv, whose bias is in units of
+		 * x's scale * w's. A bias in others is not taken.
+		 */
+		if (!shape_of(api, b[0], t, bd) || t != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 || bd.size() != 1 || bd[0] < 1)
+			return false;
+		count = static_cast<size_t>(bd[0]);
+		if (!scales(api, x[1], 1, fx) || !scales(api, w[1], count, fw) || !scales(api, b[1], count, fb) ||
+		    (fb.size() > 1 && !first_axis(api, db, 1)))
+			return false;
+		for (size_t i = 0; i < count; i++) {
+			const float unit = fx[0] * fw[fw.size() == 1 ? 0 : i], have_unit = fb[fb.size() == 1 ? 0 : i];
+
+			if (std::fabs(unit - have_unit) > unit * 1e-5f)
+				return false;
+		}
+		if (b[2]) {
+			const int32_t *z = static_cast<const int32_t *>(constants(api, b[2], count, t, have));
+
+			if (!z || t != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)
+				return false;
+			for (size_t i = 0; i < have; i++)
+				if (z[i])
+					return false;
+		}
+		bias = b[0];
+	}
+	if (x[2] && !constant(api, x[2]))
+		return false;
+	if (!read_conv(api, on, x[0], x[2], w[0], w[2], bias, x[1], w[1], q[1], q[2], r))
+		return false;
+	// the types ONNX Runtime's CPU provider makes a QLinearConv of
+	if (r.y_unsigned != r.x_unsigned || (!r.x_unsigned && r.w_unsigned))
+		return false;
+	r.nodes = { dx, dw };
+	if (db)
+		r.nodes.push_back(db);
+	r.nodes.push_back(on);
+	r.nodes.push_back(qn);
+	return true;
+}
+
+// as read_node(), for the three forms of a convolution
+bool read_node(const OrtApi *api, const OrtNode *on, ConvNode &r)
+{
+	std::vector<const OrtValueInfo *> in;
+
+	if (is_op(api, on, "Conv"))
+		return read_qdq(api, on, r);
+	r.nodes = { on };
+	if (is_op(api, on, "ConvInteger"))
+		return inputs_of(api, on, 4, in) &&
+		       read_conv(api, on, in[0], in[2], in[1], in[3], nullptr, nullptr, nullptr, nullptr, nullptr, r);
+	if (is_op(api, on, "QLinearConv")) {
+		const OrtValueInfo *y = nullptr;
+		ONNXTensorElementDataType t;
+		std::vector<int64_t> d;
+		size_t n = 0;
+
+		if (!inputs_of(api, on, 9, in) || !in[1] || !in[4] || !in[6] || (in[2] && !constant(api, in[2])) ||
+		    !ok(api, api->Node_GetNumOutputs(on, &n)) || n != 1 || !ok(api, api->Node_GetOutputs(on, &y, 1)) ||
+		    !y || !shape_of(api, y, t, d) || !int8_type(t, r.y_unsigned))
+			return false;
+		return read_conv(api, on, in[0], in[2], in[3], in[5], in[8], in[1], in[4], in[6], in[7], r);
+	}
+	return false;
+}
+
 bool graph_nodes(const OrtApi *api, const OrtGraph *g, std::vector<const OrtNode *> &nodes)
 {
 	size_t n = 0;
@@ -289,15 +719,23 @@ try {
 		return nullptr;
 	for (const OrtNode *on : nodes) {
 		OrtNodeFusionOptions fo = {};
+		std::vector<const OrtNode *> group = { on };
 		Node r;
+		ConvNode c;
 
-		if (!read_node(api, on, r))
+		if (read_node(api, on, r)) {
+			if (!ep->worth(r.n, r.k, r.rows))
+				continue;
+		} else if (read_node(api, on, c)) {
+			if (!ep->worth(c.s, c.oh, c.ow))
+				continue;
+			group = c.nodes;
+		} else {
 			continue;
-		if (!ep->worth(r.n, r.k, r.rows))
-			continue;
+		}
 		fo.ort_version_supported = ORT_API_VERSION;
 		fo.drop_constant_initializers = true;   // Compile copies the weights
-		if (OrtStatus *st = api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(info, &on, 1, &fo))
+		if (OrtStatus *st = api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(info, group.data(), group.size(), &fo))
 			return st;
 	}
 	return nullptr;
@@ -377,7 +815,7 @@ void product(Kernel *k, const uint8_t *a, uint8_t flip, size_t m, const gemm_zer
 
 OrtStatus *ORT_API_CALL k_compute(OrtNodeComputeInfo *, void *state, OrtKernelContext *ctx) noexcept
 try {
-	Kernel *k = static_cast<Kernel *>(state);
+	Kernel *k = static_cast<Kernel *>(static_cast<OrtNodeComputeInfo *>(state));
 	const OrtApi *api = k->ep->api;
 	const Node &r = k->node;
 	const OrtValue *av = nullptr;
@@ -445,22 +883,223 @@ try {
 		static_cast<int32_t *>(out));
 	return nullptr;
 } catch (...) {
-	return static_cast<Kernel *>(state)->ep->api->CreateStatus(ORT_EP_FAIL, "charsiu: out of memory");
+	return static_cast<Fused *>(static_cast<OrtNodeComputeInfo *>(state))->ep->api->CreateStatus(ORT_EP_FAIL, "charsiu: out of memory");
 }
 
 void ORT_API_CALL ep_release_infos(OrtEp *, OrtNodeComputeInfo **infos, size_t count) noexcept
 {
 	for (size_t i = 0; i < count; i++) {
-		Kernel *k = static_cast<Kernel *>(infos[i]);
+		Fused *k = static_cast<Fused *>(infos[i]);
 
-		if (k && k->mat) {
+		if (k) {
 			std::lock_guard<std::mutex> hold(g_npu.lock);
 
-			gemm_unpack(g_npu.dev, k->mat);
+			k->drop();
 		}
 		delete k;
 		infos[i] = nullptr;
 	}
+}
+
+// where the fused node has the input `name`; true at once if there is none
+bool input_at(const OrtApi *api, const OrtNode *fused, const std::string &name, size_t &at)
+{
+	std::vector<const OrtValueInfo *> in;
+	std::string s;
+
+	if (name.empty())
+		return true;
+	if (!inputs_of(api, fused, 0, in))
+		return false;
+	for (at = 0; at < in.size(); at++)
+		if (in[at] && name_of(api, in[at], s) && s == name)
+			return true;
+	return false;
+}
+
+// one fused graph: the convolution GetCapability named, alone or in its QDQ group
+bool build(Ep *ep, const std::vector<const OrtNode *> &nodes, const OrtNode *fused, ConvKernel *k)
+{
+	const OrtApi *api = ep->api;
+	const void *w, *b = nullptr;
+	bool found = false;
+
+	for (const OrtNode *on : nodes) {
+		ConvNode r;
+
+		if (read_node(api, on, r) && r.nodes.size() == nodes.size()) {
+			k->node = r;
+			found = true;
+			break;
+		}
+	}
+	const ConvNode &r = k->node;
+	const conv_shape &s = r.s;
+	if (!found || !input_at(api, fused, r.x, k->x_at) || !input_at(api, fused, r.zx, k->zx_at))
+		return false;
+	w = constant_data(api, r.w);
+	if (r.bias)
+		b = constant_data(api, r.bias);
+	if (!w || (r.bias && !b))
+		return false;
+
+	const size_t one = static_cast<size_t>(s.c) * s.kh * s.kw;
+	std::vector<int8_t> codes(one * s.n);
+
+	k->fixed.assign(s.n, 0);
+	k->per_zx.assign(s.n, 0);
+	for (unsigned o = 0; o < s.n; o++) {
+		int32_t sum = 0;
+
+		for (size_t i = 0; i < one; i++) {
+			codes[o * one + i] = view(w, o * one + i, r.w_unsigned);
+			sum += codes[o * one + i];
+		}
+		if (b)
+			k->fixed[o] = static_cast<uint32_t>(static_cast<const int32_t *>(b)[o]);
+		k->per_zx[o] = static_cast<uint32_t>(one) * static_cast<uint32_t>(r.zw[o]) - static_cast<uint32_t>(sum);
+		k->zw = k->zw || r.zw[o];
+	}
+	k->q.resize(codes.size());
+	conv_turn(&s, codes.data(), k->q.data());
+	{
+		std::lock_guard<std::mutex> hold(g_npu.lock);
+
+		k->mat = conv_pack(g_npu.dev, &s, codes.data());
+	}
+	if (!k->mat)
+		say(api, ep->log, ORT_LOGGING_LEVEL_WARNING,
+		    "the " + std::to_string(s.n) + " kernels of a convolution did not fit the NPU's memory; "
+		    "the CPU computes it");
+	return true;
+}
+
+// one image into y, on the NPU where that works; false: out of memory
+bool convolve(ConvKernel *k, const uint8_t *x, int8_t pad, const conv_cells &cells, const gemm_par &par, uint8_t *y)
+{
+	Ep *ep = k->ep;
+	const ConvNode &r = k->node;
+	const uint8_t flip = r.x_unsigned ? 0x80 : 0;
+	const size_t px = static_cast<size_t>(r.oh) * r.ow, count = px * r.s.n;
+	{
+		std::lock_guard<std::mutex> hold(g_npu.lock);
+
+		if (k->mat && (ep->opt.verify == 2 || (ep->opt.verify == 1 && !k->checked))) {
+			// the sums themselves: 8 bits would hide most of what can be wrong
+			std::vector<int32_t> got(count), ref(count);
+			conv_cells sums = cells;
+
+			sums.scale = nullptr;
+			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &sums, got.data(), &par)) {
+				if (conv_layer_cpu(&r.s, k->q.data(), x, flip, pad, &sums, ref.data(), &par))
+					return false;
+				g_stats[S_CHECKED]++;
+				k->checked = true;
+				if (std::memcmp(ref.data(), got.data(), count * sizeof(int32_t))) {
+					gemm_kill(g_npu.dev);
+					g_stats[S_WRONG]++;
+					say(ep->api, ep->log, ORT_LOGGING_LEVEL_ERROR,
+					    "the NPU gave a wrong result; it is off and the CPU's is used");
+				} else {
+					g_stats[S_NPU]++;
+				}
+				for (unsigned o = 0; o < r.s.n; o++)
+					if (cells.scale)
+						conv_requant(ref.data() + px * o, px, cells.scale[o], cells.zero,
+							     cells.is_signed, y + px * o);
+				if (!cells.scale)
+					std::memcpy(y, ref.data(), count * sizeof(int32_t));
+				return true;
+			}
+		} else if (k->mat && !conv_run(g_npu.dev, k->mat, x, flip, pad, &cells, y, &par)) {
+			g_stats[S_NPU]++;
+			return true;
+		}
+		g_stats[S_FALLBACK]++;
+	}
+	return !conv_layer_cpu(&r.s, k->q.data(), x, flip, pad, &cells, y, &par);
+}
+
+OrtStatus *ORT_API_CALL c_compute(OrtNodeComputeInfo *, void *state, OrtKernelContext *ctx) noexcept
+try {
+	ConvKernel *k = static_cast<ConvKernel *>(static_cast<OrtNodeComputeInfo *>(state));
+	const OrtApi *api = k->ep->api;
+	const ConvNode &r = k->node;
+	const conv_shape &s = r.s;
+	const OrtValue *xv = nullptr;
+	OrtTensorTypeAndShapeInfo *si = nullptr;
+	const void *x = nullptr;
+	int64_t d[4] = {};
+	size_t rank = 0;
+	int32_t zx = r.zx_const;
+	OrtValue *yv = nullptr;
+	void *y = nullptr;
+
+	if (OrtStatus *st = api->KernelContext_GetInput(ctx, k->x_at, &xv))
+		return st;
+	if (!xv)
+		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: a convolution without its input");
+	if (OrtStatus *st = api->GetTensorTypeAndShape(xv, &si))
+		return st;
+	std::unique_ptr<OrtTensorTypeAndShapeInfo, void (*)(OrtTensorTypeAndShapeInfo *)>
+		owned(si, api->ReleaseTensorTypeAndShapeInfo);
+	if (OrtStatus *st = api->GetDimensionsCount(si, &rank))
+		return st;
+	if (rank == 4)
+		if (OrtStatus *st = api->GetDimensions(si, d, rank))
+			return st;
+	if (rank != 4 || d[1] != s.c || d[2] != s.h || d[3] != s.w)
+		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: a convolution's input is not of the model's shape");
+	const size_t images = static_cast<size_t>(d[0]);
+	d[1] = s.n;
+	d[2] = r.oh;
+	d[3] = r.ow;
+	if (OrtStatus *st = api->KernelContext_GetOutput(ctx, 0, d, rank, &yv))
+		return st;
+	if (!images)
+		return nullptr;
+	if (OrtStatus *st = api->GetTensorData(xv, &x))
+		return st;
+	if (OrtStatus *st = api->GetTensorMutableData(yv, &y))
+		return st;
+	if (!r.zx.empty()) {
+		const OrtValue *zv = nullptr;
+		const void *p = nullptr;
+
+		if (OrtStatus *st = api->KernelContext_GetInput(ctx, k->zx_at, &zv))
+			return st;
+		if (!zv)
+			return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: a convolution without its zero point");
+		if (OrtStatus *st = api->GetTensorData(zv, &p))
+			return st;
+		zx = view(p, 0, r.x_unsigned);
+	}
+
+	// unsigned, so that it wraps where the CPU's sum would
+	std::vector<uint32_t> add(k->fixed);
+	for (unsigned o = 0; o < s.n; o++)
+		add[o] += static_cast<uint32_t>(zx) * k->per_zx[o];
+
+	conv_cells cells = {};
+	cells.add = add.data();
+	cells.zb = k->zw ? r.zw.data() : nullptr;
+	cells.scale = r.quantised ? r.scale.data() : nullptr;
+	cells.zero = r.zy;
+	cells.is_signed = !r.y_unsigned;
+
+	const Threads par(api, ctx);
+	const size_t in = static_cast<size_t>(s.c) * s.h * s.w;
+	const size_t out = static_cast<size_t>(s.n) * r.oh * r.ow * (r.quantised ? 1 : sizeof(int32_t));
+
+	// the borders read x's zero point
+	for (size_t i = 0; i < images; i++)
+		if (!convolve(k, static_cast<const uint8_t *>(x) + in * i, static_cast<int8_t>(zx), cells, par,
+			      static_cast<uint8_t *>(y) + out * i))
+			return api->CreateStatus(ORT_EP_FAIL, "charsiu: out of memory");
+	return nullptr;
+} catch (...) {
+	return static_cast<Fused *>(static_cast<OrtNodeComputeInfo *>(state))->ep->api->CreateStatus(
+		ORT_EP_FAIL, "charsiu: out of memory");
 }
 
 // one fused graph, which holds the one node GetCapability named
@@ -530,14 +1169,30 @@ OrtStatus *ORT_API_CALL ep_compile(OrtEp *self, const OrtGraph **graphs, const O
 
 	try {
 		for (; i < count; i++) {
-			std::unique_ptr<Kernel> k(new Kernel{});
+			std::vector<const OrtNode *> nodes;
+			std::unique_ptr<Fused> k;
+			bool built;
 
+			if (!graph_nodes(ep->api, graphs[i], nodes))
+				break;
+			if (nodes.size() == 1 && is_op(ep->api, nodes[0], "MatMulInteger")) {
+				Kernel *m = new Kernel{};
+
+				k.reset(m);
+				k->Compute = k_compute;
+				built = build(ep, graphs[i], fused[i], m);
+			} else {
+				ConvKernel *c = new ConvKernel{};
+
+				k.reset(c);
+				k->Compute = c_compute;
+				built = build(ep, nodes, fused[i], c);
+			}
 			k->ort_version_supported = ORT_API_VERSION;
 			k->CreateState = k_create;
-			k->Compute = k_compute;
 			k->ReleaseState = k_release;
 			k->ep = ep;
-			if (!build(ep, graphs[i], fused[i], k.get()))
+			if (!built)
 				break;
 			infos[i] = k.release();
 			g_stats[S_NODES]++;
@@ -547,7 +1202,7 @@ OrtStatus *ORT_API_CALL ep_compile(OrtEp *self, const OrtGraph **graphs, const O
 	if (i == count)
 		return nullptr;
 	ep_release_infos(self, infos, i);
-	return ep->api->CreateStatus(ORT_EP_FAIL, "charsiu: a MatMulInteger node could not be prepared");
+	return ep->api->CreateStatus(ORT_EP_FAIL, "charsiu: a node could not be prepared");
 }
 
 // ---- the factory ------------------------------------------------------------
@@ -649,6 +1304,7 @@ try {
 	std::unique_ptr<Ep> ep(new Ep{});
 	std::string verify = option(api, so, "verify", "first");
 	std::string weights = option(api, so, "min_weights", ""), macs = option(api, so, "min_macs", "");
+	std::string conv = option(api, so, "min_conv_macs", "");
 	uint64_t cores = 0;
 
 	*out = nullptr;
@@ -661,6 +1317,11 @@ try {
 	}
 	if (!weights.empty() && !number(weights, ep->opt.min_weights))
 		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_weights is a number");
+	if (!conv.empty()) {
+		if (!number(conv, ep->opt.min_conv_macs))
+			return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_conv_macs is a number");
+		ep->opt.conv_per_byte = 0;
+	}
 	if (verify != "off" && verify != "first" && verify != "always")
 		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: verify is off, first or always");
 	ep->opt.cores = static_cast<unsigned>(cores);

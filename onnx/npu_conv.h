@@ -8,8 +8,8 @@
  * with a 1x1 kernel, with the kernel, the strides and the borders put in. Those
  * fields and the order of the weights are Mesa's (src/gallium/drivers/rocket,
  * Copyright (c) 2024 Tomeu Vizoso, MIT, read at 6195f251d09), which runs
- * convolutions on this chip with its int8 output; with the int32 output they
- * have not run on a board yet: conv_test --board asks it.
+ * convolutions on this chip with its int8 output. With the int32 output, as
+ * here, every shape of convtest --board was exact on an RK3588 (2027-01-02).
  *
  * Nothing here talks to a device. One group, no depthwise kernels, no dilation.
  *
@@ -57,6 +57,9 @@ size_t conv_out_bytes(const struct conv_shape *s, unsigned cn);
 
 /* planes of bytes, each less 128 if flip is 0x80; channels [c0, c1), both multiples of 16 or the end */
 void conv_pack_in(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, unsigned c1, uint8_t *out);
+/* of that, the 16 channels from c0 on and the pixels [p0, p1) of the plane */
+void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, size_t p0, size_t p1,
+		     uint8_t *out);
 /* kernels [n0, n0 + cn) of w, each of c x kh x kw codes; zeros past s->n */
 void conv_pack_wt(const struct conv_shape *s, const int8_t *w, unsigned n0, unsigned cn, uint8_t *out);
 /* channel o of cn into a plane of int32, plus `add` to each */

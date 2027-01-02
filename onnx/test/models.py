@@ -8,8 +8,9 @@ prints per model: the multiply-adds by operator, the part in MatMulInteger
 nodes the provider can take (16 M multiply-adds and more), the part of the CPU
 time those nodes cost (on the machine this runs on, four threads), and how many
 of them it takes by default (4 Mi weights and more). Then the models marked
-"run" go through the provider on the simulated RK3588, with min_macs at 16 M,
-and every output must equal the CPU provider's bit for bit.
+"run" go through the provider on the simulated RK3588, with min_macs at 16 M and
+every convolution the NPU can do, and every output must equal the CPU
+provider's bit for bit.
 
 SPDX-License-Identifier: GPL-2.0-only
 """
@@ -35,8 +36,8 @@ MODELS = [
     ("SmolLM2-135M int4 prompt, 128 tokens", "HuggingFaceTB/SmolLM2-135M-Instruct", "12fd25f77366fa6b3b4b768ec3050bf629380bac", "model_q4.onnx", {"seq": 128}, False),
     ("whisper-tiny.en encoder, 30 s", "onnx-community/whisper-tiny.en", "794207fec2761281fe63a23a94b7e9f53a4efbc1", "encoder_model_int8.onnx", {}, True),
     ("whisper-tiny.en decoder, 4 tokens", "onnx-community/whisper-tiny.en", "794207fec2761281fe63a23a94b7e9f53a4efbc1", "decoder_model_int8.onnx", {"seq": 4}, False),
-    ("MobileNet V2 224", "onnx-community/mobilenet_v2_1.0_224", "c5903ea5f5bb219f02c85a778af0fedf14f502d8", "model_int8.onnx", {"size": 224}, False),
-    ("YOLOv10n 640", "onnx-community/yolov10n", "57657320425ee34056408a57ad9d29c4d4815bd8", "model_int8.onnx", {"size": 640}, False),
+    ("MobileNet V2 224", "onnx-community/mobilenet_v2_1.0_224", "c5903ea5f5bb219f02c85a778af0fedf14f502d8", "model_int8.onnx", {"size": 224}, True),
+    ("YOLOv10n 640", "onnx-community/yolov10n", "57657320425ee34056408a57ad9d29c4d4815bd8", "model_int8.onnx", {"size": 640}, True),
 ]
 
 
@@ -143,7 +144,7 @@ def main():
     for name, path, dims in lines:
         cpu = ort.InferenceSession(path, options(), providers=["CPUExecutionProvider"])
         so = options()
-        so.add_provider_for_devices(dev, {"verify": "always", "min_macs": str(MIN_MACS)})
+        so.add_provider_for_devices(dev, {"verify": "always", "min_macs": str(MIN_MACS), "min_conv_macs": "0"})
         npu = ort.InferenceSession(path, so)
         f = feeds(cpu, dims)
         same = all(np.array_equal(x, y) for x, y in zip(cpu.run(None, f), npu.run(None, f)))

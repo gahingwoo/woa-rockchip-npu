@@ -1,0 +1,521 @@
+/*
+ * conv_layer.c - see conv_layer.h
+ *
+ * A layer's kernels are shared out between the cores in groups of 32, each core
+ * with the whole image in a buffer of its own; conv_plan() cuts a core's share
+ * into tasks. The NPU's output has four channels of a pixel side by side;
+ * the CPU reads it a few thousand cells at a time, on the caller's threads, and
+ * writes the caller's planes from it in the same pass.
+ *
+ * Copyright (c) 2027 Ga Hing Woo <gahing@gahingwoo.com>
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include "conv_layer.h"
+#include "npu_dev.h"
+
+#define TASK_BYTES (CONV_WORDS * 8u)
+#define CHUNK      128u                 /* pixels of four channels in hand at once */
+#define ITEM_PX    (ITEM_CELLS / 4)     /* pixels of four channels one thread takes, at most */
+#define WINDOW_BYTES (128u << 10)       /* of the CPU's input, laid out for one item */
+
+struct conv_mat {
+	struct conv_shape s;
+	unsigned oh, ow;
+	unsigned c0[CORES], cn[CORES];  /* a core's kernels, multiples of 32 */
+	unsigned tasks[CORES];
+	struct conv_task *task[CORES];
+	struct charsiu_bo wt[CORES];
+};
+
+/* ---- the cells ------------------------------------------------------------ */
+
+void conv_requant_c(const int32_t *v, size_t count, float scale, int32_t zero, int is_signed, uint8_t *y)
+{
+	const float lo = (float)((is_signed ? -128 : 0) - zero), hi = (float)((is_signed ? 127 : 255) - zero);
+
+	for (size_t i = 0; i < count; i++) {
+		float f = (float)v[i] * scale;
+		union { float f; int32_t i; } u;
+
+		f = f < lo ? lo : f > hi ? hi : f;
+		/* at 1.5 * 2^23 a float's steps are whole: the sum rounds half to even */
+		u.f = f + 12582912.0f;
+		y[i] = (uint8_t)(u.i - 0x4b400000 + zero);
+	}
+}
+
+void conv_requant(const int32_t *v, size_t count, float scale, int32_t zero, int is_signed, uint8_t *y)
+{
+	size_t i = 0;
+
+#if defined(__aarch64__)
+	const int16x8_t z = vdupq_n_s16((int16_t)zero);
+
+	for (; i + 16 <= count; i += 16) {
+		int32x4_t n[4];
+		int16x8_t a, b;
+
+		for (unsigned k = 0; k < 4; k++)
+			n[k] = vcvtnq_s32_f32(vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(v + i + k * 4)), scale));
+		a = vqaddq_s16(vqmovn_high_s32(vqmovn_s32(n[0]), n[1]), z);
+		b = vqaddq_s16(vqmovn_high_s32(vqmovn_s32(n[2]), n[3]), z);
+		if (is_signed)
+			vst1q_s8((int8_t *)y + i, vqmovn_high_s16(vqmovn_s16(a), b));
+		else
+			vst1q_u8(y + i, vqmovun_high_s16(vqmovun_s16(a), b));
+	}
+#endif
+	conv_requant_c(v + i, count - i, scale, zero, is_signed, y + i);
+}
+
+/* what a layer's cells are made with */
+struct cells {
+	const struct conv_cells *x;
+	const int32_t *win;             /* the sum of a' over each output pixel's window; NULL: not needed */
+	unsigned n;
+	size_t px;                      /* pixels of an output plane */
+	void *y;
+};
+
+/*
+ * Pixels [p0, p1) of channels o .. o + 3. raw: the sums of channel o at pixel
+ * p0, then o + 1's, o + 2's, o + 3's, then the next pixel's.
+ */
+static void four(const struct cells *u, unsigned o, const int32_t *raw, size_t p0, size_t p1)
+{
+	const struct conv_cells *x = u->x;
+	unsigned have = MIN(u->n - o, 4u), l, j;
+
+	for (size_t p = p0; p < p1; p += CHUNK, raw += 4 * CHUNK) {
+		unsigned w = (unsigned)MIN(p1 - p, CHUNK);
+		int32_t v[4][CHUNK];
+
+		j = 0;
+#if defined(__aarch64__)
+		for (; j + 4 <= w; j += 4) {
+			int32x4x4_t q = vld4q_s32(raw + (size_t)j * 4);
+
+			for (l = 0; l < 4; l++)
+				vst1q_s32(v[l] + j, q.val[l]);
+		}
+#endif
+		for (; j < w; j++)
+			for (l = 0; l < 4; l++)
+				v[l][j] = raw[j * 4 + l];
+		for (l = 0; l < have; l++) {
+			uint32_t add = x->add[o + l], zb = x->zb ? (uint32_t)x->zb[o + l] : 0;
+			size_t at = u->px * (o + l) + p;
+
+			if (zb)
+				for (j = 0; j < w; j++)
+					v[l][j] = (int32_t)((uint32_t)v[l][j] + add - zb * (uint32_t)u->win[p + j]);
+			else
+				for (j = 0; j < w; j++)
+					v[l][j] = (int32_t)((uint32_t)v[l][j] + add);
+			if (x->scale)
+				conv_requant(v[l], w, x->scale[o + l], x->zero, x->is_signed, (uint8_t *)u->y + at);
+			else
+				memcpy((int32_t *)u->y + at, v[l], w * sizeof(int32_t));
+		}
+	}
+}
+
+/* for weights with a zero point: what each output pixel's window adds up to */
+static int32_t *windows(const struct conv_shape *s, unsigned oh, unsigned ow, const uint8_t *a, uint8_t flip, int8_t pad)
+{
+	size_t hp = s->h + s->pt + s->pb, wp = s->w + s->pl + s->pr;
+	int32_t *sum = malloc(hp * wp * sizeof(*sum)), *win = malloc((size_t)oh * ow * sizeof(*win));
+
+	if (!sum || !win) {
+		free(sum);
+		free(win);
+		return NULL;
+	}
+	/* the channels first, with the borders around them */
+	for (size_t i = 0; i < hp * wp; i++)
+		sum[i] = pad * (int32_t)s->c;
+	for (unsigned y = 0; y < s->h; y++)
+		memset(sum + (y + s->pt) * wp + s->pl, 0, s->w * sizeof(*sum));
+	for (unsigned c = 0; c < s->c; c++)
+		for (unsigned y = 0; y < s->h; y++) {
+			int32_t *d = sum + (y + s->pt) * wp + s->pl;
+
+			for (unsigned x = 0; x < s->w; x++)
+				d[x] += (int8_t)(a[x] ^ flip);
+			a += s->w;
+		}
+	for (unsigned y = 0; y < oh; y++)
+		for (unsigned x = 0; x < ow; x++) {
+			int32_t v = 0;
+
+			for (unsigned i = 0; i < s->kh; i++)
+				for (unsigned j = 0; j < s->kw; j++)
+					v += sum[((size_t)y * s->sy + i) * wp + (size_t)x * s->sx + j];
+			win[(size_t)y * ow + x] = v;
+		}
+	free(sum);
+	return win;
+}
+
+/* ---- on the NPU ------------------------------------------------------------ */
+
+struct conv_mat *conv_pack(struct gemm_dev *d, const struct conv_shape *s, const int8_t *w)
+{
+	struct conv_mat *t;
+	unsigned groups, i;
+
+	if (d->dead)
+		return NULL;
+	t = calloc(1, sizeof(*t));
+	if (!t)
+		return NULL;
+	t->s = *s;
+	if (!conv_ok(s, &t->oh, &t->ow))
+		goto fail;
+	groups = (s->n + 31) / 32;
+	for (i = 0; i < d->cores; i++) {
+		unsigned a = groups * i / d->cores, b = groups * (i + 1) / d->cores;
+
+		t->c0[i] = a * 32;
+		t->cn[i] = (b - a) * 32;
+		if (!t->cn[i])
+			continue;
+		t->tasks[i] = conv_plan(s, t->cn[i], NULL, 0);
+		t->task[i] = malloc(t->tasks[i] * sizeof(*t->task[i]));
+		if (!t->task[i] || conv_plan(s, t->cn[i], t->task[i], t->tasks[i]) != t->tasks[i])
+			goto fail;
+		if (gemm_bo_need(d->core[i].dev, &t->wt[i], conv_wt_bytes(s, t->cn[i]) + MARGIN) ||
+		    charsiu_bo_prep(d->core[i].dev, &t->wt[i], WAIT_NS))
+			goto fail;
+		memset(t->wt[i].map, 0, t->wt[i].size);
+		conv_pack_wt(s, w, t->c0[i], t->cn[i], t->wt[i].map);
+		if (charsiu_bo_fini(d->core[i].dev, &t->wt[i]))
+			goto fail;
+	}
+	return t;
+fail:
+	conv_unpack(d, t);
+	return NULL;
+}
+
+void conv_unpack(struct gemm_dev *d, struct conv_mat *t)
+{
+	if (!t)
+		return;
+	for (unsigned i = 0; i < d->cores; i++) {
+		gemm_bo_drop(d->core[i].dev, &t->wt[i]);
+		free(t->task[i]);
+	}
+	free(t);
+}
+
+/* an image under way */
+struct run {
+	struct gemm_dev *d;
+	const struct conv_mat *t;
+	const uint8_t *a;
+	uint8_t flip;
+	int8_t pad;
+	struct cells u;
+	size_t apx, astep, aparts;      /* the input: pixels, pixels an item, items sixteen channels */
+	size_t step, parts;             /* the output: the same of four channels */
+	unsigned fours;                 /* and groups of four an item */
+	int bad;                        /* atomic: a job or a buffer failed */
+};
+
+static void fail(struct run *r)
+{
+	__atomic_store_n(&r->bad, 1, __ATOMIC_RELAXED);
+}
+
+/* the item is core i's: *it is then its number there */
+static int whose(const struct run *r, size_t *it, size_t (*items)(const struct run *, unsigned))
+{
+	for (unsigned i = 0; i < r->d->cores; i++) {
+		size_t n = items(r, i);
+
+		if (*it < n)
+			return (int)i;
+		*it -= n;
+	}
+	return -1;
+}
+
+/* a core's streams, then its input */
+static size_t pack_items(const struct run *r, unsigned i)
+{
+	return r->t->cn[i] ? 1 + UP(r->t->s.c, 32u) / 16 * r->aparts : 0;
+}
+
+static void pack_item(void *v, size_t it)
+{
+	struct run *r = v;
+	const struct conv_mat *t = r->t;
+	int i = whose(r, &it, pack_items);
+	struct slot *sl;
+
+	if (i < 0)
+		return;
+	sl = &r->d->core[i].slot[0];
+	if (!it) {
+		memset(sl->reg.map, 0, (size_t)t->tasks[i] * TASK_BYTES);
+		sl->ntask = t->tasks[i];
+		for (unsigned k = 0; k < sl->ntask; k++) {
+			size_t at = (size_t)k * TASK_BYTES, words;
+
+			words = conv_emit(&t->s, &t->task[i][k], (uint32_t)sl->ib->dma_address,
+					  (uint32_t)t->wt[i].dma_address, (uint32_t)sl->ob->dma_address, r->pad,
+					  (uint64_t *)((uint8_t *)sl->reg.map + at), CONV_WORDS);
+			if (!words)
+				fail(r);
+			sl->task[k].regcmd = (uint32_t)(sl->reg.dma_address + at);
+			sl->task[k].regcmd_count = (uint32_t)words;
+		}
+	} else {
+		size_t p = (it - 1) % r->aparts * r->astep;
+
+		conv_pack_atoms(&t->s, r->a, r->flip, (unsigned)((it - 1) / r->aparts) * 16, p,
+				MIN(p + r->astep, r->apx), sl->ib->map);
+	}
+	gemm_drain();
+}
+
+static void start_core(void *v, size_t i)
+{
+	struct run *r = v;
+
+	if (r->t->cn[i] && gemm_start(&r->d->core[i], &r->d->core[i].slot[0], r->t->wt[i].handle))
+		fail(r);
+}
+
+static void wait_core(void *v, size_t i)
+{
+	struct run *r = v;
+	struct core *co = &r->d->core[i];
+
+	if (co->busy && charsiu_bo_prep(co->dev, co->slot[0].ob, WAIT_NS))
+		fail(r);
+	co->busy = 0;
+}
+
+/* a core's output: some groups of four channels, a part of their pixels */
+static size_t read_items(const struct run *r, unsigned i)
+{
+	unsigned n = r->t->c0[i] >= r->t->s.n ? 0 : MIN(r->t->cn[i], r->t->s.n - r->t->c0[i]);
+
+	return UP(UP(n, 4u) / 4, r->fours) / r->fours * r->parts;
+}
+
+static void read_item(void *v, size_t it)
+{
+	struct run *r = v;
+	const struct conv_mat *t = r->t;
+	int i = whose(r, &it, read_items);
+	const int32_t *raw;
+	size_t p;
+	unsigned o, end;
+
+	if (i < 0)
+		return;
+	raw = r->d->core[i].slot[0].ob->map;
+	p = it % r->parts * r->step;
+	o = (unsigned)(it / r->parts) * r->fours * 4;
+	end = MIN(o + r->fours * 4, MIN(t->cn[i], t->s.n - t->c0[i]));
+	for (; o < end; o += 4)
+		four(&r->u, t->c0[i] + o, raw + r->u.px * o + p * 4, p, MIN(p + r->step, r->u.px));
+}
+
+static size_t count(const struct run *r, size_t (*items)(const struct run *, unsigned))
+{
+	size_t n = 0;
+
+	for (unsigned i = 0; i < r->d->cores; i++)
+		n += items(r, i);
+	return n;
+}
+
+int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uint8_t flip, int8_t pad,
+	     const struct conv_cells *x, void *y, const struct gemm_par *par)
+{
+	const struct conv_shape *s = &t->s;
+	uint64_t now = gemm_now();
+	int32_t *win = NULL;
+	struct run r;
+
+	if (d->dead)
+		return -1;
+	if (x->zb) {
+		win = windows(s, t->oh, t->ow, a, flip, pad);
+		if (!win)
+			return -1;
+	}
+	memset(&r, 0, sizeof(r));
+	r.d = d;
+	r.t = t;
+	r.a = a;
+	r.flip = flip;
+	r.pad = pad;
+	r.u.x = x;
+	r.u.win = win;
+	r.u.n = s->n;
+	r.u.px = (size_t)t->oh * t->ow;
+	r.u.y = y;
+	r.apx = (size_t)s->h * s->w;
+	r.astep = ITEM_PX;
+	r.aparts = UP(r.apx, r.astep) / r.astep;
+	r.step = ITEM_PX;
+	r.parts = UP(r.u.px, r.step) / r.step;
+	r.fours = (unsigned)(ITEM_PX / MIN(r.u.px, ITEM_PX));
+	for (unsigned i = 0; i < d->cores; i++) {
+		struct slot *sl = &d->core[i].slot[0];
+
+		if (!t->cn[i])
+			continue;
+		sl->ib = gemm_bo_class(d->core[i].dev, sl->in, conv_in_bytes(s) + MARGIN);
+		sl->ob = gemm_bo_class(d->core[i].dev, sl->out, conv_out_bytes(s, t->cn[i]) + MARGIN);
+		if (!sl->ib || !sl->ob || gemm_task_need(d->core[i].dev, sl, t->tasks[i], TASK_BYTES)) {
+			free(win);
+			return -1;      /* no room: the NPU itself is well */
+		}
+	}
+	/* a few microseconds of work are not worth waking a thread for */
+	gemm_spread(conv_in_bytes(s) < 4 * ITEM_CELLS ? NULL : par, pack_item, &r, count(&r, pack_items));
+	gemm_lap(GEMM_PACK, &now);
+	if (!r.bad)
+		gemm_spread(par, start_core, &r, d->cores);
+	gemm_lap(GEMM_SUBMIT, &now);
+	/* every job that started is waited for, also after a failure */
+	gemm_spread(par, wait_core, &r, d->cores);
+	gemm_lap(GEMM_WAIT, &now);
+	if (r.bad) {
+		d->dead = 1;
+	} else {
+		gemm_spread(r.u.px * s->n < ITEM_CELLS ? NULL : par, read_item, &r, count(&r, read_items));
+		gemm_lap(GEMM_SUM, &now);
+	}
+	free(win);
+	return r.bad ? -1 : 0;
+}
+
+/* ---- on the CPU ------------------------------------------------------------ */
+
+/* as a matrix product: each output pixel's window is a row, each kernel a column */
+struct cpu_run {
+	const struct conv_shape *s;
+	const int8_t *q;
+	const uint8_t *a;
+	uint8_t flip;
+	int8_t pad;
+	struct cells u;
+	uint8_t *img;                   /* the image with its borders, h x w x c, int8 codes */
+	size_t line;                    /* bytes of its rows */
+	unsigned k, ow, rows;
+	int bad;                        /* atomic: out of memory */
+};
+
+void conv_turn(const struct conv_shape *s, const int8_t *w, int8_t *q)
+{
+	size_t px = (size_t)s->kh * s->kw;
+
+	for (unsigned o = 0; o < s->n; o++)
+		for (unsigned i = 0; i < s->c; i++)
+			for (size_t j = 0; j < px; j++)
+				q[(o * px + j) * s->c + i] = *w++;
+}
+
+static void image_row(void *v, size_t y)
+{
+	const struct cpu_run *r = v;
+	const struct conv_shape *s = r->s;
+	uint8_t *d = r->img + y * r->line;
+
+	memset(d, (uint8_t)r->pad, r->line);
+	if (y < s->pt || y >= (size_t)s->pt + s->h)
+		return;
+	d += (size_t)s->pl * s->c;
+	for (unsigned c = 0; c < s->c; c++) {
+		const uint8_t *p = r->a + ((size_t)c * s->h + (y - s->pt)) * s->w;
+
+		for (unsigned x = 0; x < s->w; x++)
+			d[(size_t)x * s->c + c] = p[x] ^ r->flip;
+	}
+}
+
+static void cpu_item(void *v, size_t it)
+{
+	struct cpu_run *r = v;
+	const struct conv_shape *s = r->s;
+	size_t p0 = it * r->rows, run = (size_t)s->kw * s->c;
+	unsigned m = (unsigned)MIN(r->u.px - p0, r->rows), n = s->n, o, l, i;
+	uint8_t *rows = malloc((size_t)m * r->k);
+	int32_t *c = malloc((size_t)m * (n + 4) * sizeof(*c)), *t;
+
+	if (!rows || !c) {
+		__atomic_store_n(&r->bad, 1, __ATOMIC_RELAXED);
+		goto out;
+	}
+	t = c + (size_t)m * n;
+	for (i = 0; i < m; i++) {
+		size_t y = (p0 + i) / r->ow * s->sy, x = (p0 + i) % r->ow * s->sx;
+
+		for (unsigned j = 0; j < s->kh; j++)
+			memcpy(rows + (size_t)i * r->k + j * run, r->img + (y + j) * r->line + x * s->c, run);
+	}
+	gemm_cpu(r->q, n, r->k, rows, 0, m, NULL, c, NULL);
+	for (o = 0; o < n; o += 4) {
+		for (i = 0; i < m; i++)
+			for (l = 0; l < 4; l++)
+				t[i * 4 + l] = o + l < n ? c[(size_t)i * n + o + l] : 0;
+		four(&r->u, o, t, p0, p0 + m);
+	}
+out:
+	free(rows);
+	free(c);
+}
+
+int conv_layer_cpu(const struct conv_shape *s, const int8_t *q, const uint8_t *a, uint8_t flip, int8_t pad,
+		   const struct conv_cells *x, void *y, const struct gemm_par *par)
+{
+	size_t hp = (size_t)s->h + s->pt + s->pb;
+	unsigned oh, ow;
+	int32_t *win = NULL;
+	struct cpu_run r;
+
+	if (!conv_ok(s, &oh, &ow))
+		return -1;
+	memset(&r, 0, sizeof(r));
+	r.s = s;
+	r.q = q;
+	r.a = a;
+	r.flip = flip;
+	r.pad = pad;
+	r.ow = ow;
+	r.k = s->c * s->kh * s->kw;
+	r.rows = MIN(WINDOW_BYTES / r.k + 1, 128u);
+	r.line = ((size_t)s->w + s->pl + s->pr) * s->c;
+	r.img = malloc(hp * r.line);
+	if (x->zb)
+		win = windows(s, oh, ow, a, flip, pad);
+	r.u.x = x;
+	r.u.win = win;
+	r.u.n = s->n;
+	r.u.px = (size_t)oh * ow;
+	r.u.y = y;
+	if (!r.img || (x->zb && !win)) {
+		r.bad = 1;
+	} else {
+		gemm_spread(par, image_row, &r, hp);
+		gemm_spread(par, cpu_item, &r, UP(r.u.px, r.rows) / r.rows);
+	}
+	free(win);
+	free(r.img);
+	return r.bad ? -1 : 0;
+}

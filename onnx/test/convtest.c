@@ -5,6 +5,8 @@
  *                      for the matrix product, word for word; every other
  *                      stream is read back by a simulator that takes sizes,
  *                      strides and addresses from the registers alone
+ *                      (conv_sim.h); and conv_layer.c's rounding to 8 bits
+ *                      is that of its plain C
  *   convtest --board   on an RK3588: the same shapes on the NPU, every output
  *                      compared. Stops at the first job that does not end
  *   convtest --bench   on an RK3588: milliseconds of whole layers, the NPU with
@@ -24,19 +26,13 @@
 
 #include "charsiu.h"
 #include "charsiu_rk3588.h"
-#include "npu_conv.h"
+#include "conv_layer.h"
+#include "conv_sim.h"
 
 #define UP(v, a)  (((v) + (a) - 1) / (a) * (a))
 #define TASKS     256u
 #define MARGIN    32768u
 #define WAIT_NS   2000000000ll
-
-#if defined(_WIN32) && !defined(RKNPU_FAKE_SIM)
-/* the device layer's note about a crash, which the provider does without too (npu_gemm.c) */
-void charsiu_port_crash_handler_install(void)
-{
-}
-#endif
 
 static uint32_t seed = 1;
 
@@ -63,70 +59,6 @@ static const char *name(const struct conv_shape *s)
 	snprintf(b, sizeof(b), "%ux%ux%u, %u kernels %ux%u, stride %u %u, borders %u %u %u %u", s->c, s->h, s->w, s->n,
 		 s->kh, s->kw, s->sy, s->sx, s->pt, s->pl, s->pb, s->pr);
 	return b;
-}
-
-/* ---- the simulator -------------------------------------------------------- */
-
-static uint32_t reg(const uint64_t *w, size_t n, unsigned r)
-{
-	while (n--)
-		if ((w[n] & 0xffff) == r && w[n] >> 48)
-			return (uint32_t)(w[n] >> 16);
-	fprintf(stderr, "register %04x is not written\n", r);
-	exit(1);
-}
-
-/* mem: what lies at address 0 */
-static const char *sim(const uint64_t *w, size_t n, uint8_t *mem, size_t size)
-{
-	uint32_t s0 = reg(w, n, 0x1020), s1 = reg(w, n, 0x1024), ws = reg(w, n, 0x1038), st = reg(w, n, 0x1014);
-	uint32_t pc = reg(w, n, 0x1068), con0 = reg(w, n, 0x1040), d0 = reg(w, n, 0x3014);
-	uint32_t in = reg(w, n, 0x1070), wt = reg(w, n, 0x1110), out = reg(w, n, 0x4020);
-	unsigned iw = s0 >> 16, ih = s0 & 0xffff, c = s1 & 0xffff, kw = ws >> 24, kh = ws >> 16 & 31, nk = ws & 0x3fff;
-	unsigned sx = st & 7, sy = st >> 3 & 7, pl = pc >> 4 & 15, pt = pc & 15, ow = (d0 & 0xffff) + 1, oh = (d0 >> 16) + 1;
-	int32_t con2 = (int32_t)(reg(w, n, 0x1080) << 4) >> 4;
-	size_t line = (size_t)reg(w, n, 0x107c) * 4, surf = (size_t)(con2 + (int32_t)reg(w, n, 0x107c)) * 16;
-	size_t dsurf = (size_t)(reg(w, n, 0x4024) >> 4) * 16, drow = (size_t)ow * 16;
-	int8_t pad = (int8_t)reg(w, n, 0x1184);
-
-	if ((s1 >> 16) + 1 != c || c % 32 || nk % 32)
-		return "channels or kernels are not in groups of 32";
-	if (reg(w, n, 0x1034) != kw * kh * c || reg(w, n, 0x1030) != kw * kh * c * nk)
-		return "the sizes of the weights do not agree";
-	if (reg(w, n, 0x1028) != ow || reg(w, n, 0x102c) != ow * oh || reg(w, n, 0x4030) != ow - 1 ||
-	    reg(w, n, 0x4034) != oh - 1 || reg(w, n, 0x405c) != d0 || reg(w, n, 0x500c) != ow - 1 || reg(w, n, 0x5010) != oh - 1)
-		return "the sizes of the output do not agree";
-	if (reg(w, n, 0x3018) != nk - 1 || reg(w, n, 0x403c) != ((nk - 1) << 16 | (nk - 1)) || reg(w, n, 0x4058) != nk - 1)
-		return "the channels of the output do not agree";
-	if ((con0 & 15) + (con0 >> 4 & 15) != 12 || (size_t)iw * ih * c + 32768 > (size_t)(con0 & 15) * 32768 ||
-	    (size_t)kw * kh * c * nk > (size_t)((con0 >> 4 & 15) - 1) * 32768)
-		return "the NPU's buffer does not hold it";
-	if (line != (size_t)iw * 16 || (reg(w, n, 0x40c0) >> 4) * 2 != dsurf)
-		return "a stride is wrong";
-	if ((oh - 1) * sy + kh > ih + pt + 15 || (ow - 1) * sx + kw > iw + pl + 15)
-		return "the output is larger than the input gives";
-	if ((size_t)in + surf * (c / 16 - 1) + line * ih > size || (size_t)wt + (size_t)kw * kh * c * nk > size ||
-	    (size_t)out + dsurf * (nk / 4 - 1) + drow * oh > size)
-		return "it leaves its buffers";
-	for (unsigned o = 0; o < nk; o++)
-		for (unsigned y = 0; y < oh; y++)
-			for (unsigned x = 0; x < ow; x++) {
-				int32_t v = 0;
-
-				for (unsigned i = 0; i < c; i++)
-					for (unsigned a = 0; a < kh; a++)
-						for (unsigned b = 0; b < kw; b++) {
-							long r = (long)(y * sy + a) - (long)pt, q = (long)(x * sx + b) - (long)pl;
-							size_t at = (((size_t)(o / 32 * (c / 32) + i / 32) * kh + a) * kw + b) * 1024 +
-								    o % 32 * 32 + i % 32;
-							int8_t p = r < 0 || q < 0 || r >= (long)ih || q >= (long)iw ? pad
-								: (int8_t)mem[in + surf * (i / 16) + line * (size_t)r + (size_t)q * 16 + i % 16];
-
-							v += p * (int8_t)mem[wt + at];
-						}
-				memcpy(mem + out + dsurf * (o / 4) + drow * y + x * 16 + o % 4 * 4, &v, 4);
-			}
-	return NULL;
 }
 
 /* ---- one shape ------------------------------------------------------------ */
@@ -192,7 +124,15 @@ static int desk(const struct conv_shape *s, uint8_t flip, int8_t pad)
 	conv_pack_wt(s, kernels, 0, cn, mem + wt);
 	for (unsigned i = 0; i < n; i++) {
 		size_t words = conv_emit(s, &t[i], (uint32_t)in, (uint32_t)wt, (uint32_t)out, pad, w, CONV_WORDS);
-		const char *why = words ? sim(w, words, mem, size) : "no stream";
+		const char *why = "no stream";
+		struct conv_sim c;
+
+		if (words && conv_sim_read(w, words, &c, &why)) {
+			if (c.in + c.in_len > size || c.wt + c.wt_len > size || c.out + c.out_len > size)
+				why = "it leaves its buffers";
+			else
+				why = conv_sim_run(&c, mem + c.in, mem + c.wt, mem + c.out) ? NULL : "out of memory";
+		}
 
 		if (why)
 			return printf("FAIL  %s, task %u of %u: %s\n", name(s), i, n, why), free(mem), 0;
@@ -201,6 +141,37 @@ static int desk(const struct conv_shape *s, uint8_t flip, int8_t pad)
 	printf("%s  %s: %u tasks\n", ok ? "ok  " : "FAIL", name(s), n);
 	free(mem);
 	return ok;
+}
+
+/* the rounding to 8 bits: random cells, halves, and the ends of int32 */
+static int requant(void)
+{
+	enum { N = 4096 + 7 };
+	static const float scales[] = { 0.5f, 0.25f, 0.0123f, 1.0f, 3.7e-5f, 1e-9f, 7.0f, 1e30f };
+	static int32_t v[N];
+	static uint8_t a[N], b[N];
+	unsigned bad = 0;
+
+	for (unsigned i = 0; i < 8 * 2 * 3; i++) {
+		int sign = i / 8 % 2;
+		int32_t zero = (i / 16 == 0 ? 0 : i / 16 == 1 ? 255 : 100) - (sign ? 128 : 0);
+
+		for (unsigned j = 0; j < N; j++)
+			v[j] = j % 3 == 0 ? (int32_t)rnd() : j % 3 == 1 ? (int32_t)(rnd() % 2048) - 1024 : (int32_t)rnd() >> 12;
+		v[0] = INT32_MIN;
+		v[1] = INT32_MAX;
+		v[2] = 0;
+		conv_requant(v, N, scales[i % 8], zero, sign, a);
+		conv_requant_c(v, N, scales[i % 8], zero, sign, b);
+		bad += memcmp(a, b, N) != 0;
+	}
+	/* half to even */
+	for (int32_t j = 0; j < 16; j++)
+		v[j] = j - 8;
+	conv_requant_c(v, 16, 0.5f, 0, 1, a);
+	bad += memcmp(a, (const int8_t[16]){ -4, -4, -3, -2, -2, -2, -1, 0, 0, 0, 1, 2, 2, 2, 3, 4 }, 16) != 0;
+	printf("%s  rounding to 8 bits: %u wrong\n", bad ? "FAIL" : "ok  ", bad);
+	return !bad;
 }
 
 /* a 1x1 kernel is a matrix product: charsiu's words */
@@ -363,6 +334,9 @@ static const struct conv_shape shapes[] = {
 	{ 3, 32, 32, 16, 3, 3, 2, 2, 1, 1, 1, 1 },
 	{ 1, 28, 28, 6, 5, 5, 1, 1, 2, 2, 2, 2 },
 	{ 24, 7, 7, 40, 3, 3, 1, 2, 1, 1, 1, 1 },
+	{ 32, 300, 4, 32, 3, 3, 1, 1, 1, 1, 1, 1 },
+	{ 32, 3, 700, 32, 3, 3, 1, 1, 1, 1, 1, 1 },
+	{ 96, 1, 33, 64, 1, 9, 1, 1, 0, 4, 0, 4 },
 	{ 64, 40, 40, 64, 3, 3, 1, 1, 1, 1, 1, 1 },
 	{ 64, 80, 80, 64, 3, 3, 1, 1, 1, 1, 1, 1 },
 	{ 128, 28, 28, 256, 3, 3, 2, 2, 1, 1, 1, 1 },
@@ -378,6 +352,7 @@ int main(int argc, char **argv)
 	unsigned bad = 0, i, c;
 
 	if (!on && !bench) {
+		bad += !requant();
 		bad += !as_charsiu(1, 4, 32, 32) + !as_charsiu(1, 128, 1024, 64) + !as_charsiu(8, 2, 64, 96) + !as_charsiu(16, 16, 256, 128);
 		for (i = 0; i < COUNT(shapes); i++)
 			bad += !desk(&shapes[i], i % 2 ? 0x80 : 0, (int8_t)(i % 3 ? (int)(i * 37) - 100 : 0));

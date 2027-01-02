@@ -26,7 +26,8 @@ INC     := -I. -I$(ORT) -I$(CHARSIU)/include -I$(CHARSIU)/third_party -I$(TOP)/i
 CFLAGS_C   := -O2 -std=c11 -ffp-contract=off -Wall -Wextra
 CFLAGS_CXX := -O2 -std=c++17 -Wall -Wextra
 
-COMMON  := npu_gemm.c $(CHARSIU)/src/job_rk3588.c $(PORT)/device_rknpu.c
+COMMON  := npu_gemm.c conv_layer.c npu_conv.c $(CHARSIU)/src/job_rk3588.c $(PORT)/device_rknpu.c
+HEADERS := npu_gemm.h npu_dev.h npu_conv.h conv_layer.h test/conv_sim.h
 FAKE    := $(CHARSIU)/src/npu3588_sim.c $(PORT)/test/xport_fake.c
 WINDEV  := $(PORT)/xport_win.c $(PORT)/xport_d3dkmt.c $(PORT)/compat/compat_win.c
 
@@ -44,11 +45,11 @@ WDEFS   := -I$(PORT)/compat -DCHARSIU_COMPAT_DLL $(INC) -DCHARSIU_BUILD=\"rknpu_
            -Wno-void-pointer-to-int-cast -Wno-int-to-void-pointer-cast -Wno-unused-function
 WLIBS   := -static -lpthread -lpowrprof -lsynchronization -lws2_32
 
-$(B)/win/obj/%.o: %.c npu_gemm.h | $(B)/win/obj
+$(B)/win/obj/%.o: %.c $(HEADERS) | $(B)/win/obj
 	$(WBIN)clang $(CFLAGS_C) $(WDEFS) -c -o $@ $<
-$(B)/win/fobj/%.o: %.c npu_gemm.h | $(B)/win/fobj
+$(B)/win/fobj/%.o: %.c $(HEADERS) | $(B)/win/fobj
 	$(WBIN)clang $(CFLAGS_C) $(WDEFS) -DRKNPU_FAKE_SIM -c -o $@ $<
-$(B)/win/obj/rknpu_ep.o: rknpu_ep.cpp npu_gemm.h | $(B)/win/obj
+$(B)/win/obj/rknpu_ep.o: rknpu_ep.cpp $(HEADERS) | $(B)/win/obj
 	$(WBIN)clang++ $(CFLAGS_CXX) -Wno-ignored-attributes -I. -I$(ORT) -c -o $@ $<
 
 $(B)/win/rknpu_ep.dll: $(B)/win/obj/rknpu_ep.o $(call objs,win/obj,$(COMMON) $(WINDEV))
@@ -57,8 +58,7 @@ $(B)/win/rknpu_ep_fake.dll: $(B)/win/obj/rknpu_ep.o $(call objs,win/fobj,$(COMMO
 	$(WBIN)clang++ -shared -o $@ $^ $(WLIBS)
 
 # the convolution alone, for a board: convtest.exe --board, --bench
-$(B)/win/obj/npu_conv.o $(B)/win/obj/convtest.o: npu_conv.h
-$(B)/win/convtest.exe: $(call objs,win/obj,test/convtest.c npu_conv.c $(CHARSIU)/src/job_rk3588.c $(PORT)/device_rknpu.c $(WINDEV))
+$(B)/win/convtest.exe: $(call objs,win/obj,test/convtest.c $(COMMON) $(WINDEV))
 	$(WBIN)clang -o $@ $^ $(WLIBS)
 
 win: $(B)/win/rknpu_ep.dll $(B)/win/rknpu_ep_fake.dll $(B)/win/convtest.exe
@@ -67,9 +67,9 @@ win: $(B)/win/rknpu_ep.dll $(B)/win/rknpu_ep_fake.dll $(B)/win/convtest.exe
 
 HDEFS   := $(INC) -DCHARSIU_BUILD=\"host-fake\" -DRKNPU_FAKE_SIM -fPIC -fvisibility=hidden
 
-$(B)/host/obj/%.o: %.c npu_gemm.h | $(B)/host/obj
+$(B)/host/obj/%.o: %.c $(HEADERS) | $(B)/host/obj
 	$(CC) $(CFLAGS_C) $(HDEFS) -c -o $@ $<
-$(B)/host/obj/rknpu_ep.o: rknpu_ep.cpp npu_gemm.h | $(B)/host/obj
+$(B)/host/obj/rknpu_ep.o: rknpu_ep.cpp $(HEADERS) | $(B)/host/obj
 	$(CXX) $(CFLAGS_CXX) -fPIC -fvisibility=hidden -I. -I$(ORT) -c -o $@ $<
 
 $(B)/host/librknpu_ep_fake.so: $(B)/host/obj/rknpu_ep.o $(call objs,host/obj,$(COMMON) $(FAKE))
@@ -77,8 +77,7 @@ $(B)/host/librknpu_ep_fake.so: $(B)/host/obj/rknpu_ep.o $(call objs,host/obj,$(C
 $(B)/host/gemmtest: $(call objs,host/obj,test/gemmtest.c $(COMMON) $(FAKE))
 	$(CC) -o $@ $^ -lm -lpthread
 
-$(B)/host/obj/npu_conv.o $(B)/host/obj/convtest.o: npu_conv.h
-$(B)/host/convtest: $(call objs,host/obj,test/convtest.c npu_conv.c $(CHARSIU)/src/job_rk3588.c $(PORT)/device_rknpu.c $(FAKE))
+$(B)/host/convtest: $(call objs,host/obj,test/convtest.c $(COMMON) $(FAKE))
 	$(CC) -o $@ $^ -lm -lpthread
 
 host: $(B)/host/librknpu_ep_fake.so $(B)/host/gemmtest $(B)/host/convtest

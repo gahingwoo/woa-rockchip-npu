@@ -95,6 +95,7 @@
 #ifdef RKNPU_FAKE_SIM
 #include "charsiu_npu3588.h"
 #include "simmmu.h"
+#include "../../onnx/test/conv_sim.h"
 #endif
 
 #ifdef _WIN32
@@ -510,15 +511,77 @@ static void *sim_at(void *ctx, uint32_t addr, size_t len, int write)
 	return p;
 }
 
+/*
+ * A convolution (onnx/npu_conv.c) that charsiu's simulator does not know: a
+ * kernel, strides or borders, or an int32 output of some of the image's rows.
+ * The last has an output surface larger than its rows, and says so in both
+ * registers; a stream that says it in one is domtest's, and not a convolution.
+ */
+static int is_conv(const uint64_t *w, unsigned n)
+{
+	unsigned size = sim_reg(w, n, 0x1020), surf = sim_reg(w, n, 0x4024) >> 4;
+
+	return sim_reg(w, n, 0x1038) >> 16 != 0x0101 || sim_reg(w, n, 0x1014) != (1 << 3 | 1) ||
+	       (sim_reg(w, n, 0x1068) & 0xffff) ||
+	       (sim_reg(w, n, 0x4010) == 4u << 29 && surf != (size >> 16) * (size & 0xffff) &&
+		sim_reg(w, n, 0x40c0) >> 4 == surf * 8);
+}
+
+/* as sim_task() */
+static int sim_conv(struct sim_mmu *u, const uint64_t *words, unsigned n, const char **why)
+{
+	struct conv_sim c;
+	unsigned char *in, *wt, *out;
+	unsigned g, y;
+	int ret = -1;
+
+	if (!conv_sim_read(words, n, &c, why))
+		return -1;
+	in = calloc(1, c.in_len);
+	wt = malloc(c.wt_len);
+	out = malloc(c.out_len);
+	if (!in || !wt || !out) {
+		*why = "out of memory";
+		goto out;
+	}
+	ret = 1;
+	for (g = 0; g < c.c / 16; g++)
+		if (sim_mmu_copy(u, 0, c.in + (uint32_t)(g * c.surf), in + g * c.surf, c.line * c.ih, 0))
+			goto out;
+	if (sim_mmu_copy(u, u->ninst - 1, c.wt, wt, c.wt_len, 0))
+		goto out;
+	if (!conv_sim_run(&c, in, wt, out)) {
+		*why = "out of memory";
+		ret = -1;
+		goto out;
+	}
+	for (g = 0; g < c.nk / 4; g++)
+		for (y = 0; y < c.oh; y++) {
+			size_t at = g * c.dsurf + y * c.drow;
+
+			if (sim_mmu_copy(u, u->ninst - 1, c.out + (uint32_t)at, out + at, c.drow, 1))
+				goto out;
+		}
+	ret = 0;
+out:
+	free(in);
+	free(wt);
+	free(out);
+	return ret;
+}
+
 /* 0 done; 1 a page fault; -1 not a program the simulator knows (*why) */
 static int sim_task(struct sim_mmu *u, const uint64_t *stream, unsigned n, const char **why)
 {
-	uint64_t *words = malloc(n * sizeof(*words));
+	uint64_t *words;
 	struct sim_run r;
 	size_t surf, step, at;
 	uint32_t con1, con2;
 	int ret;
 
+	if (is_conv(stream, n))
+		return sim_conv(u, stream, n, why);
+	words = malloc(n * sizeof(*words));
 	if (!words)
 		return -1;
 	memcpy(words, stream, n * sizeof(*words));

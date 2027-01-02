@@ -7,11 +7,21 @@
 
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "npu_conv.h"
 
 #define BANKS    12u                    /* of the NPU's buffer, 32 KiB each */
 #define BANK     32768u
 #define ATOM     16u                    /* bytes of a pixel's channels that lie together */
+/*
+ * Input rows of a task. The registers hold more, but a matrix product of more
+ * than 128 rows came out wrong on the board (NPU3588_MMAX, charsiu_npu3588.h),
+ * and no convolution with more has run there.
+ */
+#define ROWS     128u
 #define UP(v, a) (((v) + (a) - 1) / (a) * (a))
 #define DIV(v, a) (((v) + (a) - 1) / (a))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -72,7 +82,7 @@ static int fits(const struct conv_shape *s, unsigned rows, unsigned n)
 {
 	unsigned wb = wt_banks(s, n);
 
-	return rows + 1 <= 0x3ff && wb + 1 < BANKS && in_banks(s, rows) <= BANKS - wb;
+	return rows <= ROWS && wb + 1 < BANKS && in_banks(s, rows) <= BANKS - wb;
 }
 
 /* the most input rows any cut of `y` output rows reads */
@@ -131,24 +141,55 @@ size_t conv_out_bytes(const struct conv_shape *s, unsigned cn)
 	return (size_t)ow_of(s) * oh_of(s) * cn * 4;
 }
 
+#if defined(__aarch64__)
+/* 16 bytes of each of 16 planes: pixel by pixel */
+static void turn16(uint8x16_t v[16])
+{
+	uint8x16_t t[16];
+
+	/* four times: row i and row i + 8, one byte of each after the other */
+	for (unsigned k = 0; k < 4; k++) {
+		for (unsigned i = 0; i < 8; i++) {
+			t[i * 2] = vzip1q_u8(v[i], v[i + 8]);
+			t[i * 2 + 1] = vzip2q_u8(v[i], v[i + 8]);
+		}
+		memcpy(v, t, sizeof(t));
+	}
+}
+#endif
+
+void conv_pack_atoms(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, size_t p0, size_t p1,
+		     uint8_t *out)
+{
+	size_t px = (size_t)s->w * s->h, j = p0;
+	unsigned have = c0 >= s->c ? 0 : MIN(s->c - c0, ATOM);
+	uint8_t *d = out + px * c0;
+
+	if (!have) {
+		memset(d + p0 * ATOM, 0, (p1 - p0) * ATOM);
+		return;
+	}
+	a += px * c0;
+#if defined(__aarch64__)
+	for (; j + 16 <= p1; j += 16) {
+		uint8x16_t v[16];
+
+		for (unsigned i = 0; i < ATOM; i++)
+			v[i] = i < have ? veorq_u8(vld1q_u8(a + px * i + j), vdupq_n_u8(flip)) : vdupq_n_u8(0);
+		turn16(v);
+		for (unsigned i = 0; i < 16; i++)
+			vst1q_u8(d + (j + i) * ATOM, v[i]);
+	}
+#endif
+	for (; j < p1; j++)
+		for (unsigned i = 0; i < ATOM; i++)
+			d[j * ATOM + i] = i < have ? a[px * i + j] ^ flip : 0;
+}
+
 void conv_pack_in(const struct conv_shape *s, const uint8_t *a, uint8_t flip, unsigned c0, unsigned c1, uint8_t *out)
 {
-	size_t px = (size_t)s->w * s->h;
-
-	for (unsigned u = c0; u < c1; u += ATOM) {
-		uint8_t *d = out + px * u;
-
-		for (unsigned i = 0; i < ATOM; i++) {
-			const uint8_t *p = a + px * (u + i);
-
-			if (u + i >= s->c)
-				for (size_t j = 0; j < px; j++)
-					d[j * ATOM + i] = 0;
-			else
-				for (size_t j = 0; j < px; j++)
-					d[j * ATOM + i] = p[j] ^ flip;
-		}
-	}
+	for (unsigned u = c0; u < c1; u += ATOM)
+		conv_pack_atoms(s, a, flip, u, 0, (size_t)s->w * s->h, out);
 }
 
 /* rkt_fill_weights, loop for loop: 32 kernels, 32 channels, the kernel's rows, its columns */
