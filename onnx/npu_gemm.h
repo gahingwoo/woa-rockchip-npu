@@ -68,6 +68,15 @@ int gemm_run(struct gemm_dev *d, const struct gemm_mat *t, const uint8_t *a, uin
 /* turn the device off (a result was wrong); gemm_run then returns -1 */
 void gemm_kill(struct gemm_dev *d);
 
+/*
+ * The CPU's loops: with SDOT where the CPU has it, else with other NEON
+ * instructions, else plain C. gemm_cpu_kind() says which; gemm_cpu_only, for
+ * tests, makes it a slower one. All give the same numbers.
+ */
+enum { GEMM_CPU_PLAIN = 1, GEMM_CPU_NEON, GEMM_CPU_DOT };
+extern int gemm_cpu_only;
+int gemm_cpu_kind(void);
+
 /* the same on the CPU: the reference and the fallback */
 void gemm_cpu(const int8_t *q, unsigned n, unsigned k, const uint8_t *a, uint8_t flip, size_t m,
 	      const struct gemm_zero *z, int32_t *c, const struct gemm_par *par);

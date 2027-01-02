@@ -83,13 +83,15 @@ struct Options {
 	uint64_t min_weights = 4u << 20;
 	uint64_t min_macs = 0;
 	/*
-	 * Which convolutions. Ten were measured through this provider on the same
-	 * board (2027-01-02; docs/dev/onnx.md has them). The NPU won three, by 1.6
-	 * to 2 times: 59.0 M multiply-adds and more, 96 and more for each byte the
-	 * CPU packs or reads. It did not win with 57.8 M, nor with 37 a byte.
+	 * Which convolutions: measured through this provider on the same board
+	 * (2027-01-02; docs/dev/onnx.md has the numbers). Without the check of
+	 * every run the NPU won with 57.8 M multiply-adds and more, if they were 96
+	 * and more for each byte the CPU packs or reads; not with 29 M, nor with 37
+	 * a byte. With that check it lost the two layers of 96 a byte and kept
+	 * those of 115 and 360.
 	 */
-	uint64_t min_conv_macs = 58500000;
-	uint64_t conv_per_byte = 64;
+	uint64_t min_conv_macs = 57500000;
+	uint64_t conv_per_byte = 64, conv_per_byte_checked = 100;
 	/*
 	 * 0 off, 1 a node's first NPU run, 2 every run; 3 as 1, and on a
 	 * convolution's every run the first rows of each task (conv_layer.h)
@@ -120,7 +122,7 @@ struct Ep : OrtEp {
 	{
 		uint64_t macs = static_cast<uint64_t>(s.n) * oh * ow * s.c * s.kh * s.kw;
 
-		return macs >= opt.min_conv_macs && macs >= opt.conv_per_byte * conv_moved(&s, opt.cores);
+		return macs >= opt.min_conv_macs && macs >= (opt.verify >= 2 ? opt.conv_per_byte_checked : opt.conv_per_byte) * conv_moved(&s, opt.cores);
 	}
 };
 
@@ -1344,7 +1346,7 @@ try {
 	if (!conv.empty()) {
 		if (!number(conv, ep->opt.min_conv_macs))
 			return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_conv_macs is a number");
-		ep->opt.conv_per_byte = 0;
+		ep->opt.conv_per_byte = ep->opt.conv_per_byte_checked = 0;
 	}
 	if (verify != "off" && verify != "rows" && verify != "first" && verify != "always")
 		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: verify is off, rows, first or always");
@@ -1479,9 +1481,10 @@ EP_EXPORT OrtStatus *ReleaseEpFactory(OrtEpFactory *factory)
  * stage: pack, submit, wait, sum (npu_gemm.h says what is in each).
 
  * Last, of convolutions: output rows checked on the CPU in a run that is not
- * checked whole, and the microseconds that took, beside the NPU's work mostly.
+ * checked whole, and the microseconds that took, all threads' together; and
+ * which of its loops the CPU has: 1 plain C, 2 NEON, 3 SDOT (npu_gemm.h).
  */
-EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES + 2])
+EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES + 3])
 {
 	uint64_t ns[GEMM_STAGES];
 
@@ -1493,6 +1496,7 @@ EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES + 2])
 		gemm_times(ns);
 		out[S_COUNT + GEMM_STAGES] = g_rows.rows;
 		out[S_COUNT + GEMM_STAGES + 1] = g_rows.ns / 1000;
+		out[S_COUNT + GEMM_STAGES + 2] = static_cast<uint64_t>(gemm_cpu_kind());
 	}
 	for (int i = 0; i < GEMM_STAGES; i++)
 		out[S_COUNT + i] = ns[i] / 1000;

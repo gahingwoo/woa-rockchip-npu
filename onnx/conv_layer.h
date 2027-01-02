@@ -59,8 +59,11 @@ uint64_t conv_moved(const struct conv_shape *s, unsigned cores);
 
 struct conv_check {
 	int wrong;                      /* out: 1 if the rows differ */
-	uint64_t rows, ns;              /* out, added to: output rows checked, and the CPU's time for it */
+	uint64_t rows, ns;              /* out, added to: output rows checked, and the CPU's time, all threads' */
 };
+
+/* for convtest --cpu: the microseconds of the CPU's side of the check, on this thread */
+double conv_check_us(const struct conv_mat *t, const uint8_t *a);
 
 /*
  * One image: a is c planes of h x w codes, each less 128 if flip is 0x80; pad

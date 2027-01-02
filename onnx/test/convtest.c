@@ -27,6 +27,10 @@
  *                      core and the next on three. Stops only at a job that
  *                      does not end. CONVTEST_SEED: the shapes of another run
  *
+ *   convtest --cpu     what the CPU's side of the provider's check takes, in
+ *                      microseconds, on each of the machine's CPUs and with
+ *                      each loop npu_gemm.c has. Needs the NPU only to open
+ *
  * CONVTEST_GRAINS: for --board, --bench and --soak another value, for --sweep a
  * list of values instead of all that: full (the provider's), rows (the task's
  * and one), mesa, most (the larger of these two), vendor, or a number. CONVTEST_EVERY=n: of the sweep's shapes each nth.
@@ -37,7 +41,8 @@
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -727,6 +732,59 @@ static int soak(const char *minutes)
 	return r < 0 || wrong;
 }
 
+static int cpus(void)
+{
+	static const struct conv_shape some[] = {
+		{ 64, 40, 40, 64, 3, 3, 1, 1, 1, 1, 1, 1 }, { 64, 80, 80, 64, 3, 3, 1, 1, 1, 1, 1, 1 },
+		{ 128, 28, 28, 256, 3, 3, 2, 2, 1, 1, 1, 1 }, { 256, 14, 14, 320, 3, 3, 1, 1, 1, 1, 1, 1 },
+	};
+	static const char *const loop[] = { "", "plain C", "NEON", "SDOT" };
+	struct gemm_dev *d = gemm_open(CORES);
+	cpu_set_t all, one;
+
+	if (!d)
+		return fprintf(stderr, "the NPU did not open\n"), 2;
+	printf("this CPU's loop: %s\n", loop[gemm_cpu_kind()]);
+	if (sched_getaffinity(0, sizeof(all), &all))
+		return fprintf(stderr, "which CPUs there are is not known\n"), 2;
+	for (unsigned i = 0; i < COUNT(some); i++) {
+		struct conv_mat *t;
+
+		fill(&some[i]);
+		t = conv_pack(d, &some[i], kernels);
+		if (!t)
+			return fprintf(stderr, "%s: cannot be packed\n", name(&some[i])), 1;
+		printf("%s\n", name(&some[i]));
+		for (int c = 0; c < 64; c++) {
+			if (!CPU_ISSET(c, &all))
+				continue;
+			CPU_ZERO(&one);
+			CPU_SET(c, &one);
+			if (sched_setaffinity(0, sizeof(one), &one))
+				continue;
+			printf("  CPU %d:", c);
+			for (gemm_cpu_only = GEMM_CPU_DOT; gemm_cpu_only; gemm_cpu_only--) {
+				double best = 1e9, t0 = ms();
+
+				if (gemm_cpu_kind() != gemm_cpu_only)
+					continue;
+				while (ms() - t0 < 30) {
+					double us = conv_check_us(t, image);
+
+					best = us < best ? us : best;
+				}
+				printf("  %s %.1f", loop[gemm_cpu_only], best);
+			}
+			printf("\n");
+			fflush(stdout);
+		}
+		sched_setaffinity(0, sizeof(all), &all);
+		conv_unpack(d, t);
+	}
+	gemm_close(d);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int on = argc > 1 && !strcmp(argv[1], "--board"), bench = argc > 1 && !strcmp(argv[1], "--bench");
@@ -736,6 +794,8 @@ int main(int argc, char **argv)
 		return sweeps();
 	if (argc > 1 && !strcmp(argv[1], "--soak"))
 		return soak(argc > 2 ? argv[2] : "0");
+	if (argc > 1 && !strcmp(argv[1], "--cpu"))
+		return cpus();
 	if (!on && !bench) {
 		bad += !requant();
 		bad += !as_charsiu(1, 4, 32, 32) + !as_charsiu(1, 128, 1024, 64) + !as_charsiu(8, 2, 64, 96) + !as_charsiu(16, 16, 256, 128);

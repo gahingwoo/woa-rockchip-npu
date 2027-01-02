@@ -777,6 +777,35 @@ static int has_dotprod(void)
 #endif
 }
 
+/* as cpu_dot() below, for a CPU without SDOT. Each half of 16 products is added up in pairs, which int16 holds */
+static void cpu_neon(const struct cpu_run *u, unsigned o0, unsigned o1, size_t r0, size_t r1)
+{
+	const int8x16_t f = vreinterpretq_s8_u8(vdupq_n_u8(u->flip));
+	unsigned k = u->k, o, i;
+	size_t r;
+
+	for (r = r0; r < r1; r++) {
+		const uint8_t *x = u->a + r * k;
+
+		for (o = o0; o < o1; o++) {
+			const int8_t *y = u->q + (size_t)o * k;
+			int32x4_t s = vdupq_n_s32(0), t = vdupq_n_s32(0);
+			int32_t v;
+
+			for (i = 0; i + 16 <= k; i += 16) {
+				int8x16_t a = veorq_s8(vreinterpretq_s8_u8(vld1q_u8(x + i)), f), b = vld1q_s8(y + i);
+
+				s = vpadalq_s16(s, vmull_s8(vget_low_s8(a), vget_low_s8(b)));
+				t = vpadalq_s16(t, vmull_high_s8(a, b));
+			}
+			v = vaddvq_s32(vaddq_s32(s, t));
+			for (; i < k; i++)
+				v += (int8_t)(x[i] ^ u->flip) * y[i];
+			u->c[r * u->n + o] = v;
+		}
+	}
+}
+
 /* four outputs at a time, so a row of a is read once for them */
 __attribute__((target("arch=armv8.2-a+dotprod")))
 static void cpu_dot(const struct cpu_run *u, unsigned o0, unsigned o1, size_t r0, size_t r1)
@@ -818,6 +847,18 @@ static void cpu_dot(const struct cpu_run *u, unsigned o0, unsigned o1, size_t r0
 }
 #endif
 
+int gemm_cpu_only;
+
+int gemm_cpu_kind(void)
+{
+	int kind = GEMM_CPU_PLAIN;
+
+#if defined(__aarch64__)
+	kind = has_dotprod() ? GEMM_CPU_DOT : GEMM_CPU_NEON;
+#endif
+	return gemm_cpu_only && gemm_cpu_only < kind ? gemm_cpu_only : kind;
+}
+
 static void cpu_item(void *v, size_t it)
 {
 	const struct cpu_run *u = v;
@@ -857,8 +898,8 @@ void gemm_cpu(const int8_t *q, unsigned n, unsigned k, const uint8_t *a, uint8_t
 	u.across = (n + u.cols - 1) / u.cols;
 	u.fn = cpu_plain;
 #if defined(__aarch64__)
-	if (has_dotprod())
-		u.fn = cpu_dot;
+	if (gemm_cpu_kind() != GEMM_CPU_PLAIN)
+		u.fn = gemm_cpu_kind() == GEMM_CPU_DOT ? cpu_dot : cpu_neon;
 #endif
 	gemm_spread(par, cpu_item, &u, u.across * ((m + u.rows - 1) / u.rows));
 }

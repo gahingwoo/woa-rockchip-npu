@@ -183,15 +183,16 @@ static int32_t *windows(const struct conv_shape *s, unsigned oh, unsigned ow, co
  * check is a product with four kernels a core, however many the layer has.
  */
 struct check {
-	unsigned cores, k, nrow;
+	unsigned cores, k, nrow;        /* cores: those with kernels */
+	unsigned core[CORES];           /* their numbers here */
 	unsigned *row;                  /* the output rows, each once */
 	uint8_t *has;                   /* for each of them, a bit a core that has it */
 	uint32_t *factor;               /* one a channel; 0 past the last kernel */
 	int8_t *digit;                  /* DIGITS kernels a core: kh, kw, c */
+	size_t strips, windows, cs;     /* of the next three, a row's share */
 	uint8_t *strip, *window;        /* the input rows of an output row, and its windows */
 	int32_t *c;
-	uint32_t *want;                 /* nrow x ow x cores */
-	uint32_t *sum;                  /* one row's, four parts a pixel */
+	uint32_t *want, *sum;           /* nrow x ow x cores: by the CPU, and from the NPU's output */
 };
 
 static void check_free(struct check *k)
@@ -210,32 +211,38 @@ static void check_free(struct check *k)
 	free(k);
 }
 
-static struct check *check_new(const struct conv_mat *t, unsigned cores, const int8_t *w)
+static struct check *check_new(const struct conv_mat *t, unsigned all, const int8_t *w)
 {
 	const struct conv_shape *s = &t->s;
 	struct check *k = calloc(1, sizeof(*k));
 	size_t one = (size_t)s->c * s->kh * s->kw, px = (size_t)s->kh * s->kw;
-	unsigned most = 0, i, j, y, channels = UP(s->n, 32u);
+	unsigned most = 0, cores = 0, i, j, y, channels = UP(s->n, 32u);
 	uint32_t *sum = malloc(one * sizeof(*sum)), x = 0x9e3779b9;
 
 	if (!k || !sum)
 		goto fail;
+	for (i = 0; i < all; i++) {
+		most += t->tasks[i] * CONV_CHECK_ROWS;
+		if (t->cn[i])
+			k->core[i] = cores++;
+	}
 	k->cores = cores;
 	k->k = (unsigned)one;
-	for (i = 0; i < cores; i++)
-		most += t->tasks[i] * CONV_CHECK_ROWS;
+	k->strips = (size_t)s->kh * ((size_t)s->w + s->pl + s->pr) * s->c;
+	k->windows = t->ow * one;
+	k->cs = (size_t)t->ow * cores * DIGITS;
 	k->row = malloc(most * sizeof(*k->row));
 	k->has = calloc(most, 1);
 	k->factor = calloc(channels, sizeof(*k->factor));
 	k->digit = calloc(one, (size_t)cores * DIGITS);
-	k->strip = malloc((size_t)s->kh * ((size_t)s->w + s->pl + s->pr) * s->c);
-	k->window = malloc(t->ow * one);
-	k->c = malloc((size_t)t->ow * cores * DIGITS * sizeof(*k->c));
+	k->strip = malloc(most * k->strips);
+	k->window = malloc(most * k->windows);
+	k->c = malloc(most * k->cs * sizeof(*k->c));
 	k->want = malloc((size_t)most * t->ow * cores * sizeof(*k->want));
-	k->sum = malloc((size_t)t->ow * 4 * sizeof(*k->sum));
+	k->sum = malloc((size_t)most * t->ow * cores * sizeof(*k->sum));
 	if (!k->row || !k->has || !k->factor || !k->digit || !k->strip || !k->window || !k->c || !k->want || !k->sum)
 		goto fail;
-	for (i = 0; i < cores; i++)
+	for (i = 0; i < all; i++)
 		for (j = 0; t->cn[i] && j < t->tasks[i]; j++)
 			for (y = t->task[i][j].y0; y < t->task[i][j].y1 && y < t->task[i][j].y0 + CONV_CHECK_ROWS; y++) {
 				unsigned at = 0;
@@ -252,9 +259,11 @@ static struct check *check_new(const struct conv_mat *t, unsigned cores, const i
 		x ^= x << 5;
 		k->factor[i] = x | 1;
 	}
-	for (i = 0; i < cores; i++) {
+	for (i = 0; i < all; i++) {
 		unsigned end = MIN(t->c0[i] + t->cn[i], s->n);
 
+		if (!t->cn[i])
+			continue;
 		memset(sum, 0, one * sizeof(*sum));
 		for (unsigned o = t->c0[i]; o < end; o++)
 			for (size_t e = 0; e < one; e++)
@@ -266,7 +275,7 @@ static struct check *check_new(const struct conv_mat *t, unsigned cores, const i
 			for (j = 0; j < DIGITS; j++) {
 				int8_t digit = (int8_t)(v & 0xff);
 
-				k->digit[((size_t)i * DIGITS + j) * one + at] = digit;
+				k->digit[((size_t)k->core[i] * DIGITS + j) * one + at] = digit;
 				v = (v - (uint32_t)(int32_t)digit) >> 8;
 			}
 		}
@@ -279,73 +288,94 @@ fail:
 	return NULL;
 }
 
-/* what the rows must add up to, by the CPU */
-static void check_want(const struct conv_mat *t, const uint8_t *a, uint8_t flip, int8_t pad)
+/* what row r must add up to, by the CPU */
+static void check_want(const struct conv_mat *t, unsigned r, const uint8_t *a, uint8_t flip, int8_t pad)
 {
 	const struct conv_shape *s = &t->s;
 	struct check *k = t->check;
 	size_t line = ((size_t)s->w + s->pl + s->pr) * s->c, run = (size_t)s->kw * s->c;
+	uint8_t *strip = k->strip + r * k->strips, *window = k->window + r * k->windows;
+	int32_t *c = k->c + r * k->cs;
+	uint32_t *want = k->want + (size_t)r * t->ow * k->cores;
 	unsigned n = k->cores * DIGITS;
+	long y0 = (long)k->row[r] * s->sy - s->pt;
 
-	for (unsigned r = 0; r < k->nrow; r++) {
-		long y0 = (long)k->row[r] * s->sy - s->pt;
+	memset(strip, (uint8_t)pad, s->kh * line);
+	for (unsigned j = 0; j < s->kh; j++)
+		for (unsigned i = 0; y0 + j >= 0 && y0 + j < (long)s->h && i < s->c; i++) {
+			const uint8_t *p = a + ((size_t)i * s->h + (size_t)(y0 + j)) * s->w;
+			uint8_t *q = strip + j * line + (size_t)s->pl * s->c + i;
 
-		memset(k->strip, (uint8_t)pad, s->kh * line);
+			for (unsigned x = 0; x < s->w; x++)
+				q[(size_t)x * s->c] = p[x] ^ flip;
+		}
+	for (unsigned x = 0; x < t->ow; x++)
 		for (unsigned j = 0; j < s->kh; j++)
-			for (unsigned c = 0; y0 + j >= 0 && y0 + j < (long)s->h && c < s->c; c++) {
-				const uint8_t *p = a + ((size_t)c * s->h + (size_t)(y0 + j)) * s->w;
-				uint8_t *q = k->strip + j * line + (size_t)s->pl * s->c + c;
-
-				for (unsigned x = 0; x < s->w; x++)
-					q[(size_t)x * s->c] = p[x] ^ flip;
-			}
-		for (unsigned x = 0; x < t->ow; x++)
-			for (unsigned j = 0; j < s->kh; j++)
-				memcpy(k->window + (size_t)x * k->k + j * run, k->strip + j * line + (size_t)x * s->sx * s->c, run);
-		gemm_cpu(k->digit, n, k->k, k->window, 0, t->ow, NULL, k->c, NULL);
-		for (unsigned x = 0; x < t->ow; x++)
-			for (unsigned i = 0; i < k->cores; i++) {
-				const int32_t *c = k->c + (size_t)x * n + (size_t)i * DIGITS;
-				uint32_t v = 0;
-
-				for (unsigned j = DIGITS; j--;)
-					v = (v << 8) + (uint32_t)c[j];
-				k->want[((size_t)r * t->ow + x) * k->cores + i] = v;
-			}
-	}
+			memcpy(window + (size_t)x * k->k + j * run, strip + j * line + (size_t)x * s->sx * s->c, run);
+	gemm_cpu(k->digit, n, k->k, window, 0, t->ow, NULL, c, NULL);
+	for (size_t i = 0; i < (size_t)t->ow * k->cores; i++, c += DIGITS)
+		want[i] = (uint32_t)c[0] + ((uint32_t)c[1] << 8) + ((uint32_t)c[2] << 16) + ((uint32_t)c[3] << 24);
 }
 
-/* 1 if core i's output agrees */
-static int check_core(const struct conv_mat *t, unsigned i, const int32_t *raw)
+/*
+ * What of core i's output pixels [p0, p1) and channels [o0, o1) of its own is
+ * in those rows, added to their sums. By the thread that reads them anyway, so
+ * they are fetched from memory once. 1 if anything was.
+ */
+static int check_sum(const struct conv_mat *t, unsigned i, const int32_t *raw, unsigned o0, unsigned o1, size_t p0,
+		     size_t p1)
 {
+	enum { PART = 64 };
 	struct check *k = t->check;
 	size_t px = (size_t)t->oh * t->ow;
-	uint32_t bad = 0;
+	int any = 0;
 
 	for (unsigned r = 0; r < k->nrow; r++) {
+		size_t first = (size_t)k->row[r] * t->ow, from = first > p0 ? first : p0, to = MIN(first + t->ow, p1);
+		uint32_t *sum = k->sum + (size_t)r * t->ow * k->cores + k->core[i];
+
 		if (!(k->has[r] >> i & 1))
 			continue;
-		memset(k->sum, 0, (size_t)t->ow * 4 * sizeof(*k->sum));
-		for (unsigned o = 0; o < t->cn[i]; o += 4) {
-			const uint32_t *f = k->factor + t->c0[i] + o;
-			const int32_t *p = raw + px * o + (size_t)k->row[r] * t->ow * 4;
+		for (; from < to; from += PART) {
+			unsigned w = (unsigned)MIN(to - from, PART);
+			uint32_t v[PART][4] = { { 0 } };
 
-			for (size_t x = 0; x < (size_t)t->ow * 4; x += 4) {
+			any = 1;
+			for (unsigned o = o0; o < o1; o += 4) {
+				const uint32_t *f = k->factor + t->c0[i] + o;
+				const int32_t *p = raw + px * o + from * 4;
+
+				for (unsigned x = 0; x < w; x++) {
 #if defined(__aarch64__)
-				vst1q_u32(k->sum + x, vmlaq_u32(vld1q_u32(k->sum + x), vld1q_u32(f),
-								vreinterpretq_u32_s32(vld1q_s32(p + x))));
+					vst1q_u32(v[x], vmlaq_u32(vld1q_u32(v[x]), vld1q_u32(f),
+								  vreinterpretq_u32_s32(vld1q_s32(p + (size_t)x * 4))));
 #else
-				for (unsigned l = 0; l < 4; l++)
-					k->sum[x + l] += f[l] * (uint32_t)p[x + l];
+					for (unsigned l = 0; l < 4; l++)
+						v[x][l] += f[l] * (uint32_t)p[(size_t)x * 4 + l];
 #endif
+				}
 			}
-		}
-		for (unsigned x = 0; x < t->ow; x++) {
-			const uint32_t *v = k->sum + (size_t)x * 4;
-
-			bad |= (v[0] + v[1] + v[2] + v[3]) ^ k->want[((size_t)r * t->ow + x) * k->cores + i];
+			for (unsigned x = 0; x < w; x++)
+				__atomic_fetch_add(&sum[(from - first + x) * k->cores], v[x][0] + v[x][1] + v[x][2] + v[x][3],
+						   __ATOMIC_RELAXED);
 		}
 	}
+	return any;
+}
+
+/* 1 if they agree, where a core has the row */
+static int check_same(const struct conv_mat *t, unsigned cores)
+{
+	const struct check *k = t->check;
+	uint32_t bad = 0;
+
+	for (unsigned r = 0; r < k->nrow; r++)
+		for (unsigned i = 0; i < cores; i++)
+			for (size_t x = 0; t->cn[i] && (k->has[r] >> i & 1) && x < t->ow; x++) {
+				size_t at = ((size_t)r * t->ow + x) * k->cores + k->core[i];
+
+				bad |= k->want[at] ^ k->sum[at];
+			}
 	return !bad;
 }
 
@@ -410,6 +440,15 @@ uint64_t conv_moved(const struct conv_shape *s, unsigned cores)
 	return (uint64_t)conv_in_bytes(s) * MIN((s->n + 31) / 32, cores) + conv_out_bytes(s, s->n);
 }
 
+double conv_check_us(const struct conv_mat *t, const uint8_t *a)
+{
+	uint64_t t0 = gemm_now();
+
+	for (unsigned r = 0; r < t->check->nrow; r++)
+		check_want(t, r, a, 0x80, 0);
+	return (double)(gemm_now() - t0) / 1e3;
+}
+
 /* an image under way */
 struct run {
 	struct gemm_dev *d;
@@ -421,6 +460,8 @@ struct run {
 	size_t apx, astep, aparts;      /* the input: pixels, pixels an item, items sixteen channels */
 	size_t step, parts;             /* the output: the same of four channels */
 	unsigned fours;                 /* and groups of four an item */
+	int check;
+	uint64_t check_ns;              /* atomic: all threads' */
 	int bad;                        /* atomic: a job or a buffer failed */
 };
 
@@ -499,6 +540,22 @@ static void wait_core(void *v, size_t i)
 	co->busy = 0;
 }
 
+/* beside the NPU: the rows to check, and then a wait for each core */
+static void beside_item(void *v, size_t it)
+{
+	struct run *r = v;
+	unsigned rows = r->check ? r->t->check->nrow : 0;
+
+	if (it < rows) {
+		uint64_t t0 = gemm_now();
+
+		check_want(r->t, (unsigned)it, r->a, r->flip, r->pad);
+		__atomic_fetch_add(&r->check_ns, gemm_now() - t0, __ATOMIC_RELAXED);
+	} else {
+		wait_core(v, it - rows);
+	}
+}
+
 /* a core's output: some groups of four channels, a part of their pixels */
 static size_t read_items(const struct run *r, unsigned i)
 {
@@ -522,6 +579,12 @@ static void read_item(void *v, size_t it)
 	p = it % r->parts * r->step;
 	o = (unsigned)(it / r->parts) * r->fours * 4;
 	end = MIN(o + r->fours * 4, MIN(t->cn[i], t->s.n - t->c0[i]));
+	if (r->check) {
+		uint64_t t0 = gemm_now();
+
+		if (check_sum(t, (unsigned)i, raw, o, end, p, MIN(p + r->step, r->u.px)))
+			__atomic_fetch_add(&r->check_ns, gemm_now() - t0, __ATOMIC_RELAXED);
+	}
 	for (; o < end; o += 4)
 		four(&r->u, t->c0[i] + o, raw + r->u.px * o + p * 4, p, MIN(p + r->step, r->u.px));
 }
@@ -539,7 +602,7 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 	     const struct conv_cells *x, void *y, struct conv_check *check, const struct gemm_par *par)
 {
 	const struct conv_shape *s = &t->s;
-	uint64_t now = gemm_now(), t0;
+	uint64_t now = gemm_now();
 	int32_t *win = NULL;
 	struct run r;
 
@@ -586,30 +649,23 @@ int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uin
 	if (!r.bad)
 		gemm_spread(par, start_core, &r, d->cores);
 	gemm_lap(GEMM_SUBMIT, &now);
+	/* every job that started is waited for, also after a failure */
+	r.check = check && !r.bad;
+	gemm_spread(par, beside_item, &r, (r.check ? t->check->nrow : 0) + (size_t)d->cores);
+	gemm_lap(GEMM_WAIT, &now);
 	if (check)
 		check->wrong = 0;
-	if (check && !r.bad) {
-		check_want(t, a, flip, pad);
-		t0 = gemm_now();
-		check->ns += t0 - now;
-		now = t0;
-	}
-	/* every job that started is waited for, also after a failure */
-	gemm_spread(par, wait_core, &r, d->cores);
-	gemm_lap(GEMM_WAIT, &now);
 	if (r.bad) {
 		d->dead = 1;
 	} else {
-		if (check) {
-			for (unsigned i = 0; i < d->cores; i++)
-				if (t->cn[i] && !check_core(t, i, d->core[i].slot[0].ob->map))
-					check->wrong = 1;
-			check->rows += t->check->nrow;
-			t0 = gemm_now();
-			check->ns += t0 - now;
-			now = t0;
-		}
+		if (check)
+			memset(t->check->sum, 0, (size_t)t->check->nrow * t->ow * t->check->cores * sizeof(*t->check->sum));
 		gemm_spread(par, read_item, &r, count(&r, read_items));
+		if (check) {
+			check->wrong = !check_same(t, d->cores);
+			check->rows += t->check->nrow;
+			check->ns += r.check_ns;
+		}
 		gemm_lap(GEMM_SUM, &now);
 	}
 	free(win);

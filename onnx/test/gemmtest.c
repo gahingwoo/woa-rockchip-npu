@@ -118,11 +118,16 @@ static int one(struct gemm_dev *d, unsigned m, unsigned k, unsigned n, int extre
 	memset(h, 0x5a, cells * 4);
 	if (t)
 		ran = gemm_run(d, t, a, flip, m, &z, c, par);
-	gemm_cpu(q, n, k, a, flip, m, &z, h, par);
-	for (i = 0; i < cells; i++) {
+	for (i = 0; i < cells; i++)
 		bad += c[i] != ref[i];
-		badcpu += h[i] != ref[i];
+	/* each of the CPU's loops; 0 is its own choice, the fastest */
+	for (int only = 0, top = gemm_cpu_kind(); only < top; only++) {
+		gemm_cpu_only = only;
+		gemm_cpu(q, n, k, a, flip, m, &z, h, par);
+		for (i = 0; i < cells; i++)
+			badcpu += h[i] != ref[i];
 	}
+	gemm_cpu_only = 0;
 	gemm_unpack(d, t);
 	if (ran || bad || badcpu)
 		printf("FAIL M %u K %u N %u codes %d kind %u: run %d, NPU %zu and CPU %zu of %zu cells wrong\n",
