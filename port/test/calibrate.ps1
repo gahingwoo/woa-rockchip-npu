@@ -102,6 +102,14 @@ Check ((Get-Content -Raw "$T\show.o") -notmatch 'CHARSIU_NPU_(QUANT|W4V)') 'NPU 
 $r = Door @('run', $m, '-p', $Prompt, '-n', '48') "$T\cpu"
 Get-Content "$T\cpu.e", "$T\cpu.o" | Where-Object { $_ -match 'CPUs |thread|tok/s|repack' }
 Check ((Get-Content -Raw "$T\cpu.o") -match $Want) 'the CPU answers'
+# the picture half is looked for in the model's folder, also behind a \
+$w = $m.Replace('/', '\'); $half = Join-Path (Split-Path $w) "mmproj-$(Split-Path $w -Leaf)"
+if (-not (Test-Path $half)) {
+    [IO.File]::WriteAllText($half, 'not a model')
+    $r = Run "$Package\charsiu_run.exe" @($w, '--image', 'none.jpg', '-p', 'hi', '-n', '1') "$T\half"
+    Remove-Item $half
+    Check ($r.Code -ne 0 -and (Get-Content -Raw "$T\half.e") -notmatch 'does not see pictures') 'a picture model finds its other half'
+}
 $env:CHARSIU_NPU_QUANT = '1'; $env:CHARSIU_NPU_W4V = '1'
 $r = Run "$Package\charsiu_run.exe" @($m, '-t', '4', '-p', $Prompt, '-n', '16') "$T\imitate"
 'imitating the NPU instead (what NPU off gave before):'

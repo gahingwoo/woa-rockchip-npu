@@ -362,6 +362,14 @@ $Prefer8Bit = @(
     'Qwen3-0.6B-Q4_0.gguf'
 )
 
+# RK3576: the models that see pictures and describe them poorly with 4-bit
+# weights. SmolVLM-256M stayed vague or repeated itself with them, and was
+# right about five of five pictures with 8 bits, at 35 instead of 42 tokens a
+# second (TaishanPi 3M, 2027-01-02).
+$Sees8Bit = @(
+    'SmolVLM-256M-Instruct-Q8_0.gguf'
+)
+
 function Set-RunEnvironment([string]$Model = '') {
     # Where charsiu remembers the checksum of a model that has a step table. It
     # looks in XDG_CACHE_HOME, or in .cache under HOME; Windows has neither, or
@@ -405,6 +413,10 @@ function Set-RunEnvironment([string]$Model = '') {
             if ($w -eq 'int8') {
                 Set-EnvDefault CHARSIU_NPU_W4V 0
                 Say 'rk3576: int8 weights, because [npu] weights = int8'
+            } elseif ($w -ne 'int4' -and $Model -and $Sees8Bit -contains [IO.Path]::GetFileName($Model)) {
+                Set-EnvDefault CHARSIU_NPU_W4V 0
+                Set-EnvDefault CHARSIU_MEM_SHARE 60
+                Say 'rk3576: 8-bit weights, because this model describes pictures better with them; [npu] weights = int4 is faster'
             } else {
                 Set-EnvDefault CHARSIU_NPU_W4V 1
                 # int4 answers best with the model's step table: the published
