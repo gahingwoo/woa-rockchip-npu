@@ -73,11 +73,11 @@ void conv_get_out(const struct conv_shape *s, const int32_t *raw, unsigned o, in
 size_t conv_emit(const struct conv_shape *s, const struct conv_task *t, uint32_t in, uint32_t wt, uint32_t out,
 		 int8_t pad, uint64_t *words, size_t max);
 
-/* for convtest --sweep only: all 0 is what the provider runs */
+/* for convtest only: all 0 is what the provider runs */
 struct conv_tune {
 	int grains;                     /* CONV_GRAINS_*, or a number of rows */
 };
-enum { CONV_GRAINS_MESA = 0, CONV_GRAINS_ROWS = -1, CONV_GRAINS_VENDOR = -2 };
+enum { CONV_GRAINS_MOST = 0, CONV_GRAINS_ROWS = -1, CONV_GRAINS_MESA = -2, CONV_GRAINS_VENDOR = -3 };
 extern struct conv_tune conv_tune;
 
 /* the same on the CPU, one kernel: the reference */

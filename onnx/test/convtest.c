@@ -12,15 +12,18 @@
  *   convtest --bench   on an RK3588: milliseconds of whole layers, the NPU with
  *                      one core and with all, and what of it is the CPU's work
  *
- *   convtest --sweep   on an RK3588: kernels of 2, 3, 5 and 7 rows, strides 1
- *                      to 3, every top and bottom border, each four times with
- *                      another image, because what it looks for comes and goes.
- *                      As the provider runs them they must be exact. The
- *                      control, a third of the cases with CNA_CONV_CON2 as it
- *                      was before, must not: else the run shows nothing. And
- *                      the one case known to fail so, 400 times each way.
- *                      CONVTEST_GRAINS: other values instead, a list of mesa,
- *                      rows (the task's and one), vendor and numbers
+ *   convtest --sweep   on an RK3588: what CNA_CONV_CON2's FEATURE_GRAINS must
+ *                      be (npu_conv.c, grains). Two shapes are known to fail
+ *                      with one value each: those first, as controls that must
+ *                      fail, then with the provider's value, which must not,
+ *                      100 times each on one core and on three. Then thousands
+ *                      of shapes with the provider's value, each four times
+ *                      with another image, because the error comes and goes:
+ *                      every border, and narrow and tall images
+ *
+ * CONVTEST_GRAINS: for --board and --bench another value, for --sweep a list of
+ * values instead of all that: most (the provider's), rows (the task's and one),
+ * mesa, vendor, or a number. CONVTEST_EVERY=n: of the sweep's shapes each nth.
  *
  * The simulator says that the program is what this file means by it, not that
  * the chip agrees: that is --board's question.
@@ -202,7 +205,7 @@ static int as_charsiu(unsigned w, unsigned h, unsigned k, unsigned n)
 	/* charsiu's rows, which npu_conv.c does not use: the other words are what is compared */
 	conv_tune.grains = CONV_GRAINS_ROWS;
 	x = conv_emit(&s, &t, 0x1000, 0x200000, 0x400000, 0, a, CONV_WORDS);
-	conv_tune.grains = CONV_GRAINS_MESA;
+	conv_tune.grains = CONV_GRAINS_MOST;
 	y = rk3588_emit_matmul(&mm, b, CONV_WORDS);
 	if (x && x == y && !memcmp(a, b, x * 8))
 		return printf("ok    1x1, %ux%u, %u channels, %u kernels: charsiu's %zu words\n", w, h, k, n, x), 1;
@@ -361,13 +364,13 @@ static const struct conv_shape shapes[] = {
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-/* ---- the borders ----------------------------------------------------------- */
+/* ---- the sweep ------------------------------------------------------------- */
 
 /* channels, width: one with the case that failed, one with rows over 16 pixels, one with fewer channels */
 static const unsigned forms[][2] = { { 86, 12 }, { 86, 20 }, { 38, 12 } };
 static const unsigned tall[] = { 2, 3, 5, 7 }, heights[] = { 9, 29, 150 };
 
-enum { KERNELS = 38, TIMES = 4, MANY = 400 };
+enum { KERNELS = 38, TIMES = 4, MANY = 100 };
 
 /* one shape, several times; -1: a job failed. Else how many runs had a wrong cell */
 static int sweep_one(struct gemm_dev *d, const struct conv_shape *s, unsigned times)
@@ -430,13 +433,26 @@ static int sweep_one(struct gemm_dev *d, const struct conv_shape *s, unsigned ti
 	return bad ? bad : (int)runs;
 }
 
-/* every border of the first n forms with one setting; the number of cases that were wrong, -1: a job failed */
-static int sweep(struct gemm_dev *d, const char *what, unsigned n)
+/* CONVTEST_EVERY: 1 if this shape is one of them */
+static int mine(void)
+{
+	static unsigned every, at;
+
+	if (!every) {
+		const char *e = getenv("CONVTEST_EVERY");
+
+		every = e && atoi(e) > 0 ? (unsigned)atoi(e) : 1;
+	}
+	return at++ % every == 0;
+}
+
+/* every border with one setting; the number of cases that were wrong, -1: a job failed */
+static int borders(struct gemm_dev *d, const char *what)
 {
 	int all = 0, cases = 0;
 
-	printf("---- %s\n", what);
-	for (unsigned f = 0; f < n; f++) {
+	printf("---- every border, %s\n", what);
+	for (unsigned f = 0; f < COUNT(forms); f++) {
 		unsigned hit[COUNT(tall)][4][7] = { { { 0 } } }, of[COUNT(tall)][4][7] = { { { 0 } } }, any = 0;
 
 		for (unsigned k = 0; k < COUNT(tall); k++)
@@ -444,8 +460,11 @@ static int sweep(struct gemm_dev *d, const char *what, unsigned n)
 				unsigned kh = tall[k], top = i % kh, bottom = i / kh % kh, j = i / kh / kh;
 				struct conv_shape s = { forms[f][0], heights[j % COUNT(heights)], forms[f][1], KERNELS, kh, 3,
 							j / COUNT(heights) + 1, 1, top, 0, bottom, 1 };
-				int r = sweep_one(d, &s, TIMES);
+				int r;
 
+				if (!mine())
+					continue;
+				r = sweep_one(d, &s, TIMES);
 				if (r < 0)
 					return -1;
 				of[k][s.sy][top]++;
@@ -462,65 +481,154 @@ static int sweep(struct gemm_dev *d, const char *what, unsigned n)
 		fflush(stdout);
 		all += (int)any;
 	}
-	printf("%s: %d of %d cases wrong\n", what, all, cases);
+	printf("every border, %s: %d of %d cases wrong\n", what, all, cases);
 	return all;
 }
 
-/* the case that failed, many times over: how many were wrong, -1: a job failed */
-static int again(struct gemm_dev *d, const char *what)
+/* narrow and tall images with one setting; as borders() */
+static int narrow(struct gemm_dev *d, const char *what)
 {
-	static const struct conv_shape s = { 86, 29, 12, KERNELS, 3, 3, 2, 1, 2, 0, 2, 1 };
-	int r = sweep_one(d, &s, MANY);
+	static const unsigned set[][5] = {
+		{ 1, 2, 4, 8 }, { 40, 64, 128, 129, 300 }, { 1, 16, 32, 86 }, { 1, 3, 5, 7 }, { 1, 2, 3 }
+	};
+	static const unsigned len[] = { 4, 5, 4, 4, 3 };
+	static const char *const label[] = { "width", "rows", "channels", "kernel", "stride" };
+	unsigned hit[COUNT(len)][5] = { { 0 } }, of[COUNT(len)][5] = { { 0 } }, all = 0, cases = 0;
+
+	printf("---- narrow and tall, %s\n", what);
+	for (unsigned i = 0; i < 4 * 5 * 4 * 4 * 3; i++) {
+		unsigned at[COUNT(len)], j = i;
+
+		for (unsigned k = 0; k < COUNT(len); k++) {
+			at[k] = j % len[k];
+			j /= len[k];
+		}
+		/* the top border: none, half the kernel, all but a row; the bottom one: none, all but a row */
+		for (unsigned b = 0; b < 6; b++) {
+			unsigned kh = set[3][at[3]], kw = kh > 1 ? 3 : 1;
+			unsigned top = b % 3 == 0 ? 0 : b % 3 == 1 ? kh / 2 : kh - 1, bottom = b / 3 ? kh - 1 : 0;
+			struct conv_shape s = { set[2][at[2]], set[1][at[1]], set[0][at[0]], KERNELS, kh, kw, set[4][at[4]], 1,
+						top, kw / 2, bottom, kw / 2 };
+			int r;
+
+			if ((kh == 1 && b) || !mine())
+				continue;
+			r = sweep_one(d, &s, TIMES);
+			if (r < 0)
+				return -1;
+			for (unsigned k = 0; k < COUNT(len); k++) {
+				of[k][at[k]]++;
+				hit[k][at[k]] += r > 0;
+			}
+			all += r > 0;
+			cases++;
+		}
+	}
+	for (unsigned k = 0; all && k < COUNT(len); k++) {
+		printf("  by %s:", label[k]);
+		for (unsigned i = 0; i < len[k]; i++)
+			printf(" %u: %u of %u%s", set[k][i], hit[k][i], of[k][i], i + 1 < len[k] ? "," : "\n");
+	}
+	printf("narrow and tall, %s: %u of %u cases wrong\n", what, all, cases);
+	fflush(stdout);
+	return (int)all;
+}
+
+/* wrong with the task's rows + 1, and wrong with Mesa's number */
+static const struct conv_shape known[2] = {
+	{ 86, 29, 12, KERNELS, 3, 3, 2, 1, 2, 0, 2, 1 },
+	{ 32, 300, 4, 32, 3, 3, 1, 1, 1, 1, 1, 1 },
+};
+
+/* one of them, many times over: how many were wrong, -1: a job failed */
+static int again(struct gemm_dev *d, unsigned i, unsigned cores, const char *what)
+{
+	int r = sweep_one(d, &known[i], MANY);
 
 	if (r >= 0)
-		printf("%s, %s: %d of %d runs wrong\n", what, name(&s), r, MANY);
+		printf("known shape %u, %s, %u core%s: %d of %d runs wrong\n", i + 1, what, cores, cores > 1 ? "s" : "", r, MANY);
+	fflush(stdout);
 	return r;
+}
+
+/* CONVTEST_GRAINS's word into conv_tune */
+static int grains_word(const char *p)
+{
+	static const struct { const char *name; int value; } words[] = {
+		{ "most", CONV_GRAINS_MOST }, { "rows", CONV_GRAINS_ROWS }, { "mesa", CONV_GRAINS_MESA },
+		{ "vendor", CONV_GRAINS_VENDOR },
+	};
+
+	for (unsigned i = 0; i < COUNT(words); i++)
+		if (!strcmp(p, words[i].name)) {
+			conv_tune.grains = words[i].value;
+			return 1;
+		}
+	conv_tune.grains = atoi(p);
+	if (conv_tune.grains >= 1 && conv_tune.grains <= 1023)
+		return 1;
+	fprintf(stderr, "CONVTEST_GRAINS: most, rows, mesa, vendor or 1 to 1023, not \"%s\"\n", p);
+	return 0;
+}
+
+/* -1, or the sum */
+static int plus(int bad, int r)
+{
+	return bad < 0 || r < 0 ? -1 : bad + r;
 }
 
 static int sweeps(void)
 {
+	static const char usual[] = "the provider's grains";
 	const char *e = getenv("CONVTEST_GRAINS");
 	char list[128], *p, *next;
-	struct gemm_dev *d = gemm_open(1);
-	int r = 0, bad = 0, seen = 0;
+	struct gemm_dev *d;
+	int bad = 0, blind = 0;
 
-	if (!d)
-		return fprintf(stderr, "the NPU did not open\n"), 2;
 	snprintf(list, sizeof(list), "%s", e ? e : "");
-	for (p = list; *p && r >= 0; p = next) {
+	/* the two known shapes, on three cores and on one; the device stays open on one */
+	for (unsigned cores = CORES; ; cores = 1) {
+		d = gemm_open(cores);
+		if (!d)
+			return fprintf(stderr, "the NPU did not open\n"), 2;
+		for (unsigned i = 0; !e && i < 2 && bad >= 0; i++) {
+			int r;
+
+			conv_tune.grains = i ? CONV_GRAINS_MESA : CONV_GRAINS_ROWS;
+			r = again(d, i, cores, i ? "the control, grains mesa" : "the control, grains rows");
+			blind += !r;
+			conv_tune.grains = CONV_GRAINS_MOST;
+			bad = plus(bad, r < 0 ? r : again(d, i, cores, usual));
+		}
+		if (cores == 1)
+			break;
+		gemm_close(d);
+	}
+	if (!e && bad >= 0)
+		bad = plus(bad, narrow(d, usual));
+	if (!e && bad >= 0)
+		bad = plus(bad, borders(d, usual));
+	for (p = list; *p && bad >= 0; p = next) {
 		char what[200];
 
 		next = p + strcspn(p, ",");
 		if (*next)
 			*next++ = 0;
-		conv_tune.grains = !strcmp(p, "rows") ? CONV_GRAINS_ROWS : !strcmp(p, "mesa") ? CONV_GRAINS_MESA :
-				   !strcmp(p, "vendor") ? CONV_GRAINS_VENDOR : atoi(p);
-		if (conv_tune.grains > 1023 || (!conv_tune.grains && strcmp(p, "mesa"))) {
-			fprintf(stderr, "CONVTEST_GRAINS: mesa, rows, vendor or 1 to 1023, not %s\n", p);
+		if (!grains_word(p))
 			return 2;
-		}
 		snprintf(what, sizeof(what), "grains %s", p);
-		r = sweep(d, what, COUNT(forms));
-		if (r >= 0 && (bad += r, r = again(d, what)) >= 0)
-			bad += r;
-	}
-	if (!e) {
-		conv_tune.grains = CONV_GRAINS_ROWS;
-		r = sweep(d, "the control, grains rows", 1);
-		if (r >= 0 && (seen = r, r = again(d, "the control")) >= 0)
-			seen += r;
-		conv_tune.grains = CONV_GRAINS_MESA;
-		if (r >= 0 && (r = sweep(d, "as the provider runs them", COUNT(forms))) >= 0) {
-			bad = r;
-			r = again(d, "as the provider runs them");
-			bad += r > 0 ? r : 0;
-		}
-		if (r >= 0 && !seen)
-			printf("the control was exact too: this run does not show the error\n");
+		for (unsigned i = 0; i < 2 && bad >= 0; i++)
+			bad = plus(bad, again(d, i, 1, what));
+		if (bad >= 0)
+			bad = plus(bad, narrow(d, what));
+		if (bad >= 0)
+			bad = plus(bad, borders(d, what));
 	}
 	gemm_close(d);
-	printf(r < 0 ? "FAIL: stopped\n" : bad ? "FAIL: %d\n" : "PASS\n", bad);
-	return r < 0 || bad;
+	if (blind)
+		printf("%d of 4 controls were exact: there this run does not show the error\n", blind);
+	printf(bad < 0 ? "FAIL: stopped\n" : bad ? "FAIL: %d\n" : "PASS\n", bad);
+	return bad != 0;
 }
 
 int main(int argc, char **argv)
@@ -538,6 +646,9 @@ int main(int argc, char **argv)
 		printf(bad ? "FAIL: %u\n" : "PASS\n", bad);
 		return bad != 0;
 	}
+	if (getenv("CONVTEST_GRAINS") && !grains_word(getenv("CONVTEST_GRAINS")))
+		return 2;
+	printf("grains %s\n", getenv("CONVTEST_GRAINS") ? getenv("CONVTEST_GRAINS") : "most, the provider's");
 	for (i = 0; i < CORES; i++)
 		if (!(unit[i].dev = charsiu_open_rk3588(NULL)))
 			return fprintf(stderr, "the NPU did not open\n"), 2;

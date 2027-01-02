@@ -4,8 +4,8 @@ Status 2027-01-02: `rknpu_ep.dll`, a plugin for ONNX
 Runtime, gives int8 matrix products and int8 convolutions of Windows programs
 that load it to the RK3588 NPU. Matrix products gave exact results on a
 TaishanPi 4M. Convolutions have run there too ([below](#convolutions)): the NPU
-won in 3 of 10 shapes measured. One shape came out wrong now and then, until a
-register got another value. The RK3576 is not supported yet.
+won in 3 of 10 shapes measured. A few shapes came out wrong now and then; the
+change meant to cure that has not run on a board yet. The RK3576 is not supported yet.
 
 ## Which programs, on which board
 
@@ -264,19 +264,24 @@ replaces both conditions.
 
 **Threads.** One CPU thread was as fast as several, or faster, in the four rows
 that move up to 502 KB, and slower in the six from 614 KB on. So this version
-uses ONNX Runtime's threads from 560 KB on. The times with that change are not
-measured.
+uses ONNX Runtime's threads from 560 KB on. With that change 256 x 40 x 40 came to
+0.95 of the CPU and nothing else moved much. On several threads 128 x 28 x 28
+varied from 0.35 to 0.65 ms; on one it took 0.28.
 
-**A wrong shape, and the fix.** `convtest --board` ran 38 cases, every sum
-exact. But one shape in `test_ep.py --board` was wrong now and then: 86 x 29 x
-12, kernels of 3 x 3, stride 2 down, a top border of 2, in output row 1 only.
-It went with one register, `FEATURE_GRAINS`, which had charsiu's value, the rows
-of the task and one. `convtest --sweep` ran 2349 shapes four times with each of
-three values: 1 was wrong with charsiu's, 232 with one that asks for fewer rows,
-none with Mesa's (50 + stride + 1). The plugin now uses Mesa's. Why it is right
-is not known, so a rarer error cannot be ruled out. `verify` = `first` can miss
-an error that comes and goes; `always` checks every run, and costs the CPU's
-time each time.
+**Wrong now and then, not settled.** Two shapes gave wrong sums on the board
+with one of two values of a register, `FEATURE_GRAINS`, and right ones with the
+other, larger one:
+
+| Shape | Task's rows + 1, charsiu's | 50 + stride + 1, Mesa's |
+|---|---|---|
+| 86 x 29 x 12, kernels of 3 x 3, stride 2 down, a top border of 2 | wrong | right |
+| 32 x 300 x 4, kernels of 3 x 3, borders of 1 | right | wrong |
+
+The plugin now writes the larger of the two. That has not run on a board yet;
+`convtest --sweep` tries it on thousands of shapes, narrow and tall ones too.
+What the register needs is not known, so until then take convolutions as not
+proven. `verify` = `first` can miss an error that comes and goes; `always`
+checks every run, and costs the CPU's time each time.
 
 ## Recommendation
 

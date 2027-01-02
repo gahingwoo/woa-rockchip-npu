@@ -84,6 +84,10 @@ host: $(B)/host/librknpu_ep_fake.so $(B)/host/gemmtest $(B)/host/convtest
 
 check: $(B)/host/gemmtest $(B)/host/convtest
 	$(B)/host/convtest
+	# the board's sweep, a few of its shapes: exact, and a wrong bit is seen
+	RKNPU_FAKE_SOC=3588 CONVTEST_EVERY=150 $(B)/host/convtest --sweep
+	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_WRONG=950 CONVTEST_EVERY=150 $(B)/host/convtest --sweep > $(B)/host/sweep.txt; \
+	    test $$? = 1 && grep '^FAIL: 1$$' $(B)/host/sweep.txt
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_REPORT=1 $(B)/host/gemmtest
 	# one job's result with a bit wrong must be seen, and nothing else
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_WRONG=7 $(B)/host/gemmtest > $(B)/host/wrong.txt; \
