@@ -1,9 +1,9 @@
 /*
  * escape.c - rknpumcdm: the KMDF driver's IOCTLs over D3DKMTEscape (M0),
- *            and the Render path's three of its own
+ *            and the Render path's own
  *
  * include/rknpu_escape.h has the layout; include/rknpu_mcdm.h the M1 codes
- * (MCDM_INFO, MCDM_ALLOC) and MCDM_SYNC, answered here before the core sees the escape. Each escape is handed to the same
+ * (MCDM_INFO, MCDM_ALLOC), MCDM_SYNC and MCDM_TRIO* (trio.c), answered here before the core sees the escape. Each escape is handed to the same
  * three dispatchers rknpu.sys uses (hw.c NpuM2DeviceControl, m3.c
  * NpuM3CallerIoctl and NpuM3DeviceControl) with the buffers the I/O manager
  * would have given them, and with the D3DKMT device as the handle that
@@ -106,7 +106,7 @@ NmIoctl(
     return status;
 }
 
-/* MCDM_INFO, MCDM_ALLOC and MCDM_SYNC (include/rknpu_mcdm.h), METHOD_BUFFERED. */
+/* MCDM_INFO, MCDM_ALLOC, MCDM_SYNC and MCDM_TRIO* (include/rknpu_mcdm.h), METHOD_BUFFERED. */
 static NTSTATUS
 NmMcdmIoctl(
     _In_ NM_ADAPTER *A,
@@ -140,6 +140,37 @@ NmMcdmIoctl(
         if (NT_SUCCESS(status))
             *Info = sizeof(rknpu_mcdm_sync_out);
         return status;
+    } else if (Code == IOCTL_RKNPU_MCDM_TRIO) {
+        rknpu_mcdm_trio_out out;        /* one buffer: written when the jobs in it are done with */
+        NTSTATUS status;
+
+        if (Req->In == NULL || Req->InLen < sizeof(rknpu_mcdm_trio_in) || Req->Out == NULL ||
+            Req->OutLen < sizeof(out))
+            return STATUS_BUFFER_TOO_SMALL;
+        status = NmTrioSubmit(A, Dev, (const rknpu_mcdm_trio_in *)Req->In, (ULONG)Req->InLen, &out);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(Req->Out, &out, sizeof(out));
+            *Info = sizeof(out);
+        }
+        return status;
+    } else if (Code == IOCTL_RKNPU_MCDM_TRIO_WAIT) {
+        rknpu_mcdm_trio_wait_in in;
+        NTSTATUS status;
+
+        if (Req->In == NULL || Req->InLen < sizeof(in) || Req->Out == NULL ||
+            Req->OutLen < sizeof(rknpu_mcdm_trio_wait_out))
+            return STATUS_BUFFER_TOO_SMALL;
+        in = *(const rknpu_mcdm_trio_wait_in *)Req->In; /* one buffer: copy the input first */
+        status = NmTrioWait(A, Dev, &in, (rknpu_mcdm_trio_wait_out *)Req->Out);
+        if (NT_SUCCESS(status))
+            *Info = sizeof(rknpu_mcdm_trio_wait_out);
+        return status;
+    } else if (Code == IOCTL_RKNPU_MCDM_TRIO_INFO) {
+        if (Req->Out == NULL || Req->OutLen < sizeof(rknpu_mcdm_trio_info))
+            return STATUS_BUFFER_TOO_SMALL;
+        NmTrioInfo(A, Dev, (rknpu_mcdm_trio_info *)Req->Out);
+        *Info = sizeof(rknpu_mcdm_trio_info);
+        return STATUS_SUCCESS;
     } else {
         rknpu_mcdm_alloc_in in;
         NTSTATUS status;
@@ -266,7 +297,8 @@ NmEscape(
 
     /* the Render path's own codes, answered here */
     if (h->ioctl == IOCTL_RKNPU_MCDM_INFO || h->ioctl == IOCTL_RKNPU_MCDM_ALLOC ||
-        h->ioctl == IOCTL_RKNPU_MCDM_SYNC) {
+        h->ioctl == IOCTL_RKNPU_MCDM_SYNC || h->ioctl == IOCTL_RKNPU_MCDM_TRIO ||
+        h->ioctl == IOCTL_RKNPU_MCDM_TRIO_WAIT || h->ioctl == IOCTL_RKNPU_MCDM_TRIO_INFO) {
         status = NmMcdmIoctl(a, dev, &req, h->ioctl, &got);
     } else if (h->ioctl == IOCTL_RKNPU_SUBMIT) {
         /* M1: a core whose dxgkrnl queue has work is busy for SUBMIT, and

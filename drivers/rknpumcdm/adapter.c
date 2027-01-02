@@ -312,6 +312,7 @@ NmAddDevice(
     for (n = 0; n < RKNPU_NUM_CORES; n++)
         KeInitializeSpinLock(&a->Npu.Core[n].IntLock);
     NmQueueInit(a);
+    NmTrioInit(a);
     status = NmPageInit(a);
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(a, NM_TAG);
@@ -565,6 +566,7 @@ NmStartDevice(
     NpuClkStart(&a->Npu);
     NmLog(a, L"ClockOfferHz", a->Npu.Clk.OfferHz);
     NmPageStart(a);
+    NmTrioStarting(a);
     status = NmResetStart(a);
     if (!NT_SUCCESS(status)) {
         (VOID)NmStopDevice(a);
@@ -584,6 +586,7 @@ NmStopDevice(
     NM_ADAPTER *a = (NM_ADAPTER *)Context;
 
     NmLog(a, L"Stopped", 1);
+    NmTrioStopping(a);
     NmResetStop(a);
     NmPageStop(a);      /* what was recorded runs while the IOMMU is still there */
     if (a->Started) {
@@ -591,6 +594,7 @@ NmStopDevice(
         NpuLockAcquire(a->Npu.JobLock);
         NpuM3D0Exit(&a->Npu);       /* a running job stopped, IOMMU paging off */
         NpuLockRelease(a->Npu.JobLock);
+        NmTrioCutOff(a);
         NpuClkStop(&a->Npu);
         a->Started = FALSE;
     }
@@ -652,6 +656,7 @@ NmSetPowerState(
         if (State != PowerDeviceD0 && !a->PoweredDown) {
             a->PoweredDown = TRUE;
             NpuMcdmPowerDown(&a->Npu);
+            NmTrioCutOff(a);
         } else if (State == PowerDeviceD0 && a->PoweredDown) {
             NTSTATUS status = NpuMcdmPowerUp(&a->Npu);
             ULONG n;
@@ -822,6 +827,7 @@ NmDpcRoutine(
                 NmNodeKick(a, n);       /* and a dxgkrnl job waiting for that core starts */
         }
     NmResetWakeIfOwed(a);
+    NmTrioDpc(a);
     a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
 }
 

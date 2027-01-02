@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -42,7 +43,7 @@ typedef struct { int Unused; } KTIMER, KDPC, *PKDPC, KAPC_STATE;
 typedef void KDEFERRED_ROUTINE(PKDPC, PVOID, PVOID, PVOID);
 typedef struct test_process { int Refs; } *PEPROCESS;
 typedef struct { ULONG Bits; PULONG Buffer; } RTL_BITMAP;
-typedef struct { ULONG Pages; PFN_NUMBER Pfn[]; } MDL, *PMDL;
+typedef struct { ULONG Pages, MdlFlags; PVOID Va; PFN_NUMBER Pfn[]; } MDL, *PMDL;
 typedef enum { MmCached, MmWriteCombined } MEMORY_CACHING_TYPE;
 typedef void *PDEVICE_OBJECT;
 
@@ -71,6 +72,8 @@ typedef void *PDEVICE_OBJECT;
 #define _Out_writes_(n)
 #define _Out_writes_bytes_(n)
 #define _Out_writes_bytes_all_(n)
+#define _Inout_updates_bytes_(n)
+#define _Function_class_(f)
 
 #define PAGE_SIZE               4096u
 #define PAGE_SHIFT              12
@@ -100,6 +103,10 @@ typedef void *PDEVICE_OBJECT;
 #define STATUS_ACCESS_VIOLATION         S_(0xC0000005u)
 #define STATUS_INVALID_HANDLE           S_(0xC0000008u)
 #define STATUS_INVALID_PARAMETER        S_(0xC000000Du)
+#define STATUS_NO_MEMORY                S_(0xC0000017u)
+#define STATUS_NOT_SUPPORTED            S_(0xC00000BBu)
+#define STATUS_INVALID_USER_BUFFER      S_(0xC00000E8u)
+#define STATUS_DEVICE_DATA_ERROR        S_(0xC000009Cu)
 #define STATUS_INVALID_DEVICE_REQUEST   S_(0xC0000010u)
 #define STATUS_ACCESS_DENIED            S_(0xC0000022u)
 #define STATUS_BUFFER_TOO_SMALL         S_(0xC0000023u)
@@ -120,6 +127,16 @@ typedef void *PDEVICE_OBJECT;
 #define InterlockedIncrement(p) __sync_add_and_fetch((p), 1)
 #define InterlockedDecrement(p) __sync_sub_and_fetch((p), 1)
 #define InterlockedExchange(p, v) __sync_lock_test_and_set((p), (v))
+#define InterlockedIncrement64 InterlockedIncrement
+#define InterlockedAdd(p, v) __sync_add_and_fetch((p), (v))
+#define InterlockedAdd64 InterlockedAdd
+#define InterlockedCompareExchange(p, n, o) __sync_val_compare_and_swap((p), (o), (n))
+#define FIELD_OFFSET(t, f) ((LONG)offsetof(t, f))
+#define ROUND_TO_PAGES(n) (((n) + PAGE_SIZE - 1) & ~(SIZE_T)(PAGE_SIZE - 1))
+#define PAGE_ALIGN(p) ((PVOID)((ULONG_PTR)(p) & ~(ULONG_PTR)(PAGE_SIZE - 1)))
+#define ADDRESS_AND_SIZE_TO_SPAN_PAGES(a, n) ((((ULONG_PTR)(a) & (PAGE_SIZE - 1)) + (n) + PAGE_SIZE - 1) >> PAGE_SHIFT)
+#define MDL_PAGES_LOCKED 2u
+#define THREAD_ALL_ACCESS 0x1FFFFF
 #define KeMemoryBarrier() __sync_synchronize()
 /* cl drops the comma before an empty __VA_ARGS__, which RKNPU_LOG counts on */
 #define DbgPrintEx(id, level, fmt, ...) test_log(fmt __VA_OPT__(,) __VA_ARGS__)
@@ -167,6 +184,32 @@ static inline void ExInitializeFastMutex(FAST_MUTEX *m) { m->Held = 0; }
 void ExAcquireFastMutex(FAST_MUTEX *m);
 void ExReleaseFastMutex(FAST_MUTEX *m);
 
+/* spin locks at DISPATCH_LEVEL, threads (triotest.c) */
+static inline void KeInitializeSpinLock(KSPIN_LOCK *l) { l->Held = 0; }
+static inline void KeAcquireSpinLock(KSPIN_LOCK *l, KIRQL *o) { l->Held++; *o = 0; }
+static inline void KeReleaseSpinLock(KSPIN_LOCK *l, KIRQL o) { l->Held--; (void)o; }
+typedef struct test_thread *PKTHREAD;
+typedef void KSTART_ROUTINE(PVOID);
+extern PVOID test_thread_type;
+#define PsThreadType (&test_thread_type)
+NTSTATUS PsCreateSystemThread(HANDLE *h, ACCESS_MASK a, PVOID oa, HANDLE p, PVOID id, KSTART_ROUTINE *fn, PVOID ctx);
+void PsTerminateSystemThread(NTSTATUS st);
+NTSTATUS ObReferenceObjectByHandle(HANDLE h, ACCESS_MASK a, PVOID type, int mode, PVOID *o, PVOID info);
+NTSTATUS ZwWaitForSingleObject(HANDLE h, BOOLEAN alertable, LARGE_INTEGER *timeout);
+NTSTATUS KeDelayExecutionThread(int mode, BOOLEAN alertable, LARGE_INTEGER *t);
+static inline NTSTATUS ZwClose(HANDLE h) { (void)h; return STATUS_SUCCESS; }
+
+/* who asks */
+typedef struct { PVOID ClientToken; int ImpersonationLevel; } SECURITY_SUBJECT_CONTEXT;
+enum { SecurityImpersonation = 2 };
+static inline int ExGetPreviousMode(void) { return UserMode; }
+static inline void SeCaptureSubjectContext(SECURITY_SUBJECT_CONTEXT *s) { s->ClientToken = NULL; s->ImpersonationLevel = 0; }
+#define SeLockSubjectContext(s) ((void)(s))
+#define SeUnlockSubjectContext(s) ((void)(s))
+#define SeReleaseSubjectContext(s) ((void)(s))
+#define SeQuerySubjectContextToken(s) (s)
+#define SeTokenIsAdmin(t) ((void)(t), TRUE)
+
 /* memory */
 PVOID ExAllocatePool2(ULONG64 flags, SIZE_T n, ULONG tag);
 void ExFreePoolWithTag(PVOID p, ULONG tag);
@@ -183,6 +226,9 @@ PMDL IoAllocateMdl(PVOID va, ULONG n, BOOLEAN second, BOOLEAN quota, PVOID irp);
 void MmBuildMdlForNonPagedPool(PMDL m);
 void IoFreeMdl(PMDL m);
 static inline PPFN_NUMBER MmGetMdlPfnArray(PMDL m) { return m->Pfn; }
+#define MmGetMdlVirtualAddress(m) ((m)->Va)
+#define MmGetMdlByteOffset(m) ((ULONG)((ULONG_PTR)(m)->Va & (PAGE_SIZE - 1)))
+#define MmGetMdlByteCount(m) ((m)->Pages << PAGE_SHIFT)
 
 void RtlInitializeBitMap(RTL_BITMAP *b, PULONG buf, ULONG n);
 void RtlClearAllBits(RTL_BITMAP *b);
@@ -192,8 +238,9 @@ ULONG RtlFindClearBitsAndSet(RTL_BITMAP *b, ULONG n, ULONG hint);
 
 /* processes */
 PEPROCESS PsGetCurrentProcess(void);
-#define ObReferenceObject(p) ((void)((PEPROCESS)(p))->Refs++)
-#define ObDereferenceObject(p) ((void)((PEPROCESS)(p))->Refs--)
+/* a thread has the same first word (triotest.c) */
+#define ObReferenceObject(p) ((void)((PEPROCESS)(PVOID)(p))->Refs++)
+#define ObDereferenceObject(p) ((void)((PEPROCESS)(PVOID)(p))->Refs--)
 void KeStackAttachProcess(PEPROCESS p, KAPC_STATE *s);
 void KeUnstackDetachProcess(KAPC_STATE *s);
 typedef void PROCESS_NOTIFY(HANDLE parent, HANDLE id, BOOLEAN create);

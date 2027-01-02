@@ -2526,6 +2526,20 @@ NpuMcdmCopyStreamsLocked(
     return STATUS_SUCCESS;
 }
 
+/* The core's copy arena in the owner's directory, for a trio job
+ * (rknpumcdm/trio.c) as for SUBMIT. JobLock held, PASSIVE_LEVEL. */
+NTSTATUS
+NpuMcdmArenaEnsure(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ NPU_OWNER Owner,
+    _In_ ULONG N
+    )
+{
+    NTSTATUS status = NpuArenaEnsure(Ctx, NpuOwnerDom(Owner), N);
+
+    return NT_SUCCESS(status) && !Ctx->Core[N].ArenaShadow ? STATUS_INSUFFICIENT_RESOURCES : status;
+}
+
 /*
  * Start a job of copied streams on core N: SUBMIT's bookkeeping and start,
  * minus its locks. The core's interrupt lock held (any IRQL up to the

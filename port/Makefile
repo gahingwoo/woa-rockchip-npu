@@ -237,10 +237,19 @@ $(B)/host/domtest: test/domtest.c test/xport_fake.c $(CHARSIU)/src/job_rk3588.c 
 # misbehave: as rknpu.sys has them, and as rknpumcdm.sys does (test/wdk: the
 # kernel they are compiled against)
 DRV      := $(addprefix $(TOP)/drivers/rknpu/,m3.c iommu.c hw.c)
-DRV_H    := $(wildcard $(TOP)/drivers/rknpu/*.h test/wdk/*.h)
+DRV_H    := $(wildcard $(TOP)/drivers/rknpu/*.h test/wdk/*.h test/drvsim.h)
 $(B)/host/drvtest $(B)/host/drvtest-mcdm: test/drvtest.c $(DRV) $(DRV_H) $(TOP)/include/rknpu_ioctl.h | $(B)/host
 	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -fsanitize=address,undefined \
 	    -Itest/wdk -I$(TOP)/include $(if $(findstring mcdm,$@),-DRKNPU_MCDM) -o $@ test/drvtest.c $(DRV)
+
+# rknpumcdm.sys's own job paths (command.c, escape.c, trio.c) on the same NPU,
+# with a stand-in for dxgkrnl, caches the NPU does not snoop, and the driver's
+# threads
+DRVM     := $(addprefix $(TOP)/drivers/rknpumcdm/,command.c escape.c trio.c)
+$(B)/host/triotest: test/triotest.c $(DRV) $(DRVM) $(DRV_H) $(wildcard $(TOP)/drivers/rknpumcdm/*.h) \
+                    $(TOP)/include/rknpu_ioctl.h $(TOP)/include/rknpu_mcdm.h | $(B)/host
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -fsanitize=address,undefined \
+	    -Itest/wdk -I$(TOP)/include -I$(TOP)/drivers/rknpumcdm -DRKNPU_MCDM -o $@ test/triotest.c $(DRV) $(DRVM) -lpthread
 
 # MCDM M0: the escape tunnel's layout, checks, errnos and a round trip
 # through a stand-in for drivers/rknpumcdm/escape.c
@@ -264,10 +273,10 @@ $(B)/host/topotest: test/topotest.c compat/cpu_topo.h $(CHARSIU)/src/sched.h | $
 
 host: $(B)/host/devtest $(B)/host/charsiu_run-fake $(B)/host/rk3588_gemm_test-fake $(B)/host/escapetest \
       $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake $(B)/host/domtest \
-      $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/npu_cut_test-fake
+      $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/triotest $(B)/host/npu_cut_test-fake
 
 check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topotest $(B)/host/npu_cache_test-fake \
-       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/npu_cut_test-fake
+       $(B)/host/domtest $(B)/host/drvtest $(B)/host/drvtest-mcdm $(B)/host/triotest $(B)/host/npu_cut_test-fake
 	$(B)/host/devtest
 	@# CHARSIU_DEV_STATS: the keys charsiu's device.c prints on Linux, in its order; none without it
 	CHARSIU_DEV_STATS=1 $(B)/host/devtest 2>&1 | grep -Eq '^charsiu devstat os=host driver=fake dev=0 submits=[0-9]+ jobs=[0-9]+ tasks=[0-9]+ submit_us=[0-9]+ waits=[0-9]+ wait_us=[0-9]+ prep_calls=[0-9]+ prep_bytes=[0-9]+ polls=[0-9]+ poll_busy=[0-9]+ poll_us=[0-9]+ finis=[0-9]+ fini_us=[0-9]+ fini_bytes=[0-9]+ allocs=[0-9]+ alloc_bytes=[0-9]+ alloc_us=[0-9]+ '
@@ -286,6 +295,7 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	    test $$? = 1 && grep -q 'CUT: FAILED' $(B)/host/cut.txt
 	$(B)/host/drvtest
 	$(B)/host/drvtest-mcdm
+	$(B)/host/triotest
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \
 	    test $$? = 1 && grep -q '^FAIL: ' $(B)/host/stale.txt
 

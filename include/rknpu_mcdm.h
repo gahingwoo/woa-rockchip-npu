@@ -50,9 +50,17 @@
 #define RKNPU_FN_MCDM_INFO      0x8F0
 #define RKNPU_FN_MCDM_ALLOC     0x8F1
 #define RKNPU_FN_MCDM_SYNC      0x8F2   /* RKNPU_MCDM_CAP_CACHED */
+#define RKNPU_FN_MCDM_TRIO      0x8F3   /* RKNPU_MCDM_CAP_TRIO, and the two after it */
+#define RKNPU_FN_MCDM_TRIO_WAIT 0x8F4
+#define RKNPU_FN_MCDM_TRIO_INFO 0x8F5
 #define IOCTL_RKNPU_MCDM_INFO   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_INFO, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_RKNPU_MCDM_ALLOC  CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_ALLOC, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_RKNPU_MCDM_SYNC   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_SYNC, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_RKNPU_MCDM_TRIO   CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_TRIO, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_RKNPU_MCDM_TRIO_WAIT \
+    CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_TRIO_WAIT, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_RKNPU_MCDM_TRIO_INFO \
+    CTL_CODE(RKNPU_DEVICE_TYPE, RKNPU_FN_MCDM_TRIO_INFO, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 /* rknpu_mcdm_info.caps */
 #define RKNPU_MCDM_CAP_RENDER   0x00000001u /* jobs through D3DKMTRender (IOMMU mode only) */
@@ -62,6 +70,7 @@
 #define RKNPU_MCDM_CAP_STAGES   0x00000010u /* M3: rknpu_mcdm_status has render_us and sched_us */
 /* 0x20 was RKNPU_MCDM_CAP_WIDE (32-byte stream reads, no gain; never released) */
 #define RKNPU_MCDM_CAP_CACHED   0x00000040u /* RKNPU_MCDM_ALLOC_CACHED, RKNPU_MCDM_JOB_SYNC, MCDM_SYNC */
+#define RKNPU_MCDM_CAP_TRIO     0x00000080u /* MCDM_TRIO, MCDM_TRIO_WAIT, MCDM_TRIO_INFO */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -391,6 +400,102 @@ typedef struct rknpu_mcdm_status {
                                          * scheduler */
 } rknpu_mcdm_status;
 
+/*
+ * MCDM_TRIO: up to three jobs, one a core, started by one escape and not by
+ * dxgkrnl. For small jobs, where the way through D3DKMTRender costs as much
+ * as the NPU's work.
+ *
+ * Each job is the command buffer of a Render (rknpu_mcdm_job, its tasks, its
+ * rknpu_mcdm_sync_list), with the same checks and the same cache maintenance.
+ * It belongs to the D3DKMT device that `device` names (MCDM_TRIO_INFO), a
+ * device of the calling process: its streams may only name that device's
+ * heaps. The jobs are taken one after another and each has its own answer in
+ * rknpu_mcdm_trio_out.status: 0, it runs and its rknpu_mcdm_status will come;
+ * anything else, it was not started. STATUS_DEVICE_BUSY is a core that is not
+ * idle, or heaps that Windows is moving: that job goes by D3DKMTRender, which
+ * waits its turn.
+ *
+ * The end of a job is its status record in memory, as on the Render path. A
+ * caller that does not want to spin longer sleeps in MCDM_TRIO_WAIT. A job
+ * that runs for RKNPU_MCDM_TRIO_MAX_MS is stopped by the driver: its record
+ * then says RKNPU_JOB_TIMEOUT.
+ *
+ * dxgkrnl does not know of these jobs. The driver keeps them out of memory
+ * that Windows takes back (drivers/rknpumcdm/trio.c).
+ */
+#define RKNPU_MCDM_TRIO_VERSION 1u
+#define RKNPU_MCDM_TRIO_JOBS    3u
+#define RKNPU_MCDM_TRIO_MAX_MS  1000u
+
+typedef struct rknpu_mcdm_trio_ent {
+    unsigned int device;                /* rknpu_mcdm_trio_info.device of the job's device */
+    unsigned int off;                   /* the job, from the start of rknpu_mcdm_trio_in; a multiple of 8 */
+    unsigned int len;                   /* its bytes, as rknpu_mcdm_job_check wants them */
+    unsigned int reserved;              /* 0 */
+} rknpu_mcdm_trio_ent;
+
+/* MCDM_TRIO, in: this, then the jobs. */
+typedef struct rknpu_mcdm_trio_in {
+    unsigned int version;               /* RKNPU_MCDM_TRIO_VERSION */
+    unsigned int count;                 /* 1 .. RKNPU_MCDM_TRIO_JOBS */
+    unsigned int reserved[2];           /* 0 */
+    rknpu_mcdm_trio_ent job[RKNPU_MCDM_TRIO_JOBS];
+} rknpu_mcdm_trio_in;
+
+/* MCDM_TRIO, out */
+typedef struct rknpu_mcdm_trio_out {
+    unsigned int started;               /* how many run */
+    int status[RKNPU_MCDM_TRIO_JOBS];   /* each job's NTSTATUS */
+    unsigned int drv_us;                /* the driver's own time */
+    unsigned int reserved;
+} rknpu_mcdm_trio_out;
+
+/* MCDM_TRIO_WAIT, in: sleep until the calling device's job has ended. */
+typedef struct rknpu_mcdm_trio_wait_in {
+    unsigned long long seq;             /* the job's */
+    unsigned int core;
+    unsigned int timeout_ms;            /* at most RKNPU_WAIT_MAX_MS */
+} rknpu_mcdm_trio_wait_in;
+
+typedef struct rknpu_mcdm_trio_wait_out {
+    unsigned int ended;                 /* 1: it is not on the core (any more): its record is there */
+    unsigned int reserved;
+} rknpu_mcdm_trio_wait_out;
+
+/* MCDM_TRIO_INFO, out: the calling device's name for MCDM_TRIO, and the
+ * driver's counters since it started. */
+typedef struct rknpu_mcdm_trio_info {
+    unsigned int version;               /* RKNPU_MCDM_TRIO_VERSION */
+    unsigned int device;                /* not 0 */
+    unsigned int started[RKNPU_NUM_CORES];
+    unsigned int completed[RKNPU_NUM_CORES];
+    unsigned int failed[RKNPU_NUM_CORES];       /* a fault, a DMA error, or stopped */
+    unsigned int stopped[RKNPU_NUM_CORES];      /* of those: by the driver */
+    unsigned int busy[RKNPU_NUM_CORES];         /* not started: the core had work, or a reset to come */
+    unsigned int refused;               /* not started: a check failed */
+    unsigned int holds;                 /* times Windows took a heap back and no job could start */
+    unsigned int held_jobs;             /* times a running job was waited for then */
+    unsigned int held_busy;             /* jobs not started because of that */
+} rknpu_mcdm_trio_info;
+
+/* A MCDM_TRIO input of len bytes: 1 if its jobs may be looked at. */
+RKNPU_INLINE int rknpu_mcdm_trio_ok(const rknpu_mcdm_trio_in *t, unsigned int len)
+{
+    unsigned int i;
+
+    if (len < sizeof(*t) || t->version != RKNPU_MCDM_TRIO_VERSION || t->count == 0 ||
+        t->count > RKNPU_MCDM_TRIO_JOBS || t->reserved[0] || t->reserved[1])
+        return 0;
+    for (i = 0; i < t->count; i++) {
+        const rknpu_mcdm_trio_ent *e = &t->job[i];
+
+        if (e->device == 0 || e->reserved || (e->off & 7u) || e->off < sizeof(*t) || e->off > len ||
+            e->len > len - e->off)
+            return 0;
+    }
+    return 1;
+}
+
 /* The status as SUBMIT and WAIT would have said it (for device_rknpu.c). */
 RKNPU_INLINE void rknpu_mcdm_status_to_wait(const rknpu_mcdm_status *s, rknpu_wait_out *o)
 {
@@ -419,6 +524,10 @@ typedef char rknpu_mcdm_alloc_size_check[sizeof(rknpu_mcdm_alloc) == 16 ? 1 : -1
 typedef char rknpu_mcdm_sync_list_size_check[sizeof(rknpu_mcdm_sync_list) == 8 + 8 * 48 ? 1 : -1];
 typedef char rknpu_mcdm_sync_in_size_check[sizeof(rknpu_mcdm_sync_in) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_job_size_check[sizeof(rknpu_mcdm_job) == 32 + 8 * RKNPU_MAX_TASKS ? 1 : -1];
+typedef char rknpu_mcdm_trio_in_size_check[sizeof(rknpu_mcdm_trio_in) == 64 ? 1 : -1];
+typedef char rknpu_mcdm_trio_out_size_check[sizeof(rknpu_mcdm_trio_out) == 24 ? 1 : -1];
+typedef char rknpu_mcdm_trio_wait_size_check[sizeof(rknpu_mcdm_trio_wait_in) == 16 ? 1 : -1];
+typedef char rknpu_mcdm_trio_info_size_check[sizeof(rknpu_mcdm_trio_info) == 84 ? 1 : -1];
 typedef char rknpu_mcdm_status_size_check[sizeof(rknpu_mcdm_status) == 64 ? 1 : -1];
 
 #endif /* RKNPU_MCDM_H */

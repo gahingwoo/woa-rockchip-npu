@@ -312,6 +312,9 @@ static __inline void nmq_reset_done(nmq_node *q, const nmq_ops *ops, nmq_note *n
  * free one 0; NM_SLOT_CAS(p, new, old) is an atomic compare-exchange that
  * returns the old value (InterlockedCompareExchange in the driver).
  */
+#ifndef NM_SLOT_LONG
+#define NM_SLOT_LONG            long
+#endif
 #ifndef NM_SLOT_CAS
 #define NM_SLOT_CAS(p, n, o)    __sync_val_compare_and_swap((p), (o), (n))
 #endif
@@ -320,11 +323,11 @@ static __inline void nmq_reset_done(nmq_node *q, const nmq_ops *ops, nmq_note *n
 #endif
 
 /* A free slot of `slots`, taken with a new generation: its index, or -1. */
-static __inline int nm_slot_try(volatile long *busy, unsigned int slots, volatile long *gen_counter,
+static __inline int nm_slot_try(volatile NM_SLOT_LONG *busy, unsigned int slots, volatile NM_SLOT_LONG *gen_counter,
                                 unsigned int first, unsigned int *gen)
 {
     unsigned int i;
-    long g;
+    NM_SLOT_LONG g;
 
     do
         g = NM_SLOT_INC(gen_counter) & 0x7FFFFFFF;
@@ -341,11 +344,11 @@ static __inline int nm_slot_try(volatile long *busy, unsigned int slots, volatil
 }
 
 /* Free a slot only if it still holds the generation it was taken with. 1 if freed. */
-static __inline int nm_slot_free(volatile long *busy, unsigned int slots, unsigned int slot, unsigned int gen)
+static __inline int nm_slot_free(volatile NM_SLOT_LONG *busy, unsigned int slots, unsigned int slot, unsigned int gen)
 {
     if (slot >= slots || gen == 0)
         return 0;
-    return NM_SLOT_CAS(&busy[slot], 0, (long)gen) == (long)gen;
+    return NM_SLOT_CAS(&busy[slot], 0, (NM_SLOT_LONG)gen) == (NM_SLOT_LONG)gen;
 }
 
 #endif /* NMQUEUE_H */

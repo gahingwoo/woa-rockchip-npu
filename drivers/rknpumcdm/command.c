@@ -60,6 +60,7 @@ NmCreateDevice(
         ExFreePoolWithTag(dev, NM_TAG);
         return STATUS_NO_MEMORY;
     }
+    NmTrioOpen(a, dev);
     InterlockedIncrement(&a->Devices);
     Arg->hDevice = dev;
     return STATUS_SUCCESS;
@@ -76,6 +77,7 @@ NmDestroyDevice(
     NM_DEVICE *dev = (NM_DEVICE *)hDevice;
     NM_ADAPTER *a = dev->Adapter;
 
+    NmTrioClose(a, dev);
     NpuM3FileCleanup(&a->Npu, (NPU_OWNER)dev);
     NpuDomPut(&a->Npu, dev->Dom);
     InterlockedDecrement(&a->Devices);
@@ -264,6 +266,9 @@ NmHeapUnmap(
     PMDL mdl;
     PVOID va;
 
+    /* dxgkrnl has waited for the jobs it knows; the others end here, and
+     * none starts until the pages are out of the IOMMU (trio.c) */
+    NmTrioHold(A);
     /* a cached heap leaves nothing in the caches for pages that go (the
      * NPU is done with them: VidMm unmaps after the last job) */
     if (Al->Bo.Cached && Al->Bo.Kva != NULL)
@@ -277,6 +282,7 @@ NmHeapUnmap(
     Al->Bo.Kva = NULL;
     Al->MappedPages = 0;
     NpuLockRelease(A->Npu.BoLock);
+    NmTrioRelease(A);
     if (mdl) {
         if (va)
             MmUnmapLockedPages(va, mdl);
@@ -704,7 +710,7 @@ NmAllocInfo(
 
 /* The buffer of the device's that holds all of [Addr, Addr + Size), mapped,
  * or NULL. BoLock held. */
-static PNPU_BO
+PNPU_BO
 NmRangeBoLocked(
     _In_ NM_ADAPTER *A,
     _In_ NM_DEVICE *Dev,
@@ -1220,14 +1226,11 @@ NmMarkDmaBuffer(
     Arg->pDmaBuffer = (PUCHAR)Arg->pDmaBuffer + sizeof(ULONG);
 }
 
-static NTSTATUS NmNodeReset(_In_ NM_ADAPTER *A, _In_ ULONG N);
-static VOID NmNodeResetDone(_In_ NM_ADAPTER *A, _In_ ULONG N);
-
 /* A core reset owed since a job faulted (FaultReport 0), or since an escaped
  * job failed or was cut off and nobody waited for it (m3.c Unclean), done
  * while the core is idle, before the next job's streams are checked. The
  * queue starts nothing meanwhile (Resetting). PASSIVE_LEVEL. */
-static VOID
+VOID
 NmNodeResetIfOwed(
     _In_ NM_ADAPTER *A,
     _In_ ULONG N
@@ -1250,8 +1253,6 @@ NmNodeResetIfOwed(
         NmNodeResetDone(A, N);
     }
 }
-
-static ULONG NmQpcToUs(_In_ NM_ADAPTER *A, _In_ LONGLONG Ticks);
 
 /*
  * One job: the command buffer holds an rknpu_mcdm_job. Its streams are
@@ -1456,7 +1457,7 @@ NmPatch(
 
 /* --------------------------------------------------------- the queues */
 
-static ULONG
+ULONG
 NmQpcToUs(
     _In_ NM_ADAPTER *A,
     _In_ LONGLONG Ticks
@@ -1473,7 +1474,7 @@ NmQpcToUs(
  * in the job's allocation list, so VidMm has it mapped until dxgkrnl hears
  * of the completion, which comes after this. Any IRQL.
  */
-static VOID
+VOID
 NmWriteStatus(
     _In_ NM_ADAPTER *A,
     _In_ ULONG N,
@@ -1620,6 +1621,9 @@ NmNodeIsrLocked(
         q->ProgressTasks = j->TasksDone;
         q->ProgressQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     }
+    /* a trio job has ended (trio.c): its status, and the core is free */
+    if (q->Trio.Active && !j->InFlight && j->CompletePending)
+        NmTrioEndLocked(A, N, TRUE);
     /* an escaped job failed (nmqueue.h ResetFirst says why this matters):
      * the reset thread does what its WAIT would, which may never come */
     if (q->S.ResetFirst && !q->S.Running && !j->InFlight && j->CompletePending && !j->FaultReset &&
@@ -2029,6 +2033,7 @@ typedef struct _NM_ABORT {
     NM_ADAPTER *A;
     ULONG Node;
     BOOLEAN Adapter;        /* ResetFromTimeout, not ResetEngine */
+    BOOLEAN Trio;           /* out: a trio job, or what one left, is this reset's too */
     BOOLEAN ResetCore;      /* out: the core was ours (or owed a reset) and is idle */
     ULONG Fence;            /* out: LastAbortedFenceId */
 } NM_ABORT;
@@ -2055,6 +2060,7 @@ NmSyncAbort(
         NmWriteStatus(x->A, x->Node, nmq_head(&q->S), &core->Job);
         core->Job.CompletePending = FALSE;
     }
+    x->Trio = NmTrioAbortLocked(x->A, x->Node);
     x->Fence = nmq_abort(&q->S, x->Adapter, &x->A->QOps, &was);
     /* an escaped job on the core is not ours to reset */
     x->ResetCore = ((was || q->S.NeedReset) && q->EscapeSubmitting == 0 && !core->Job.InFlight &&
@@ -2068,7 +2074,7 @@ NmSyncAbort(
  * table, so a buffer dxgkrnl resubmits runs on the IOMMU without a new
  * render. The queue starts nothing meanwhile (Resetting). PASSIVE_LEVEL.
  */
-static NTSTATUS
+NTSTATUS
 NmNodeReset(
     _In_ NM_ADAPTER *A,
     _In_ ULONG N
@@ -2119,7 +2125,7 @@ NmSyncResetDone(
     return TRUE;
 }
 
-static VOID
+VOID
 NmNodeResetDone(
     _In_ NM_ADAPTER *A,
     _In_ ULONG N
@@ -2152,6 +2158,8 @@ NmNodeRecover(
     if (x.ResetCore && A->Started)
         status = NmNodeReset(A, N);
     NmNodeResetDone(A, N);
+    if (x.Trio)
+        NmTrioAbortDone(A, N);
     *Fence = x.Fence;
     return status;
 }
@@ -2172,7 +2180,8 @@ NmResetOwed(
     const CORE_JOB *j = &A->Npu.Core[N].Job;
 
     /* an escaped job's completion is the DPC's to take first */
-    return q->ResetFirst && q->Resetting && q->NeedReset && !j->InFlight && !j->CompletePending;
+    return q->ResetFirst && q->Resetting && q->NeedReset && !j->InFlight && !j->CompletePending &&
+           A->Node[N].Trio.Owed == 0;       /* trio.c resets after its own jobs */
 }
 
 /* From the DPC, and wherever a start may have failed. IRQL <= DISPATCH_LEVEL. */
@@ -2446,6 +2455,8 @@ NmMcdmInfo(
     Info->paging_preempts = (unsigned int)A->PagingPreempts;
     /* the paging node's work (nmpage.h) */
     Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_CACHED;
+    if (Info->caps & RKNPU_MCDM_CAP_RENDER)
+        Info->caps |= RKNPU_MCDM_CAP_TRIO;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;
     Info->paging_ops_node = (unsigned int)A->PageOpsNode;

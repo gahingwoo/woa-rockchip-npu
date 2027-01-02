@@ -31,6 +31,7 @@
 #include "rknpu_mcdm.h"
 #include "nmpriv.h"
 /* nmqueue.h's slot generations, with the kernel's interlocked operations */
+#define NM_SLOT_LONG            LONG
 #define NM_SLOT_CAS(p, n, o)    InterlockedCompareExchange((p), (n), (o))
 #define NM_SLOT_INC(p)          InterlockedIncrement(p)
 #include "nmqueue.h"
@@ -96,6 +97,9 @@ typedef struct _NM_DEVICE {
     BOOLEAN System;         /* dxgkrnl's own device */
     volatile LONG Escapes;
     PNPU_DOM Dom;           /* its process's NPU directory (npudom.h) */
+    LIST_ENTRY Link;        /* NM_ADAPTER.Devs, with Id (trio.c; JobLock) */
+    ULONG Id;               /* its name in MCDM_TRIO, not 0 */
+    PEPROCESS Process;      /* who made it: compared, never followed */
 } NM_DEVICE;
 
 /*
@@ -158,8 +162,20 @@ typedef nmq_job NM_QJOB;
 typedef nmq_note NM_NOTE;
 #define NM_NOTES_MAX            NMQ_NOTES_MAX
 
+/* A core's job that an escape started (trio.c). The interrupt lock, unless said. */
+typedef struct _NM_TRIO {
+    LONG Active;            /* Job is on the core, or a sleep cut it off */
+    volatile LONG Owed;     /* it failed: 1 the core wants its reset, 2 somebody is at it */
+    NM_DEVICE *Dev;
+    NM_QJOB Job;
+    KEVENT Done;
+    volatile LONG Waiters;  /* threads that want Done */
+    volatile LONG Started, Completed, Failed, Stopped, Busy;
+} NM_TRIO;
+
 typedef struct _NM_NODE {
     nmq_node S;
+    NM_TRIO Trio;
     LONG EscapeSubmitting;  /* escaped SUBMITs in progress on this core (escape.c) */
     volatile LONG Renders, Refused, Resets;
     volatile LONG EmptyRenders;     /* renders with no command (no job) */
@@ -230,6 +246,16 @@ struct _NM_ADAPTER {
     volatile LONG Preempts;
     volatile LONG Resets;
     NM_NODE Node[NM_CORE_NODES];
+    /* MCDM_TRIO (trio.c) */
+    LIST_ENTRY Devs;            /* every NM_DEVICE (JobLock) */
+    ULONG NextDevId;            /* JobLock */
+    LONG TrioHold;              /* heaps are on the move: no trio job starts (BoLock) */
+    BOOLEAN TrioOff;            /* the adapter stops: none starts (JobLock) */
+    BOOLEAN TrioUsed;           /* one has started since the driver was loaded (BoLock) */
+    volatile LONG TrioStarts, TrioAwake, TrioStop;
+    KEVENT TrioWake;
+    PKTHREAD TrioThread;        /* made at the first trio job (JobLock) */
+    volatile LONG TrioRefused, TrioHolds, TrioHeldJobs, TrioHeldBusy;
     volatile LONG64 DxgSeq;     /* the core's job sequence for dxgkrnl jobs */
     volatile LONG Heaps, HeapKib, Maps, Unmaps, OtherSubmits;
     /* the last core-node submission's private data, as dxgkrnl gave it */
@@ -254,7 +280,32 @@ NTSTATUS NmSync(_In_ NM_ADAPTER *A, _In_ PKSYNCHRONIZE_ROUTINE Routine, _In_ PVO
 NTSTATUS APIENTRY NmEscape(IN_CONST_HANDLE hAdapter, const DXGKARG_ESCAPE *Esc);
 BOOLEAN NmCallerAdmitted(_In_ NM_ADAPTER *A, _Out_ BOOLEAN *Admin);
 
+/* trio.c */
+VOID NmTrioInit(_In_ NM_ADAPTER *A);
+VOID NmTrioOpen(_In_ NM_ADAPTER *A, _Inout_ NM_DEVICE *Dev);
+VOID NmTrioClose(_In_ NM_ADAPTER *A, _Inout_ NM_DEVICE *Dev);
+NTSTATUS NmTrioSubmit(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_reads_bytes_(Len) const rknpu_mcdm_trio_in *In,
+                      _In_ ULONG Len, _Out_ rknpu_mcdm_trio_out *Out);
+NTSTATUS NmTrioWait(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_ const rknpu_mcdm_trio_wait_in *In,
+                    _Out_ rknpu_mcdm_trio_wait_out *Out);
+VOID NmTrioInfo(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _Out_ rknpu_mcdm_trio_info *Info);
+VOID NmTrioEndLocked(_In_ NM_ADAPTER *A, _In_ ULONG N, _In_ BOOLEAN Reset);
+BOOLEAN NmTrioAbortLocked(_In_ NM_ADAPTER *A, _In_ ULONG N);
+VOID NmTrioAbortDone(_In_ NM_ADAPTER *A, _In_ ULONG N);
+VOID NmTrioDpc(_In_ NM_ADAPTER *A);
+VOID NmTrioHold(_In_ NM_ADAPTER *A);
+VOID NmTrioRelease(_In_ NM_ADAPTER *A);
+VOID NmTrioCutOff(_In_ NM_ADAPTER *A);
+VOID NmTrioStopping(_In_ NM_ADAPTER *A);
+VOID NmTrioStarting(_In_ NM_ADAPTER *A);
+
 /* command.c */
+ULONG NmQpcToUs(_In_ NM_ADAPTER *A, _In_ LONGLONG Ticks);
+VOID NmWriteStatus(_In_ NM_ADAPTER *A, _In_ ULONG N, _In_ const NM_QJOB *Qj, _In_ const CORE_JOB *J);
+PNPU_BO NmRangeBoLocked(_In_ NM_ADAPTER *A, _In_ NM_DEVICE *Dev, _In_ ULONG Addr, _In_ ULONG Size);
+NTSTATUS NmNodeReset(_In_ NM_ADAPTER *A, _In_ ULONG N);
+VOID NmNodeResetDone(_In_ NM_ADAPTER *A, _In_ ULONG N);
+VOID NmNodeResetIfOwed(_In_ NM_ADAPTER *A, _In_ ULONG N);
 VOID NmQueueInit(_In_ NM_ADAPTER *A);
 NTSTATUS NmPageInit(_In_ NM_ADAPTER *A);
 VOID NmPageStart(_In_ NM_ADAPTER *A);
