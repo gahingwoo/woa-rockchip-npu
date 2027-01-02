@@ -733,6 +733,8 @@ NpuResetCore(
      * and the next render try again); in bypass mode it is tried once. */
     if (ok || !Ctx->Mmu.On)
         core->Unclean = FALSE;
+    else
+        core->Unclean = TRUE;   /* a clean core too: it is parked now (iommu.c), and only this asks for a reset */
     return status;
 }
 
