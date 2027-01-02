@@ -387,6 +387,15 @@ typedef struct _DEVICE_CONTEXT {
     SIZE_T          BoMaxSize;      /* one buffer: RKNPU_BO_MAX_SIZE, or BoMaxTotal (IOMMU) */
     LIST_ENTRY      BoHash[RKNPU_BO_HASH];
 
+#ifdef RKNPU_MCDM
+    /* the SoC's register list by register (rknpu_regcmd.h); BOOLEAN: it is made */
+    BOOLEAN         RcFastOn;
+    rknpu_rc_fast   RcFast;
+    /* NpuMcdmCopyStreamsLocked's time so far, QPC ticks: the copy from the caller's
+     * buffers, the check, the write to where the NPU reads (BoLock) */
+    LONGLONG        StreamTicks[3];
+#endif
+
     /* M7 */
     ULONG           MmuCheck;       /* Device Parameters\NpuMmuCheck, a test: 1 reads the IOMMU for every job */
     ULONG           TaskGapUs;      /* Device Parameters\NpuTaskGapUs, a test: wait before a task starts */

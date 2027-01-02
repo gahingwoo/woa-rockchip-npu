@@ -985,6 +985,8 @@ static void good_round(unsigned tasks)
     NTSTATUS st = trio(pr[2], o, 3, &out);
     int i, r;
 
+    CHECK(out.phase_ns[RKNPU_TP_CHECK] && out.phase_ns[RKNPU_TP_START] && out.phase_ns[RKNPU_TP_REST] < 1000000u,
+          "the phases");
     CHECK(NT_SUCCESS(st) && out.started == 3, "0x%08x, %u started (0x%08x 0x%08x 0x%08x)", (unsigned)st, out.started,
           (unsigned)out.status[0], (unsigned)out.status[1], (unsigned)out.status[2]);
     for (i = 0; i < 3 && NT_SUCCESS(st); i++)

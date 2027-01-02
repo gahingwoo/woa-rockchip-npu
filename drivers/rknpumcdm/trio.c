@@ -50,8 +50,7 @@
  *   exit      dxgkrnl ends the process's escapes, then its heaps (above),
  *             then its devices: NmTrioClose.
  *
- * Locks: JobLock, BoLock, the core's interrupt lock, in that order. Not
- * board-tested.
+ * Locks: JobLock, BoLock, the core's interrupt lock, in that order.
  *
  * Copyright (c) 2027 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -536,7 +535,7 @@ NmTrioKvaLocked(
 
 /*
  * One job: DxgkDdiRender's checks and maintenance, then the start that
- * SubmitCommand would make. STATUS_SUCCESS: it runs. JobLock and BoLock held,
+ * SubmitCommand would make. STATUS_SUCCESS: it runs. Ph: the phases' ticks. JobLock and BoLock held,
  * PASSIVE_LEVEL.
  */
 static NTSTATUS
@@ -544,7 +543,8 @@ NmTrioOneLocked(
     _In_ NM_ADAPTER *A,
     _In_ NM_DEVICE *Dev,
     _In_reads_bytes_(Len) const UCHAR *Cmd,
-    _In_ ULONG Len
+    _In_ ULONG Len,
+    _Inout_updates_(RKNPU_MCDM_TRIO_PHASES) LONGLONG *Ph
     )
 {
     LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -610,11 +610,14 @@ NmTrioOneLocked(
         }
     }
     qj.Invals = sync.invals;
+    qj.RenderQpc = KeQueryPerformanceCounter(NULL).QuadPart;    /* for the phases; 0 again below */
     for (i = 0; i < sync.cleans; i++)
         RknpuDcClean(NmTrioKvaLocked(A, Dev, sync.r[i].npu_address, sync.r[i].size), sync.r[i].size);
 
     qj.SubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
     qj.RenderUs = NmQpcToUs(A, qj.SubmitQpc - t0);
+    Ph[RKNPU_TP_CLEAN] += qj.SubmitQpc - qj.RenderQpc;
+    qj.RenderQpc = 0;
     NpuIntLock(core);
     idle = NmTrioIdleLocked(A, n);      /* dxgkrnl may have put a job on it meanwhile */
     if (idle) {
@@ -632,6 +635,7 @@ NmTrioOneLocked(
         }
     }
     NpuIntUnlock(core);
+    Ph[RKNPU_TP_START] += KeQueryPerformanceCounter(NULL).QuadPart - qj.SubmitQpc;
     if (idle)
         return STATUS_SUCCESS;
     /* a dxgkrnl job that came while the core was held up is started by its
@@ -652,6 +656,7 @@ NmTrioSubmit(
     )
 {
     LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG ph[RKNPU_MCDM_TRIO_PHASES], st[3], sum = 0;
     NM_DEVICE *dev[RKNPU_MCDM_TRIO_JOBS];
     NTSTATUS status = STATUS_SUCCESS;
     ULONG i;
@@ -691,13 +696,16 @@ NmTrioSubmit(
     }
     /* BoLock from here to the last start: NmTrioHold counts on it */
     NpuLockAcquire(A->Npu.BoLock);
+    RtlZeroMemory(ph, sizeof(ph));
+    RtlCopyMemory(st, A->Npu.StreamTicks, sizeof(st));
+    ph[RKNPU_TP_GUARD] = KeQueryPerformanceCounter(NULL).QuadPart - t0;
     for (i = 0; i < In->count; i++) {
         if (NT_SUCCESS(Out->status[i])) {
             if (A->TrioHold != 0) {
                 InterlockedIncrement(&A->TrioHeldBusy);
                 Out->status[i] = STATUS_DEVICE_BUSY;
             } else {
-                Out->status[i] = NmTrioOneLocked(A, dev[i], (const UCHAR *)In + In->job[i].off, In->job[i].len);
+                Out->status[i] = NmTrioOneLocked(A, dev[i], (const UCHAR *)In + In->job[i].off, In->job[i].len, ph);
             }
         }
         if (NT_SUCCESS(Out->status[i]))
@@ -709,11 +717,19 @@ NmTrioSubmit(
         A->TrioUsed = TRUE;     /* NmTrioHold looks at it after it had BoLock */
         InterlockedIncrement(&A->TrioStarts);
     }
+    for (i = 0; i < 3; i++)
+        ph[RKNPU_TP_COPY + i] = A->Npu.StreamTicks[i] - st[i];
     NpuLockRelease(A->Npu.BoLock);
     if (Out->started != 0 && A->TrioAwake == 0 && InterlockedExchange(&A->TrioAwake, 1) == 0)
         KeSetEvent(&A->TrioWake, IO_NO_INCREMENT, FALSE);
     NpuLockRelease(A->Npu.JobLock);
-    Out->drv_us = NmQpcToUs(A, KeQueryPerformanceCounter(NULL).QuadPart - t0);
+    t0 = KeQueryPerformanceCounter(NULL).QuadPart - t0;
+    Out->drv_us = NmQpcToUs(A, t0);
+    for (i = 0; i < RKNPU_TP_REST; i++)
+        sum += ph[i];
+    ph[RKNPU_TP_REST] = t0 > sum ? t0 - sum : 0;
+    for (i = 0; i <= RKNPU_TP_REST; i++)
+        Out->phase_ns[i] = (unsigned int)(ph[i] * 1000000000ll / A->Npu.QpcFreq.QuadPart);
     return STATUS_SUCCESS;
 }
 

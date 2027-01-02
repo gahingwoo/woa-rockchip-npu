@@ -145,12 +145,12 @@ NmMcdmIoctl(
         NTSTATUS status;
 
         if (Req->In == NULL || Req->InLen < sizeof(rknpu_mcdm_trio_in) || Req->Out == NULL ||
-            Req->OutLen < sizeof(out))
+            Req->OutLen < RKNPU_MCDM_TRIO_OUT_V1)
             return STATUS_BUFFER_TOO_SMALL;
         status = NmTrioSubmit(A, Dev, (const rknpu_mcdm_trio_in *)Req->In, (ULONG)Req->InLen, &out);
         if (NT_SUCCESS(status)) {
-            RtlCopyMemory(Req->Out, &out, sizeof(out));
-            *Info = sizeof(out);
+            *Info = Req->OutLen < sizeof(out) ? Req->OutLen : sizeof(out);
+            RtlCopyMemory(Req->Out, &out, *Info);
         }
         return status;
     } else if (Code == IOCTL_RKNPU_MCDM_TRIO_WAIT) {

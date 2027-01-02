@@ -334,7 +334,8 @@ to try is `PatchList` 0 (the table above): restart the device and run
 
 ## MCDM_TRIO: small jobs past dxgkrnl
 
-Off by default. Not run on a board yet.
+Off by default. First board run (TaishanPi 4M, 2027-01-02, Qwen3-0.6B-Q4_0 in
+int8, 5 runs): decode 26.94 tok/s without, 30.82 with it, the same logits.
 
 On the Render path a small job pays for the D3DKMTRender call, dxgkrnl's
 scheduler and the fence signal, on each core. With `CHARSIU_MCDM_TRIO=1`
@@ -347,9 +348,10 @@ the core has other work or a heap is away, is rendered.
 
 dxgkrnl does not know these jobs, so:
 
-- Task Manager's NPU graph does not show them, and there is no cheap way to
-  tell it: dxgkrnl counts only its own packets. The "RK3576 NPU" performance
-  counters, which the driver keeps itself, do count them.
+- Task Manager's NPU graph does not show them. Its numbers come from
+  dxgkrnl's scheduler, which counts only its own packets, and no documented
+  interface takes the running time of other work. The "RK3576 NPU"
+  performance counters, which the driver keeps itself, do count them.
 - The driver keeps them out of memory that Windows takes back. Before a heap
   leaves the NPU's IOMMU no such job can start, and one that runs, on any
   core, is waited for, or after 250 ms stopped and its core reset.
@@ -359,7 +361,8 @@ dxgkrnl does not know these jobs, so:
   core is free. Its engine and adapter resets stop these jobs too.
 - Sleep, a device stop and the end of the process stop them as well.
 
-`CHARSIU_RKNPU_STATS=1` prints two `rknpumcdm trio` lines, and
+`CHARSIU_RKNPU_STATS=1` prints three `rknpumcdm trio` lines (the second says
+where an escape's time goes), and
 `npumcdmtest stats` the driver's counts. The test, with this build's driver
 and programs:
 

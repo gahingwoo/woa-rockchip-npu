@@ -42,6 +42,7 @@
 #include "xport_d3dkmt.h"
 #include "mcdm_heap.h"
 #include "mcdm_trio.h"
+#include "rknpu_regcmd.h"
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 #include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
 #include "nmpage.h"         /* drivers/rknpumcdm: the paging node's work, run on the node */
@@ -1440,6 +1441,66 @@ static void test_cached(void)
     CHECK(!rkx_mcdm_prepped(0, 9, 9) && !rkx_mcdm_prepped(0, 0, 0));    /* never listed */
 }
 
+/* the driver's table of registers says what the list does, entry by entry */
+static int fast_in_bo(void *ctx, unsigned int addr)
+{
+    (void)ctx;
+    return addr >= 0x100000u && addr < 0x200000u;
+}
+
+static void test_fast_one(const rknpu_rc_rules *r)
+{
+    static rknpu_rc_fast f;
+    static const unsigned int vals[4] = { 0, 0x100000u, 0x200000u, 0x1Du };
+    unsigned long long st[3], x = 88172645463325252ull;
+    unsigned int reg, t, v, b0, b1, diff = 0, refused[4] = { 0 };
+    int w0, w1;
+    long i;
+
+    CHECK(rknpu_rc_fast_make(r, &f));
+    /* every register with every block the streams know, and near ones */
+    for (reg = 0; reg < 0x10000u; reg++) {
+        static const unsigned int ts[] = { 0, 0x0201u, 0x0801u, 0x1001u, 0x2001u, 0x0101u, 0x0081u, 0x0041u, 0x0200u, 0x8001u, 0xFFFFu };
+
+        for (t = 0; t < sizeof(ts) / sizeof(ts[0]); t++)
+            for (v = 0; v < 4; v++) {
+                st[0] = 0;
+                st[1] = RKNPU_RC_ENTRY(ts[t], reg, vals[v]);
+                w0 = rknpu_rc_check_stream_rules(r, st, 2, 0, fast_in_bo, 0, &b0, 0);
+                w1 = rknpu_rc_check_stream_fast(r, &f, st, 2, fast_in_bo, 0, &b1);
+                diff += w0 != w1 || b0 != b1;
+                refused[w0]++;
+            }
+    }
+    /* every block with every listed register */
+    for (i = 0; i < (long)r->nallowed; i++)
+        for (t = 0; t < 0x10000u; t++) {
+            st[0] = RKNPU_RC_ENTRY(t, r->allowed[i] & 0xFFFFu, 0x100000u);
+            diff += rknpu_rc_check_stream_rules(r, st, 1, 0, fast_in_bo, 0, &b0, 0) !=
+                    rknpu_rc_check_stream_fast(r, &f, st, 1, fast_in_bo, 0, &b1) || b0 != b1;
+        }
+    /* and streams of listed entries with a bit turned over */
+    for (i = 0; i < 2000000; i++) {
+        unsigned int k;
+
+        for (k = 0; k < 3; k++) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            st[k] = (unsigned long long)r->allowed[x % r->nallowed];
+            st[k] = RKNPU_RC_ENTRY(st[k] >> 16, st[k] & 0xFFFFu, 0x100000u + (unsigned int)(x >> 48));
+        }
+        st[x >> 20 & 1] ^= 1ull << (x >> 30 & 63);
+        diff += rknpu_rc_check_stream_rules(r, st, 3, 0, fast_in_bo, 0, &b0, 0) !=
+                rknpu_rc_check_stream_fast(r, &f, st, 3, fast_in_bo, 0, &b1) || b0 != b1;
+    }
+    CHECK(diff == 0 && refused[0] && refused[1] && refused[2] && refused[3]);
+}
+
+static void test_fast(void)
+{
+    test_fast_one(&rknpu_rc_rules_rk3588);
+    test_fast_one(&rknpu_rc_rules_rk3576);
+}
+
 /* CHARSIU_MCDM_TRIO: what makes a round (mcdm_trio.h), and the frame */
 static void test_trio(void)
 {
@@ -1491,6 +1552,7 @@ int main(void)
     test_temp();
     test_m3();
     test_trio();
+    test_fast();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;

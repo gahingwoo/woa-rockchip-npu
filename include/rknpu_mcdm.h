@@ -442,12 +442,25 @@ typedef struct rknpu_mcdm_trio_in {
     rknpu_mcdm_trio_ent job[RKNPU_MCDM_TRIO_JOBS];
 } rknpu_mcdm_trio_in;
 
+/* rknpu_mcdm_trio_out.phase_ns */
+#define RKNPU_TP_GUARD          0   /* to the first job: the frame, the locks, the registers that say the NPU is on */
+#define RKNPU_TP_COPY           1   /* the streams out of the caller's heaps */
+#define RKNPU_TP_CHECK          2   /* and checked */
+#define RKNPU_TP_WRITE          3   /* and written where the NPU reads them */
+#define RKNPU_TP_CLEAN          4   /* the inputs out of the caches */
+#define RKNPU_TP_START          5   /* the interrupt lock and the registers */
+#define RKNPU_TP_REST           6   /* the jobs' other checks, letting the locks go */
+#define RKNPU_MCDM_TRIO_PHASES  8
+#define RKNPU_MCDM_TRIO_OUT_V1  24u
+
 /* MCDM_TRIO, out */
 typedef struct rknpu_mcdm_trio_out {
     unsigned int started;               /* how many run */
     int status[RKNPU_MCDM_TRIO_JOBS];   /* each job's NTSTATUS */
     unsigned int drv_us;                /* the driver's own time */
     unsigned int reserved;
+    /* where it went, ns, all jobs together: up to here a caller may leave out */
+    unsigned int phase_ns[RKNPU_MCDM_TRIO_PHASES];
 } rknpu_mcdm_trio_out;
 
 /* MCDM_TRIO_WAIT, in: sleep until the calling device's job has ended. */
@@ -525,7 +538,7 @@ typedef char rknpu_mcdm_sync_list_size_check[sizeof(rknpu_mcdm_sync_list) == 8 +
 typedef char rknpu_mcdm_sync_in_size_check[sizeof(rknpu_mcdm_sync_in) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_job_size_check[sizeof(rknpu_mcdm_job) == 32 + 8 * RKNPU_MAX_TASKS ? 1 : -1];
 typedef char rknpu_mcdm_trio_in_size_check[sizeof(rknpu_mcdm_trio_in) == 64 ? 1 : -1];
-typedef char rknpu_mcdm_trio_out_size_check[sizeof(rknpu_mcdm_trio_out) == 24 ? 1 : -1];
+typedef char rknpu_mcdm_trio_out_size_check[sizeof(rknpu_mcdm_trio_out) == RKNPU_MCDM_TRIO_OUT_V1 + 32 ? 1 : -1];
 typedef char rknpu_mcdm_trio_wait_size_check[sizeof(rknpu_mcdm_trio_wait_in) == 16 ? 1 : -1];
 typedef char rknpu_mcdm_trio_info_size_check[sizeof(rknpu_mcdm_trio_info) == 84 ? 1 : -1];
 typedef char rknpu_mcdm_status_size_check[sizeof(rknpu_mcdm_status) == 64 ? 1 : -1];

@@ -914,6 +914,8 @@ static struct {
         unsigned char b[sizeof(rknpu_escape_hdr) + RKX_TRIO_IN_MAX + 8 + sizeof(rknpu_mcdm_trio_out)];
     } buf;
     /* CHARSIU_RKNPU_STATS */
+    unsigned long long own_us;          /* in SUBMIT, this process's part: all but the escape */
+    unsigned long long phase_ns[RKNPU_MCDM_TRIO_PHASES], phased;
     unsigned long long sends, jobs, started, busy, refused, failed, whole, us, drv_us, kept_us, slept;
     struct rkx_mcdm_stages stages;
 } trio;                                 /* zero is SRWLOCK_INIT */
@@ -954,8 +956,14 @@ static void trio_send(void)
     t0 = now_us();
     st = kmt_escape(&kmt, trio.job[0].k->adapter, trio.job[0].k->device, trio.buf.b, rknpu_escape_size(at, sizeof(out)));
     t1 = now_us();
-    if (st >= 0 && h->status >= 0 && h->got >= sizeof(out))
-        memcpy(&out, trio.buf.b + rknpu_escape_out_off(at), sizeof(out));
+    if (st >= 0 && h->status >= 0 && h->got >= RKNPU_MCDM_TRIO_OUT_V1) {
+        memcpy(&out, trio.buf.b + rknpu_escape_out_off(at), h->got < sizeof(out) ? h->got : sizeof(out));
+        if (h->got >= sizeof(out)) {
+            trio.phased++;
+            for (i = 0; i < RKNPU_MCDM_TRIO_PHASES; i++)
+                trio.phase_ns[i] += out.phase_ns[i];
+        }
+    }
     else        /* none of them: asleep, or not a driver for this */
         for (i = 0; i < n; i++)
             out.status[i] = st < 0 ? st : h->status < 0 ? h->status : (LONG)0xC0000001;
@@ -1036,7 +1044,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     rknpu_submit_m7_in m7;
     rknpu_mcdm_sync_list sync;
     unsigned int slot, us = 0;
-    unsigned long long seq;
+    unsigned long long seq, t_in = 0, esc = 0;
     int r = 0, small;
 
     if (inlen < sizeof(s) || outlen < sizeof(o))
@@ -1055,7 +1063,9 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
 
     small = k->trio && s.task_count <= cfg.trio_tasks;
     if (k->trio) {
+        t_in = now_us();
         AcquireSRWLockExclusive(&trio.lock);
+        esc = trio.us;
         /* a job that is not kept ends the round */
         if (!small || rkx_trio_first(&trio.r, s.core))
             trio_send();
@@ -1108,8 +1118,10 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
             k->nouts = 0;
     }
     ReleaseSRWLockExclusive(&k->lock);
-    if (small)
+    if (small) {
+        trio.own_us += now_us() - t_in - (trio.us - esc);
         ReleaseSRWLockExclusive(&trio.lock);
+    }
     if (r)
         return r;
 
@@ -1670,6 +1682,19 @@ static void trio_say(void)
             "rendered instead: %llu busy, %llu refused, %llu failed then too\n",
             cfg.trio_tasks, trio.jobs, trio.sends, trio.whole, (double)trio.us / trio.sends,
             (double)trio.drv_us / trio.sends, (double)trio.kept_us / trio.jobs, trio.busy, trio.refused, trio.failed);
+    if (trio.phased) {
+        double p = 1000.0 * (double)trio.phased, drv = 0;
+        unsigned int i;
+
+        for (i = 0; i <= RKNPU_TP_REST; i++)
+            drv += (double)trio.phase_ns[i] / p;
+        fprintf(stderr, "charsiu: rknpumcdm trio escape, us each: to the driver and back %.1f; guards %.1f, streams copied "
+                "%.1f, checked %.1f, written %.1f, inputs cleaned %.1f, started %.1f, the rest %.1f; this process's part "
+                "of the round's SUBMITs %.1f\n", (double)trio.us / trio.sends - drv,
+                trio.phase_ns[RKNPU_TP_GUARD] / p, trio.phase_ns[RKNPU_TP_COPY] / p, trio.phase_ns[RKNPU_TP_CHECK] / p,
+                trio.phase_ns[RKNPU_TP_WRITE] / p, trio.phase_ns[RKNPU_TP_CLEAN] / p, trio.phase_ns[RKNPU_TP_START] / p,
+                trio.phase_ns[RKNPU_TP_REST] / p, (double)trio.own_us / trio.sends);
+    }
     if (s->jobs)
         fprintf(stderr, "charsiu: rknpumcdm trio stages: %llu jobs, us a job: checks and copy %.1f, NPU %.1f, escape to "
                 "seen %.1f, of it overhead %.1f; %llu slept\n", s->jobs,

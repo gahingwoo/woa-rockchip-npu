@@ -226,6 +226,9 @@ NpuM3DeviceInit(
     KeQueryPerformanceCounter(&Ctx->QpcFreq);
     for (n = 0; n < NpuCores(Ctx); n++)
         KeInitializeEvent(&Ctx->Core[n].Done, NotificationEvent, FALSE);
+#ifdef RKNPU_MCDM
+    Ctx->RcFastOn = rknpu_rc_fast_make(Ctx->Soc->Rules, &Ctx->RcFast) ? TRUE : FALSE;
+#endif
 
     status = NpuLockCreate(Ctx, &Ctx->JobLock);
     if (!NT_SUCCESS(status))
@@ -920,6 +923,13 @@ NpuCheckEntriesLocked(
     unsigned int bad = 0, unlisted = 0;
     int why;
 
+#ifdef RKNPU_MCDM
+    /* the same rules, each register looked up in a table instead of searched */
+    if (Ctx->RcFastOn && !Ctx->AllowUnlisted)
+        why = rknpu_rc_check_stream_fast(Ctx->Soc->Rules, &Ctx->RcFast, (const unsigned long long *)Ent, Count,
+                                         BoLookupInBo, L, &bad);
+    else
+#endif
     why = rknpu_rc_check_stream_rules(Ctx->Soc->Rules, (const unsigned long long *)Ent, Count,
                                       Ctx->AllowUnlisted ? RKNPU_RC_ALLOW_UNLISTED : 0,
                                       BoLookupInBo, L, &bad, &unlisted);
@@ -2481,6 +2491,7 @@ NpuMcdmCopyStreamsLocked(
     BO_LOOKUP l;
     ULONG i, at = 0;
     NTSTATUS status;
+    LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart, t1;
 
     l.Ctx = Ctx;
     l.Owner = Owner;
@@ -2505,11 +2516,17 @@ NpuMcdmCopyStreamsLocked(
             RknpuDcCleanInvalidate((PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes);
             NpuDevCopy(Shadow + at, (PUCHAR)bo->Kva + (t->regcmd - bo->Dma), bytes, TRUE);
         }
+        t1 = KeQueryPerformanceCounter(NULL).QuadPart;
+        Ctx->StreamTicks[0] += t1 - t0;
         status = NpuCheckEntriesLocked(Ctx, &l, (const ULONGLONG *)(Shadow + at), fetched, t->regcmd, N);
         if (!NT_SUCCESS(status))
             return status;
-        *Key = rknpu_rc_cbuf_merge(*Key, rknpu_rc_cbuf_key((const unsigned long long *)(Shadow + at), fetched),
-                                   i == 0);
+        /* which part of a CBUF two cores share; each of the RK3588's has its own */
+        if (Ctx->Soc->Rules->shared_cbuf)
+            *Key = rknpu_rc_cbuf_merge(*Key, rknpu_rc_cbuf_key((const unsigned long long *)(Shadow + at), fetched),
+                                       i == 0);
+        t0 = KeQueryPerformanceCounter(NULL).QuadPart;
+        Ctx->StreamTicks[1] += t0 - t1;
         t->regcmd = DstDma + at;
         at += bytes;
     }
@@ -2523,6 +2540,7 @@ NpuMcdmCopyStreamsLocked(
 #if defined(_M_ARM64)
     __dsb(_ARM64_BARRIER_SY);
 #endif
+    Ctx->StreamTicks[2] += KeQueryPerformanceCounter(NULL).QuadPart - t0;
     return STATUS_SUCCESS;
 }
 

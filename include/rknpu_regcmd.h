@@ -224,6 +224,81 @@ RKNPU_RC_INLINE const char *rknpu_rc_why(int why)
 typedef int (*rknpu_rc_in_bo_fn)(void *ctx, unsigned int addr);
 
 #ifndef RKNPU_RC_NO_ALLOWLIST
+/*
+ * One SoC's list as a table by register, for a check that looks a stream's
+ * every entry up before each job: the same answers as rknpu_rc_listed_in and
+ * rknpu_rc_addr_in (port/test/mcdmtest.c compares them). Every listed
+ * register belongs to one block. 0: not listed; else the block's place in
+ * target[], plus one, and RKNPU_RC_FAST_ADDR for an address register.
+ */
+#define RKNPU_RC_FAST_ADDR      0x80u
+typedef struct rknpu_rc_fast {
+    unsigned short target[8];
+    unsigned char of[16384];            /* by register / 4 */
+} rknpu_rc_fast;
+
+/* 1, or 0 if the list does not fit the table: then there is none. */
+RKNPU_RC_INLINE int rknpu_rc_fast_make(const rknpu_rc_rules *r, rknpu_rc_fast *f)
+{
+    unsigned int i, t, nt = 0;
+
+    for (i = 0; i < sizeof(f->of); i++)
+        f->of[i] = 0;
+    for (i = 0; i < r->nallowed; i++) {
+        unsigned int target = r->allowed[i] >> 16, reg = r->allowed[i] & 0xFFFFu;
+
+        if ((reg & 3u) || f->of[reg / 4])
+            return 0;
+        for (t = 0; t < nt && f->target[t] != target; t++)
+            ;
+        if (t == 8)
+            return 0;
+        if (t == nt)
+            f->target[nt++] = (unsigned short)target;
+        f->of[reg / 4] = (unsigned char)(t + 1);
+    }
+    for (i = 0; i < r->naddr; i++) {
+        if ((r->addr_regs[i] & 3u) || r->addr_regs[i] > 0xFFFFu || !f->of[r->addr_regs[i] / 4])
+            return 0;
+        f->of[r->addr_regs[i] / 4] |= RKNPU_RC_FAST_ADDR;
+    }
+    return 1;
+}
+
+/* rknpu_rc_check_stream_rules() without its flags: a register off the list is
+ * refused. The same answer and the same *bad. */
+RKNPU_RC_INLINE int rknpu_rc_check_stream_fast(const rknpu_rc_rules *rules, const rknpu_rc_fast *f,
+                                               const unsigned long long *ent, unsigned int n,
+                                               rknpu_rc_in_bo_fn in_bo, void *ctx, unsigned int *bad)
+{
+    unsigned int i;
+
+    *bad = 0;
+    for (i = 0; i < n; i++) {
+        unsigned long long e = ent[i];
+        unsigned int reg = RKNPU_RC_REG(e), v = RKNPU_RC_VALUE(e), c;
+
+        if (e == 0)
+            continue;
+        if (rknpu_rc_is_pc_reg(reg)) {
+            if (rules->pc_tail && rknpu_rc_rk3588_tail_ok(e))
+                continue;
+            *bad = i;
+            return RKNPU_RC_BAD_PC;
+        }
+        c = f->of[reg / 4];
+        if (c == 0 || (reg & 3u) || f->target[(c & 0xFu) - 1] != RKNPU_RC_TARGET(e)) {
+            *bad = i;
+            return RKNPU_RC_UNLISTED;
+        }
+        if ((c & RKNPU_RC_FAST_ADDR) && v != 0 && !in_bo(ctx, v)) {
+            *bad = i;
+            return RKNPU_RC_BAD_ADDR;
+        }
+    }
+    return RKNPU_RC_OK;
+}
+
 /* The same over one SoC's rules (the driver, the host models, r88gen). */
 RKNPU_RC_INLINE int rknpu_rc_check_stream_rules(const rknpu_rc_rules *rules, const unsigned long long *ent,
                                                 unsigned int n, unsigned int flags, rknpu_rc_in_bo_fn in_bo,
