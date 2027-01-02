@@ -1527,8 +1527,9 @@ static void test_trio(void)
     rkx_trio_sent(&r);
     rkx_trio_waited(&r);
     CHECK(r.want == 2);                     /* ... and the next round is known */
-    rkx_trio_waited(&r);
-    CHECK(r.want == 2);                     /* two waits in a row are one */
+    CHECK(!rkx_trio_ends(&r, r.no) && !rkx_trio_ends(&r, r.no + 1) && !rkx_trio_ends(&r, 0));  /* nothing of it yet */
+    (void)rkx_trio_keep(&r, 0);
+    CHECK(rkx_trio_ends(&r, r.no + 1) && !rkx_trio_ends(&r, r.no) && !rkx_trio_ends(&r, 0));   /* an older one's wait */
 
     at = rkx_trio_begin(&u.in);
     for (i = 0; i < RKNPU_MCDM_TRIO_JOBS; i++)

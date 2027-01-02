@@ -361,10 +361,10 @@ dxgkrnl does not know these jobs, so:
   core is free. Its engine and adapter resets stop these jobs too.
 - Sleep, a device stop and the end of the process stop them as well.
 
-`CHARSIU_RKNPU_STATS=1` prints three `rknpumcdm trio` lines (the second says
-where an escape's time goes), and
-`npumcdmtest stats` the driver's counts. The test, with this build's driver
-and programs:
+`CHARSIU_RKNPU_STATS=1` prints four `rknpumcdm trio` lines: the jobs, the
+rounds (late ones, ones in parts, slow escapes), where an escape's time goes,
+and the jobs' times. `npumcdmtest stats` prints the driver's counts. The
+test, with this build's driver and programs:
 
 ```
 $env:CHARSIU_MCDM_TRIO = '1'

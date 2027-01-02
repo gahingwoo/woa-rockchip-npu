@@ -784,6 +784,7 @@ static int render_job(struct rkx_kmt *k, const rknpu_submit_in *s, unsigned long
     KMT_SIGNALFROMGPU sg;
     KMT_HANDLE heaps[MCDM_HEAPS_MAX];
     unsigned int nheaps, i, slot = mcdm_status_slot(seq), try, len;
+    unsigned int round = k->pend[slot].round;   /* kept, then rendered: still of its round */
     unsigned long long t0 = 0, t1 = 0, nout;
     UINT64 val;
     LONG st = 0;
@@ -880,6 +881,7 @@ static int render_job(struct rkx_kmt *k, const rknpu_submit_in *s, unsigned long
     memset(&k->pend[slot], 0, sizeof(k->pend[slot]));
     k->pend[slot].seq = seq;
     k->pend[slot].core = s->core;
+    k->pend[slot].round = round;
     k->pend[slot].fence = val;
     k->pend[slot].t0 = t0;
     k->pend[slot].render_us = (unsigned int)(t1 - t0);
@@ -889,6 +891,11 @@ static int render_job(struct rkx_kmt *k, const rknpu_submit_in *s, unsigned long
         k->deepest = nout;
     *us = (unsigned int)(t1 - t0);
     return 0;
+}
+
+static int status_ready(struct rkx_kmt *k, unsigned int slot, unsigned long long seq)
+{
+    return *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) == seq;
 }
 
 /* ------------------------------------------------- CHARSIU_MCDM_TRIO */
@@ -914,6 +921,10 @@ static struct {
         unsigned char b[sizeof(rknpu_escape_hdr) + RKX_TRIO_IN_MAX + 8 + sizeof(rknpu_mcdm_trio_out)];
     } buf;
     /* CHARSIU_RKNPU_STATS */
+    /* rounds, and what was not as it should be: sent by a wait for one of their
+     * jobs (how long the last one kept had waited by then), sent in parts; and
+     * escapes over 200 us, jobs seen over 500 us after the NPU's own time */
+    unsigned long long rounds, late, late_us, late_max, split, slow, slow_max, unseen, unseen_max, old_waits;
     unsigned long long own_us;          /* in SUBMIT, this process's part: all but the escape */
     unsigned long long phase_ns[RKNPU_MCDM_TRIO_PHASES], phased;
     unsigned long long sends, jobs, started, busy, refused, failed, whole, us, drv_us, kept_us, slept;
@@ -972,6 +983,9 @@ static void trio_send(void)
     trio.started += out.started;
     trio.whole += out.started == RKNPU_MCDM_TRIO_JOBS;
     trio.us += t1 - t0;
+    trio.slow += t1 - t0 > 200;
+    if (t1 - t0 > trio.slow_max)
+        trio.slow_max = t1 - t0;
     trio.drv_us += out.drv_us;
     for (i = 0; i < n; i++) {
         struct rkx_kmt *k = trio.job[i].k;
@@ -1006,16 +1020,53 @@ static void trio_send(void)
     rkx_trio_sent(&trio.r);
 }
 
-/* Before anything that looks at a job or its buffers. wait: a round ends here. */
-static void trio_flush(int wait)
+/* Before anything that looks at a device's buffers. */
+static void trio_flush(void)
 {
     if (!trio.hot)
         return;
     AcquireSRWLockExclusive(&trio.lock);
     trio_send();
-    if (wait) {
+    ReleaseSRWLockExclusive(&trio.lock);
+}
+
+/*
+ * A WAIT for job seq of k. One of the round being made ends it. An older one
+ * leaves the round to whoever submits it, but for a caller that is going to
+ * sleep, or that has polled for a while: it may be the one that submits.
+ */
+static void trio_wait_for(struct rkx_kmt *k, unsigned int slot, unsigned long long seq, int poll)
+{
+    unsigned int round = 0, n;
+    unsigned long long now;
+
+    if (!trio.hot)
+        return;
+    AcquireSRWLockExclusive(&trio.lock);
+    AcquireSRWLockShared(&k->lock);
+    if (k->pend[slot].seq == seq)
+        round = k->pend[slot].round;
+    ReleaseSRWLockShared(&k->lock);
+    n = trio.r.n;
+    now = now_us();
+    if (rkx_trio_ends(&trio.r, round)) {
+        if (n) {
+            unsigned long long late = now - trio.job[n - 1].t_kept;
+
+            trio.late++;
+            trio.late_us += late;
+            if (late > trio.late_max)
+                trio.late_max = late;
+        }
+        trio_send();
+        trio.rounds++;
+        trio.split += trio.r.parts > 1;
         rkx_trio_waited(&trio.r);
         InterlockedExchange(&trio.hot, 0);
+    } else {
+        trio.old_waits++;
+        if (n && !status_ready(k, slot, seq) && (!poll || now - trio.job[0].t_kept > 30))
+            trio_send();
     }
     ReleaseSRWLockExclusive(&trio.lock);
 }
@@ -1100,6 +1151,7 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
         k->pend[slot].seq = seq;
         k->pend[slot].core = s.core;
         k->pend[slot].trio = 1;
+        k->pend[slot].round = trio.r.no + 1;
         k->nouts = 0;
         whole = rkx_trio_keep(&trio.r, s.core);
         InterlockedExchange(&trio.hot, 1);
@@ -1132,11 +1184,6 @@ static int r_submit(struct rkx_kmt *k, const void *in, unsigned int inlen, void 
     memcpy(out, &o, sizeof(o));
     *got = sizeof(o);
     return 0;
-}
-
-static int status_ready(struct rkx_kmt *k, unsigned int slot, unsigned long long seq)
-{
-    return *(volatile unsigned long long *)(k->status_cpu + slot * sizeof(rknpu_mcdm_status)) == seq;
 }
 
 /*
@@ -1207,7 +1254,7 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
         return esc_wait(k, in, inlen, out, outlen, got);
     slot = mcdm_status_slot(w.seqno);
     if (k->trio)
-        trio_flush(1);
+        trio_wait_for(k, slot, w.seqno, (w.flags & RKNPU_WAIT_POLL) != 0);
     AcquireSRWLockShared(&k->lock);
     p = k->pend[slot];
     ReleaseSRWLockShared(&k->lock);
@@ -1309,7 +1356,12 @@ static int r_wait(struct rkx_kmt *k, const void *in, unsigned int inlen, void *o
         rknpu_mcdm_status_to_wait(&rec, &o);
         if (p.trio) {
             AcquireSRWLockExclusive(&trio.lock);
-            rkx_mcdm_stage_add(&trio.stages, &rec, p.render_us, now_us() - p.t0);
+            el = now_us() - p.t0;
+            rkx_mcdm_stage_add(&trio.stages, &rec, p.render_us, el);
+            el = el > rec.hw_us ? el - rec.hw_us : 0;
+            trio.unseen += el > 500;
+            if (el > trio.unseen_max)
+                trio.unseen_max = el;
             trio.slept += (unsigned int)slept;
             ReleaseSRWLockExclusive(&trio.lock);
         } else {
@@ -1410,7 +1462,7 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
         return r_wait(k, in, inlen, out, outlen, got);
     case IOCTL_RKNPU_FREE_BO:
         if (k->trio)
-            trio_flush(0);
+            trio_flush();
         if (h >= MCDM_BO_HANDLE_BASE) {
             AcquireSRWLockExclusive(&k->lock);
             r = mcdm_free(&k->heap, h);
@@ -1441,7 +1493,7 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
     case IOCTL_RKNPU_PREP_BO:
     case IOCTL_RKNPU_FINI_BO:
         if (k->trio)
-            trio_flush(0);
+            trio_flush();
         if (h >= MCDM_BO_HANDLE_BASE) {
             AcquireSRWLockShared(&k->lock);
             r = r_bo(k, h, NULL) ? 0 : -EINVAL;
@@ -1469,7 +1521,7 @@ static int render_ioctl(struct rkx_kmt *k, unsigned int code, const void *in, un
     case IOCTL_RKNPU_WRITE_BO:
     case IOCTL_RKNPU_READ_BO:
         if (k->trio)
-            trio_flush(0);
+            trio_flush();
         if (h >= MCDM_BO_HANDLE_BASE && inlen >= sizeof(rknpu_bo_io))
             return r_bo_io(k, code, in, inlen, out, outlen, got);
         break;
@@ -1682,6 +1734,11 @@ static void trio_say(void)
             "rendered instead: %llu busy, %llu refused, %llu failed then too\n",
             cfg.trio_tasks, trio.jobs, trio.sends, trio.whole, (double)trio.us / trio.sends,
             (double)trio.drv_us / trio.sends, (double)trio.kept_us / trio.jobs, trio.busy, trio.refused, trio.failed);
+    fprintf(stderr, "charsiu: rknpumcdm trio rounds: %llu; %llu sent only by the wait for them (%.1f us after their last "
+            "SUBMIT, at most %llu), %llu in more than one escape, %llu waits for older jobs; %llu escapes over 200 us "
+            "(at most %llu), %llu jobs seen over 500 us after the NPU's own time (at most %llu)\n", trio.rounds, trio.late,
+            trio.late ? (double)trio.late_us / trio.late : 0.0, trio.late_max, trio.split, trio.old_waits, trio.slow,
+            trio.slow_max, trio.unseen, trio.unseen_max);
     if (trio.phased) {
         double p = 1000.0 * (double)trio.phased, drv = 0;
         unsigned int i;
@@ -1713,7 +1770,7 @@ void rkx_kmt_close(struct rkx_kmt *k)
     if (k->trio) {
         static LONG said;
 
-        trio_flush(1);
+        trio_flush();
         if (stats_on() && trio.sends && InterlockedIncrement(&said) == 1)
             trio_say();
     }

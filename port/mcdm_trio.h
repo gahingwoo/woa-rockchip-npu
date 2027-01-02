@@ -6,8 +6,10 @@
  * does its own share of the work and waits for the cores one after another.
  * So SUBMITs are kept until the round is whole and then go together. What a
  * round is, is learnt: as many SUBMITs as came between two waits the last
- * time. A wait always sends what is kept, so a wrong guess costs one round
- * that starts late or in parts, never a job that does not start.
+ * time. A wait for a job of the round sends what is kept, so a wrong guess
+ * costs one round that starts late or in parts, never a job that does not
+ * start. A wait for an older job does not end a round: charsiu's pool may
+ * collect one round while the next is submitted.
  *
  * No Windows in here: port/test/mcdmtest.c runs it. Not thread-safe: the
  * transport holds a lock.
@@ -40,7 +42,9 @@ struct rkx_trio_round {
     unsigned int n;             /* SUBMITs kept */
     unsigned int cores;         /* theirs, a bit each */
     unsigned int want;          /* how many make a round; 0 is not known yet */
-    unsigned int since;         /* SUBMITs since the last wait, sent ones too */
+    unsigned int since;         /* SUBMITs of this round, sent ones too */
+    unsigned int no;            /* the round being made: a job has the number it was kept with, plus one */
+    unsigned int parts;         /* times some of it was sent */
 };
 
 /* Before a SUBMIT for `core` is kept: 1 if what is kept has to go first. */
@@ -60,16 +64,25 @@ static inline int rkx_trio_keep(struct rkx_trio_round *r, unsigned int core)
 
 static inline void rkx_trio_sent(struct rkx_trio_round *r)
 {
+    r->parts++;
     r->n = 0;
     r->cores = 0;
 }
 
-/* A wait, after what was kept has gone. */
+/* Does a wait for a job kept in round `no` end the round being made? */
+static inline int rkx_trio_ends(const struct rkx_trio_round *r, unsigned int no)
+{
+    return r->since != 0 && no == r->no + 1;
+}
+
+/* It does, and what was kept has gone. */
 static inline void rkx_trio_waited(struct rkx_trio_round *r)
 {
     if (r->since)
         r->want = r->since < RKNPU_MCDM_TRIO_JOBS ? r->since : RKNPU_MCDM_TRIO_JOBS;
     r->since = 0;
+    r->parts = 0;
+    r->no = (r->no + 1) & 0x7FFFFFFFu;
 }
 
 /*

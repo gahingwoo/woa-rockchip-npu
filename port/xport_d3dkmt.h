@@ -438,6 +438,7 @@ struct rkx_pend {
     unsigned long long fence;       /* the fence value that follows it; 0: not signalled yet */
     unsigned long long t0;          /* when the Render call began (us) */
     int trio;                       /* not rendered: 1 kept (mcdm_trio.h), 2 started by MCDM_TRIO */
+    unsigned int round;             /* rkx_trio_round.no + 1 when it was kept; 0 rendered */
     int err;                        /* kept, then it could not be started: what its WAIT answers */
 };
 
