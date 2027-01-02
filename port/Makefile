@@ -92,9 +92,9 @@ $(B)/win/utf8.o: win/utf8.rc win/utf8.manifest | $(B)/win
 
 # charsiu_run's chat line editor (tools/lineedit.c) is termios; win/lineedit_win.c
 # stands in for it with plain lines
-$(B)/win/charsiu_run.exe: win/run_win.c win/chatcmd_win.c win/lineedit_win.c \
+$(B)/win/charsiu_run.exe: $(CHARSIU)/tools/charsiu_run.c $(CHARSIU)/tools/chatcmd.c win/lineedit_win.c \
                           $(CHARSIU)/src/vision.c $(CHARSIU)/src/image.c \
-                          $(LLM_WIN) $(INT4_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | spawn.h win/seps.h $(B)/win
+                          $(LLM_WIN) $(INT4_WIN) $(DEV_WIN) $(LIBM_WOBJ) $(B)/win/utf8.o | spawn.h $(B)/win
 	$(WCC) $(CFLAGS_C) $(WDEFS) -o $@ $^ $(WLDFLAGS) $(WRAP)
 
 $(B)/win/charsiu_matmul.exe: $(CHARSIU)/tools/charsiu_matmul.c $(CHARSIU)/src/job.c $(CHARSIU)/src/regcmd.c \
