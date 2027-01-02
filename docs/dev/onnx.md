@@ -1,12 +1,11 @@
 # The NPU for ONNX Runtime programs
 
-Status 2026-12-24: `rknpu_ep.dll`, a plugin for ONNX
-Runtime, gives the RK3588 NPU's matrix products to Windows programs that load
-it. It supports int8 models on the RK3588; the first version gave exact
-results on a TaishanPi 4M and was faster than the CPU only with large weights
-and few rows ([below](#speed)). This version changes how the CPU feeds and
-reads the NPU; it has run on the simulated RK3588 in CI, not on a board. The
-RK3576 is not supported yet.
+Status 2027-01-02: `rknpu_ep.dll`, a plugin for ONNX
+Runtime, gives int8 matrix products and int8 convolutions of Windows programs
+that load it to the RK3588 NPU. Matrix products gave exact results on a
+TaishanPi 4M. For convolutions, the NPU's program was exact and fast on the
+board by itself ([below](#convolutions)); inside ONNX Runtime they have run on
+the simulated RK3588 only, not on a board. The RK3576 is not supported yet.
 
 ## Which programs, on which board
 
@@ -33,9 +32,10 @@ python C:\rknpu\test\test_ep.py C:\rknpu\rknpu_ep.dll --board
 python C:\rknpu\test\test_ep.py C:\rknpu\rknpu_ep.dll --bench
 ```
 
-The first must end in `PASS: 4 groups`. The second prints CPU and NPU times by
-size, and from which size of weights the NPU wins; that sets `min_weights`. In
-your own program:
+The first must end in `PASS: 7 groups`. The second prints CPU and NPU times of
+matrix products and of convolutions by size, which set `min_weights` and
+`min_conv_macs`; `--bench bench_conv` prints the convolutions only. In your
+own program:
 
 ```python
 import onnxruntime as ort
@@ -48,33 +48,51 @@ session = ort.InferenceSession("model_quantized.onnx", so)
 ```
 
 If the list is empty (no NPU, or another program has it), make the session
-without the provider. The model must be a dynamically quantised int8 one, as
+without the provider. The model must be an int8 one: as
 [`quantize_dynamic`](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html)
-writes and many Hugging Face repositories carry as `model_quantized.onnx` or
-`model_int8.onnx`.
+writes it and many Hugging Face repositories carry it, named
+`model_quantized.onnx` or `model_int8.onnx`; or, for convolutions, also as
+`quantize_static` writes it, in either of its two formats.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `cores` | 3 | NPU cores, 1 to 3; the first session decides for the process |
 | `min_weights` | 4194304 | weights with fewer values (K x N) than this stay on the CPU |
 | `min_macs` | not set | instead: products with fewer multiply-adds (rows x K x N) than this stay on the CPU. 0 takes everything |
+| `min_conv_macs` | not set | convolutions with fewer multiply-adds an image than this stay on the CPU. 0 takes everything. Not set: [the rule below](#convolutions) |
 | `verify` | `first` | compare with the CPU: `off`, each node's `first` NPU run, or `always` |
 
 ## What it does
 
-It takes one operator, `MatMulInteger`, with constant int8 or uint8 weights
-(K up to 65536; one zero point for A, one or one a column for B). Everything
-else stays with ONNX Runtime's CPU provider. The NPU returns its raw int32
-sums, so the answer is the CPU's bit for bit. If a job fails, or a check finds
-one wrong cell, the plugin turns the NPU off and the CPU computes that node
-and every later one: the program gets the right answer, slower.
+| Operator | Taken when |
+|---|---|
+| `MatMulInteger` | the weights are constant; K up to 65536; one zero point for A, one or one a column for B |
+| `ConvInteger` | as below; the input's zero point may change from run to run |
+| `QLinearConv` | as below; scales and zero points constant |
+| `DequantizeLinear`, `Conv`, `QuantizeLinear` | as `QLinearConv`, if nothing else reads what is between them, input and output have the same type, int8 inputs have int8 weights, and the bias is an int32 one in units of input scale x weight scale. ONNX Runtime's CPU provider makes a `QLinearConv` of such a group, and the plugin gives that result |
+
+A convolution is taken if it has one group, two dimensions, constant int8 or
+uint8 weights with one scale and zero point or one a kernel, no dilation,
+kernels up to 31 x 31, strides up to 7, borders up to 15 and narrower than the
+kernel, and a channel count and size known when the model is loaded (the number
+of images may be open). Uneven borders, `auto_pad` and a bias are fine.
+Depthwise convolutions, transposed ones, one-dimensional ones, 16-bit and 4-bit
+types, and a `Relu` between `Conv` and `QuantizeLinear` are not taken.
+
+Everything else stays with ONNX Runtime's CPU provider. The NPU returns its raw
+int32 sums, so the answer is the CPU's bit for bit. The CPU adds the zero
+points and the bias and rounds a `QLinearConv` to 8 bits as ONNX Runtime does:
+in floats, half to even. If a job fails, or a check finds one wrong sum, the
+plugin turns the NPU off and the CPU computes that node and every later one:
+the program gets the right answer, slower.
 
 Limits:
 
 - One program at a time: MCDM allows one process, and the plugin holds
   charsiu's NPU lock until the program ends. A second program gets the CPU.
 - With `min_macs`, a node the plugin has taken but finds too small in a run
-  uses the plugin's own CPU loop, not ONNX Runtime's.
+  uses the plugin's own CPU loop, not ONNX Runtime's. So does every node
+  after the NPU was turned off.
 - The library is GPL-2.0. You may load it into any program you run; shipping
   it together with a closed one is a licence question.
 
@@ -153,7 +171,8 @@ the run; ours falls back. We took the idea, none of the code.
 | int8 x int8 to int32, constant weights | RK3588: exact on the board (charsiu's tests), 128 rows a job, any K and N by cutting. RK3576: exact at one row on Linux; several rows need its own unpacking | RK3588 |
 | int4 weights | RK3588: int8 activations; RK3576: fp16 activations. One scale for hundreds of columns | no: ONNX's [`MatMulNBits`](https://github.com/microsoft/onnxruntime/blob/v1.32.0/docs/ContribOperators.md#com.microsoft.MatMulNBits) has one scale for every 32 columns or so, which the NPU would return as many small sums. Converting is possible and not exact |
 | fp16 x fp16, both inputs change (attention) | both chips, inside charsiu; not exact | no |
-| convolution, depthwise, pooling | no. The hardware does them: Mesa runs MobileNet on both chips under Linux | no |
+| int8 convolution, one group | no. The plugin's own program (`onnx/npu_conv.c`) was exact on the RK3588 | RK3588 |
+| depthwise convolution, pooling | no. The hardware does them: Mesa runs MobileNet on both chips under Linux | no |
 | activation, softmax, normalisation | no, the CPU | no |
 
 Measured in CI with `onnx/test/models.py`: one run on ONNX Runtime's CPU
@@ -170,19 +189,23 @@ that machine's, so read it as an order of size, not as the RK3588's.
 | the same with int4 weights | 17213 M | none | 0 | `MatMulNBits`, 79% |
 | Whisper tiny.en encoder, 30 s | 18469 M | 57% (24 nodes) | 10% of 169 ms | attention's float products, 37% (60% of the time); convolution, 5% |
 | Whisper tiny.en decoder, 4 tokens | 1901 M | 93% (8 nodes) | 16% of 18 ms | the output layer, float |
-| MobileNet V2, 224 | 301 M | none | 0 | convolution, 100% |
-| YOLOv10n, 640 | 3379 M | none | 0 | convolution, 99% |
+| MobileNet V2, 224 | 301 M | no product; 35 of 52 convolutions | not measured | depthwise convolution |
+| YOLOv10n, 640 | 3379 M | no product; 69 of 83 convolutions | not measured | depthwise convolution |
 
-all-MiniLM and the Whisper encoder also ran through the plugin on the
-simulated NPU, all 60 nodes, every output bit for bit the CPU provider's.
+With `min_conv_macs` at 0, that is. By default the plugin takes no convolution
+of MobileNet V2 and 32 of YOLOv10n's. all-MiniLM, the Whisper encoder, MobileNet
+V2 and YOLOv10n also ran through the plugin on the simulated NPU, every output
+bit for bit the CPU provider's.
 
-**So the gain today is small.** Even an infinitely fast NPU would make
+**So the gain for language models is small.** Even an infinitely fast NPU would make
 all-MiniLM about 1.3 times and the Whisper encoder about 1.1 times as fast on
 that server, because the rest of the model still runs on the CPU. The server's
 CPU has faster int8 instructions than the RK3588's, so the share on the board
 should be larger (a guess).
 
 ## Speed
+
+### Matrix products
 
 First version on a TaishanPi 4M, `rknpumcdm.sys`, ONNX
 Runtime 1.32.0, `--bench`: milliseconds of one `MatMulInteger`, CPU provider
@@ -212,6 +235,41 @@ memory is much faster, the old output loop was slow only by comparison
 (3.5 ms against 2.4 for 512 x 1024 x 8192 on one thread, packing included), so
 CI does not show what the board gains.
 
+### Convolutions
+
+Measured on an RK3588 under Windows on 2027-01-02, in milliseconds. "NPU" is
+`convtest --bench`, three cores, the program without ONNX Runtime; **it leaves
+out the rounding to 8 bits**. "CPU" is `QLinearConv` in ONNX Runtime 1.32.0's
+CPU provider, four threads, rounding included.
+
+| Input | Kernels | Multiply-adds | NPU: pack + run + read | CPU |
+|---|---|---|---|---|
+| 64 x 40 x 40 | 64 of 3 x 3 | 59 M | 0.11 + 0.14 + 0.06 = 0.31 | 1.25 |
+| 64 x 80 x 80 | 64 of 3 x 3 | 236 M | 0.49 + 0.33 + 0.26 = 1.08 | 4.41 |
+| 128 x 28 x 28 | 256 of 3 x 3, stride 2 | 58 M | 0.11 + 0.19 + 0.03 = 0.33 | 1.18 |
+| 256 x 14 x 14 | 320 of 3 x 3 | 145 M | 0.06 + 0.27 + 0.04 = 0.37 | 2.57 |
+| 3 x 224 x 224 | 64 of 7 x 7, stride 2 | 118 M | 1.56 + 1.17 + 0.78 = 3.51 | 4.36 |
+
+`convtest --board` ran 32 cases there, every sum exact.
+
+**The default rule** comes from this table. A convolution goes to the NPU if an
+image takes at least
+
+- 50 M multiply-adds: nothing below 58 M was measured; and
+- 16 multiply-adds for each byte the CPU packs or reads (one input a core at
+  work, in multiples of 32 channels, and 4 bytes an output cell). The last row
+  has 18 and won narrowly, the others 96 or more. So a first layer of 3
+  channels and large pictures stays on the CPU.
+
+`min_conv_macs` replaces both conditions.
+
+Not measured yet: a convolution through the plugin on a board, with the
+rounding and ONNX Runtime around it; packing with NEON, which this version
+adds; and how much ONNX Runtime's threads help. `--bench bench_conv` prints all
+three. On other shapes the board has only run what `convtest --board` and
+`test_ep.py --board` try; with `verify` at `first`, the default, each node's
+first run on the NPU is compared with the CPU, every sum.
+
 ## Recommendation
 
 **RK3588.** Keep the plugin as the one way in, and let one board run of this
@@ -223,8 +281,9 @@ version decide how far to go:
 2. A model with weights that large: text embedding with a 1024-wide encoder
    (BERT large and its relatives, 1024 x 4096) or Whisper medium. The small
    models in the table above stay faster on the CPU, whatever the plugin does.
-3. Only then fp16 `MatMul` (attention; not exact, so off by default) or int8
-   convolution (1x1 first: it is the product we have).
+3. Only then fp16 `MatMul` (attention; not exact, so off by default).
+   Convolutions are in; `--bench bench_conv` on a board says whether
+   `min_conv_macs` is right, then depthwise ones would come next.
 4. An Arm64EC build; a Windows ML package.
 
 **RK3576.** The same plugin with `rknpu.sys`, no MCDM: Windows ML and ONNX
@@ -240,5 +299,7 @@ ONNX Runtime (use `charsiu`), or any speed before a board run.
 
 `make -C onnx headers win LLVM_MINGW=...` builds the DLL; `make -C onnx headers
 host check` and `onnx/test/test_ep.py` run it on Linux. The tests compare
-every answer with numpy and with the CPU provider, then make a job fail and a
-result wrong on purpose. `CharsiuEpGetStats` counts what ran where.
+every answer with numpy and with the CPU provider, where that has the types,
+then make a job fail and a result wrong on purpose. `convtest` (`.exe` in the
+artifact's `test`) tries the convolution program alone; it takes `--board` and
+`--bench` too. `CharsiuEpGetStats` counts what ran where.
