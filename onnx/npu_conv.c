@@ -271,7 +271,7 @@ static void emit(struct em *e, unsigned reg, uint32_t v)
  * has at most ROWS rows, and the chip still starts it: every job ended.
  *
  * On an RK3588 (2027-01-02, convtest) smaller numbers gave wrong sums now and
- * then, always from the first or second output row of the image or of a task:
+ * then, from the first or second output row of the image on:
  *
  *   the task's rows + 1, charsiu's for the int32 output
  *       86 x 29 x 12, 38 kernels of 3 x 3, stride 2 down, a top border of 2:

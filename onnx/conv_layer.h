@@ -47,15 +47,35 @@ void conv_unpack(struct gemm_dev *d, struct conv_mat *t);
 uint64_t conv_moved(const struct conv_shape *s, unsigned cores);
 
 /*
+ * Where a task starts is where this NPU has given wrong sums (npu_conv.c,
+ * grains()). So conv_run() can compute the first CONV_CHECK_ROWS output rows of
+ * every task on the CPU too, while the NPU works, and compare: not each sum,
+ * but for each pixel and core the channels' sums, each times an odd number of
+ * its own, added up modulo 2^32. One wrong sum always shows; several in one
+ * pixel cancel about as often as a 32 bit hash collides. Nothing is said about
+ * the other rows.
+ */
+#define CONV_CHECK_ROWS 2u
+
+struct conv_check {
+	int wrong;                      /* out: 1 if the rows differ */
+	uint64_t rows, ns;              /* out, added to: output rows checked, and the CPU's time for it */
+};
+
+/*
  * One image: a is c planes of h x w codes, each less 128 if flip is 0x80; pad
  * is the code the borders read, after that. y: n planes of cells, int32 or
  * bytes as x->scale says.
  *
  * 0, or -1: y is not to be used. After a job that failed the device stays off,
  * as gemm_run has it. Its time goes to the stages of gemm_times().
+ *
+ * check: NULL, or the check above. If it finds a difference the answer is -1
+ * and the device stays on: what to do is the caller's. y is then what the NPU
+ * gave, for a test that wants to see it.
  */
 int conv_run(struct gemm_dev *d, const struct conv_mat *t, const uint8_t *a, uint8_t flip, int8_t pad,
-	     const struct conv_cells *x, void *y, const struct gemm_par *par);
+	     const struct conv_cells *x, void *y, struct conv_check *check, const struct gemm_par *par);
 
 /*
  * The same on the CPU: the reference and the fallback. q: the kernels in the

@@ -148,7 +148,7 @@ def main():
         npu = ort.InferenceSession(path, so)
         f = feeds(cpu, dims)
         same = all(np.array_equal(x, y) for x, y in zip(cpu.run(None, f), npu.run(None, f)))
-        out = (ctypes.c_uint64 * 10)()
+        out = (ctypes.c_uint64 * 12)()
         ctypes.CDLL(lib).CharsiuEpGetStats(out)
         good = same and out[1] and not out[3] and not out[5]
         bad += not good

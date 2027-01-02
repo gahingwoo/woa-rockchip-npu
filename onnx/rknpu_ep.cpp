@@ -57,6 +57,7 @@ const char kPrefix[] = "ep.charsiuexecutionprovider.";  // ORT's prefix for this
 // for the tests and the curious: CharsiuEpGetStats()
 enum { S_NODES, S_NPU, S_SMALL, S_FALLBACK, S_CHECKED, S_WRONG, S_COUNT };
 std::atomic<uint64_t> g_stats[S_COUNT];
+conv_check g_rows;                      // what conv_run() checked and how long it took; under g_npu.lock
 
 struct Factory : OrtEpFactory {
 	const OrtApi *api;
@@ -89,7 +90,16 @@ struct Options {
 	 */
 	uint64_t min_conv_macs = 58500000;
 	uint64_t conv_per_byte = 64;
-	int verify = 1;                 // 0 off, 1 a node's first NPU run, 2 every run
+	/*
+	 * 0 off, 1 a node's first NPU run, 2 every run; 3 as 1, and on a
+	 * convolution's every run the first rows of each task (conv_layer.h)
+	 */
+	int verify = 3;
+
+	bool whole(bool checked) const
+	{
+		return verify == 2 || (verify && !checked);
+	}
 };
 
 struct Ep : OrtEp {
@@ -785,7 +795,7 @@ void product(Kernel *k, const uint8_t *a, uint8_t flip, size_t m, const gemm_zer
 
 		if (k->mat && !gemm_run(g_npu.dev, k->mat, a, flip, static_cast<unsigned>(m), &zero, c, &par)) {
 			done = true;
-			if (ep->opt.verify == 2 || (ep->opt.verify == 1 && !k->checked)) {
+			if (ep->opt.whole(k->checked)) {
 				std::vector<int32_t> ref(m * r.n);
 
 				gemm_cpu(k->q.data(), r.n, r.k, a, flip, m, &zero, ref.data(), &par);
@@ -979,16 +989,17 @@ bool convolve(ConvKernel *k, const uint8_t *x, int8_t pad, const conv_cells &cel
 	const ConvNode &r = k->node;
 	const uint8_t flip = r.x_unsigned ? 0x80 : 0;
 	const size_t px = static_cast<size_t>(r.oh) * r.ow, count = px * r.s.n;
+	bool wrong = false;
 	{
 		std::lock_guard<std::mutex> hold(g_npu.lock);
 
-		if (k->mat && (ep->opt.verify == 2 || (ep->opt.verify == 1 && !k->checked))) {
+		if (k->mat && ep->opt.whole(k->checked)) {
 			// the sums themselves: 8 bits would hide most of what can be wrong
 			std::vector<int32_t> got(count), ref(count);
 			conv_cells sums = cells;
 
 			sums.scale = nullptr;
-			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &sums, got.data(), &par)) {
+			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &sums, got.data(), nullptr, &par)) {
 				if (conv_layer_cpu(&r.s, k->q.data(), x, flip, pad, &sums, ref.data(), &par))
 					return false;
 				g_stats[S_CHECKED]++;
@@ -1009,12 +1020,27 @@ bool convolve(ConvKernel *k, const uint8_t *x, int8_t pad, const conv_cells &cel
 					std::memcpy(y, ref.data(), count * sizeof(int32_t));
 				return true;
 			}
-		} else if (k->mat && !conv_run(g_npu.dev, k->mat, x, flip, pad, &cells, y, &par)) {
-			g_stats[S_NPU]++;
-			return true;
+		} else if (k->mat) {
+			conv_check *rows = ep->opt.verify == 3 ? &g_rows : nullptr;
+
+			if (rows)
+				rows->wrong = 0;
+			if (!conv_run(g_npu.dev, k->mat, x, flip, pad, &cells, y, rows, &par)) {
+				g_stats[S_NPU]++;
+				return true;
+			}
+			wrong = rows && rows->wrong;
+			if (wrong) {
+				gemm_kill(g_npu.dev);
+				g_stats[S_WRONG]++;
+			}
 		}
-		g_stats[S_FALLBACK]++;
+		if (!wrong)
+			g_stats[S_FALLBACK]++;
 	}
+	if (wrong)
+		say(ep->api, ep->log, ORT_LOGGING_LEVEL_ERROR,
+		    "the NPU gave a wrong result; it is off and the CPU's is used");
 	return !conv_layer_cpu(&r.s, k->q.data(), x, flip, pad, &cells, y, &par);
 }
 
@@ -1300,7 +1326,7 @@ try {
 	Factory *f = static_cast<Factory *>(self);
 	const OrtApi *api = f->api;
 	std::unique_ptr<Ep> ep(new Ep{});
-	std::string verify = option(api, so, "verify", "first");
+	std::string verify = option(api, so, "verify", "rows");
 	std::string weights = option(api, so, "min_weights", ""), macs = option(api, so, "min_macs", "");
 	std::string conv = option(api, so, "min_conv_macs", "");
 	uint64_t cores = 0;
@@ -1320,10 +1346,10 @@ try {
 			return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: min_conv_macs is a number");
 		ep->opt.conv_per_byte = 0;
 	}
-	if (verify != "off" && verify != "first" && verify != "always")
-		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: verify is off, first or always");
+	if (verify != "off" && verify != "rows" && verify != "first" && verify != "always")
+		return api->CreateStatus(ORT_INVALID_ARGUMENT, "charsiu: verify is off, rows, first or always");
 	ep->opt.cores = static_cast<unsigned>(cores);
-	ep->opt.verify = verify == "off" ? 0 : verify == "first" ? 1 : 2;
+	ep->opt.verify = verify == "off" ? 0 : verify == "first" ? 1 : verify == "always" ? 2 : 3;
 	ep->ort_version_supported = ORT_API_VERSION;
 	ep->GetName = ep_name;
 	ep->GetCapability = ep_capability;
@@ -1451,8 +1477,11 @@ EP_EXPORT OrtStatus *ReleaseEpFactory(OrtEpFactory *factory)
  * for it, computed by the CPU because the NPU could not; NPU runs checked
  * against the CPU, and of those wrong. Then the microseconds of the NPU runs by
  * stage: pack, submit, wait, sum (npu_gemm.h says what is in each).
+
+ * Last, of convolutions: output rows checked on the CPU in a run that is not
+ * checked whole, and the microseconds that took, beside the NPU's work mostly.
  */
-EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES])
+EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES + 2])
 {
 	uint64_t ns[GEMM_STAGES];
 
@@ -1462,6 +1491,8 @@ EP_EXPORT void CharsiuEpGetStats(uint64_t out[S_COUNT + GEMM_STAGES])
 		std::lock_guard<std::mutex> hold(g_npu.lock);
 
 		gemm_times(ns);
+		out[S_COUNT + GEMM_STAGES] = g_rows.rows;
+		out[S_COUNT + GEMM_STAGES + 1] = g_rows.ns / 1000;
 	}
 	for (int i = 0; i < GEMM_STAGES; i++)
 		out[S_COUNT + i] = ns[i] / 1000;

@@ -21,7 +21,8 @@
  *                      with another image, because the error comes and goes:
  *                      every border, and narrow and tall images
  *
- *   convtest --soak N  on an RK3588: for N minutes, rounds of those three shapes
+ *   convtest --soak N  on an RK3588: for N minutes, or N runs if an r follows
+ *                      the number (--soak 500000r), rounds of those three shapes
  *                      and 200 random ones, each four times, one round on one
  *                      core and the next on three. Stops only at a job that
  *                      does not end. CONVTEST_SEED: the shapes of another run
@@ -377,13 +378,16 @@ static const unsigned tall[] = { 2, 3, 5, 7 }, heights[] = { 9, 29, 150 };
 
 enum { KERNELS = 38, KERNELS_MOST = 128, TIMES = 4, MANY = 100 };
 
+/* wrong runs, and those of them that the provider's check of each task's first rows saw */
+static unsigned long long all_wrong, all_caught;
+
 /* one shape, several times; -1: a job failed. Else how many runs had a wrong cell */
 static int sweep_one(struct gemm_dev *d, const struct conv_shape *s, unsigned times)
 {
 	static uint32_t add[KERNELS_MOST];
 	const struct conv_cells x = { add, NULL, NULL, 0, 0 };
 	size_t in = (size_t)s->c * s->h * s->w, cells;
-	unsigned oh, ow, wrong[MANY] = { 0 }, runs = 0, c0 = ~0u, c1 = 0;
+	unsigned oh, ow, wrong[MANY] = { 0 }, runs = 0, caught = 0, c0 = ~0u, c1 = 0;
 	struct conv_mat *t;
 	static int8_t *q;
 	int bad = 0;
@@ -404,7 +408,10 @@ static int sweep_one(struct gemm_dev *d, const struct conv_shape *s, unsigned ti
 		for (size_t i = 0; i < in; i++)
 			image[i] = (uint8_t)rnd();
 		memset(got, 0x5a, cells * 4);
-		if (conv_layer_cpu(s, q, image, 0x80, pad, &x, want, NULL) || conv_run(d, t, image, 0x80, pad, &x, got, NULL)) {
+		struct conv_check check = { 0, 0, 0 };
+
+		if (conv_layer_cpu(s, q, image, 0x80, pad, &x, want, NULL) ||
+		    (conv_run(d, t, image, 0x80, pad, &x, got, &check, NULL) && !check.wrong)) {
 			printf("FAIL  %s: the job failed\n", name(s));
 			bad = -1;
 			break;
@@ -419,12 +426,19 @@ static int sweep_one(struct gemm_dev *d, const struct conv_shape *s, unsigned ti
 				c1 = col > c1 ? col : c1;
 			}
 		runs += wrong[k] != 0;
+		caught += wrong[k] && check.wrong;
+		if (check.wrong && !wrong[k]) {
+			printf("FAIL  %s: the check of the first rows found an error where there is none\n", name(s));
+			bad = -1;
+		}
 	}
+	all_wrong += runs;
+	all_caught += caught;
 	if (runs) {
 		printf("wrong %s, output %u x %u: %u of %u runs, cells", name(s), oh, ow, runs, times);
 		for (unsigned k = 0; k < times && k < 8; k++)
 			printf(" %u", wrong[k]);
-		printf("%s; columns %u to %u; rows", times > 8 ? " ..." : "", c0, c1);
+		printf("%s; the provider's check saw %u; columns %u to %u; rows", times > 8 ? " ..." : "", caught, c0, c1);
 		for (unsigned y = 0, n = 0; y < oh; y++)
 			if (rows[y] && n++ < 12)
 				printf(" %u", y);
@@ -635,6 +649,7 @@ static int sweeps(void)
 			bad = plus(bad, borders(d, what));
 	}
 	gemm_close(d);
+	printf("the provider's check of the first rows saw %llu of %llu wrong runs, the controls' too\n", all_caught, all_wrong);
 	if (blind)
 		printf("%d of 6 controls were exact: there this run does not show the error\n", blind);
 	printf(bad < 0 ? "FAIL: stopped\n" : bad ? "FAIL: %d\n" : "PASS\n", bad);
@@ -668,25 +683,26 @@ static struct conv_shape any_shape(void)
 static int soak(const char *minutes)
 {
 	const char *g = getenv("CONVTEST_GRAINS"), *e = getenv("CONVTEST_SEED");
-	double end = atof(minutes) * 60000, t0 = ms(), said = t0;
+	int by_runs = strlen(minutes) && minutes[strlen(minutes) - 1] == 'r';
+	double end = atof(minutes) * (by_runs ? 1 : 60000), t0 = ms(), said = t0;
 	unsigned long long runs = 0, wrong = 0;
 	unsigned shapes_wrong = 0, rounds = 0, first;
 	int r = 0;
 
 	if (!(end > 0))
-		return fprintf(stderr, "convtest --soak MINUTES\n"), 2;
+		return fprintf(stderr, "convtest --soak MINUTES, or RUNS with an r: 500000r\n"), 2;
 	if (g && !grains_word(g))
 		return 2;
 	first = e ? (unsigned)strtoul(e, NULL, 0) : (unsigned)time(NULL);
 	seed = first ? first : 1;
 	printf("grains %s, CONVTEST_SEED=%u\n", g ? g : "full, the provider's", seed);
-	while (r >= 0 && ms() - t0 < end) {
+	while (r >= 0 && (by_runs ? (double)runs : ms() - t0) < end) {
 		unsigned cores = rounds++ % 2 ? CORES : 1;
 		struct gemm_dev *d = gemm_open(cores);
 
 		if (!d)
 			return fprintf(stderr, "the NPU did not open\n"), 2;
-		for (unsigned i = 0; i < COUNT(known) + 200 && ms() - t0 < end; i++) {
+		for (unsigned i = 0; i < COUNT(known) + 200 && (by_runs ? (double)runs : ms() - t0) < end; i++) {
 			struct conv_shape s = i < COUNT(known) ? known[i] : any_shape();
 
 			r = sweep_one(d, &s, TIMES);
@@ -706,6 +722,7 @@ static int soak(const char *minutes)
 		gemm_close(d);
 	}
 	printf("%.1f minutes, %u rounds: %llu runs, %llu wrong, of %u shapes\n", (ms() - t0) / 60000, rounds, runs, wrong, shapes_wrong);
+	printf("the provider's check of the first rows saw %llu of %llu\n", all_caught, all_wrong);
 	printf(r < 0 ? "FAIL: stopped\n" : wrong ? "FAIL\n" : "PASS\n");
 	return r < 0 || wrong;
 }

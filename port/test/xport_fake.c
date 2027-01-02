@@ -49,6 +49,8 @@
  *                        nothing; read when a device is opened
  *   RKNPU_FAKE_STALE     N: every Nth PREP_BO misses the buffer's last line
  *   RKNPU_FAKE_WRONG     N: the Nth SUBMIT's first output word has a bit wrong
+ *   RKNPU_FAKE_WRONG_TASK, _ROW  with RKNPU_FAKE_WRONG: not the first word, but
+ *                        that of this task and output row, both from 0
  *   RKNPU_FAKE_FAIL      N: the Nth SUBMIT and every one after it fails (-EIO)
  *   RKNPU_FAKE_CUT       1: a WAIT of under 10 ms cuts the job off (a job is
  *                        over at its SUBMIT here, so only the answer says so);
@@ -167,6 +169,7 @@ static int m4, m6, m7;          /* m7: answer as the M7 driver (no M8) */
 static unsigned fake_queue = 1;  /* RKNPU_FAKE_QUEUE */
 static unsigned long long n_queued;
 static unsigned long long fail_at, wrong_at, n_asked;     /* RKNPU_FAKE_FAIL, _WRONG */
+static unsigned wrong_task, wrong_row;
 static int fake_cut;
 static unsigned soc = 0x3576u, ncores = 2;      /* RKNPU_FAKE_SOC */
 static const rknpu_rc_rules *rules = &rknpu_rc_rules_rk3576;
@@ -337,6 +340,10 @@ static void init(void)
 	fail_at = e ? strtoull(e, NULL, 0) : 0;
 	e = getenv("RKNPU_FAKE_WRONG");
 	wrong_at = e ? strtoull(e, NULL, 0) : 0;
+	e = getenv("RKNPU_FAKE_WRONG_TASK");
+	wrong_task = e ? (unsigned)atoi(e) : 0;
+	e = getenv("RKNPU_FAKE_WRONG_ROW");
+	wrong_row = e ? (unsigned)atoi(e) : 0;
 	e = getenv("RKNPU_FAKE_CUT");
 	fake_cut = e ? atoi(e) : 0;
 	e = getenv("RKNPU_FAKE_SOC");
@@ -738,12 +745,15 @@ static int do_submit(struct rkx *x, const rknpu_submit_in *in, unsigned inlen, r
 				fprintf(stderr, "rknpu-fake: not computed: %s\n", no);
 				return -EACCES;
 			}
-			for (k = 0; wrong_at && n_asked == wrong_at && !i && k < fetched; k++)
+			for (k = 0; wrong_at && n_asked == wrong_at && i == wrong_task && k < fetched; k++)
 				if (dst[k] && RKNPU_RC_REG(dst[k]) == dst_reg) {
-					struct fbo *o = find_range(x, RKNPU_RC_VALUE(dst[k]), 4);
+					/* a row of the output: its width in atoms of 16 bytes */
+					unsigned row = ((sim_reg(dst, fetched, 0x3014) & 0xffff) + 1) * 16;
+					unsigned at = RKNPU_RC_VALUE(dst[k]) + wrong_row * row;
+					struct fbo *o = find_range(x, at, 4);
 
 					if (o)
-						((unsigned char *)o->dram)[RKNPU_RC_VALUE(dst[k]) - o->addr + 1] ^= 1;
+						((unsigned char *)o->dram)[at - o->addr + 1] ^= 1;
 				}
 		}
 #endif

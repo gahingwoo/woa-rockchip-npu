@@ -31,7 +31,7 @@ from onnx import TensorProto, helper, numpy_helper
 
 EP = "CharsiuExecutionProvider"
 STAGES = ("pack_us", "submit_us", "wait_us", "sum_us")
-STATS = ("nodes", "npu", "small", "fallback", "checked", "wrong") + STAGES
+STATS = ("nodes", "npu", "small", "fallback", "checked", "wrong") + STAGES + ("rows", "rows_us")
 rng = np.random.default_rng(7)
 failed, no_cpu = [], []
 
@@ -111,7 +111,10 @@ def codes(dtype, shape):
 
 def exact(name, m, feeds, want, cpu_too=True, **opts):
     opts.setdefault("min_macs", 0)
-    got = session(m, True, **opts).run(None, feeds)[0]
+    s_ = session(m, True, **opts)
+    got = s_.run(None, feeds)[0]
+    if opts.get("verify") == "rows":            # the first run is checked whole, the next one's first rows
+        got = s_.run(None, feeds)[0]
     level = opts.get("level", "BASIC")
     check(name, got.dtype == want.dtype and got.shape == want.shape, f"{got.shape} {want.shape}")
     check(name + " (numpy)", np.array_equal(got, want), f"{np.sum(got != want)} cells")
@@ -346,7 +349,7 @@ def group_conv():
         name = f"{ta.__name__} {x.shape} x {tb.__name__} {k.shape} {attrs}"
         each = i % 2 == 1                       # a scale, or a zero point, for each kernel
         bias = None if i % 4 == 0 else rng.integers(-200000, 200000, n, np.int32)
-        opts = {"min_conv_macs": 0, "cores": 1 + i % 3, "verify": ("off", "first")[i % 2]}
+        opts = {"min_conv_macs": 0, "cores": 1 + i % 3, "verify": ("off", "rows")[i % 2]}
         zx = codes(ta, ())
         if i % 3 == 0:
             zx, zw = ((None, None), (zx, codes(tb, ())), (codes(ta, (1,)), codes(tb, (1,))), (None, codes(tb, (n,))))[i // 12 % 4]
@@ -363,9 +366,10 @@ def group_conv():
             exact(("QDQ " if qdq else "QLinearConv ") + name, m, feeds, want,
                   level="EXTENDED" if qdq else "BASIC", **opts)
         nodes += 1
-        runs += images
+        runs += images * (1 + i % 2)
     s = stats()
     check("every convolution on the NPU", s["nodes"] == nodes and s["npu"] == runs and not s["fallback"], s)
+    check("first rows checked, none wrong", s["rows"] > 100 and not s["wrong"], s)
 
     # the ends of the types, and halves: 0.5 a step, so that half of all cells lie between two codes
     x, k = codes(np.uint8, (1, 8, 20, 20)), rng.integers(-3, 4, (40, 8, 3, 3), np.int8)
@@ -570,6 +574,37 @@ def group_conv_wrong_result():
     check("it was caught", s["wrong"] == 1 and s["fallback"] >= 1, s)
 
 
+def rare_error(row, seen):
+    """one sum wrong in the 150th of 200 runs, in the second of three tasks that share the image by rows: the first
+    rows of each task are checked on every run, and nothing else is"""
+    x, k = codes(np.uint8, (1, 32, 300, 4)), codes(np.int8, (32, 32, 3, 3))
+    m, feeds, want = conv_integer(x, k, np.uint8(9), None, {"pads": (1,) * 4}, (1,) * 4)
+    s_ = session(m, True, min_conv_macs=0, cores=1)
+    bad = [(i, np.argwhere(y != want)) for i, y in ((i, s_.run(None, feeds)[0]) for i in range(1, 201))
+           if not np.array_equal(y, want)]
+    s = stats()
+    if seen:
+        check(f"row {row} of a later task: every answer is right", not bad, bad)
+        check("it was caught, and the CPU went on", (s["npu"], s["wrong"], s["fallback"]) == (149, 1, 50), s)
+    else:
+        check(f"row {row} of a later task: one wrong sum in one answer", len(bad) == 1 and bad[0][0] == 150 and
+              len(bad[0][1]) == 1 and bad[0][1][0][2] > 2, bad)
+        check("and nobody saw it", (s["npu"], s["wrong"]) == (200, 0), s)
+
+
+def group_conv_row0():
+    rare_error(0, True)
+
+
+def group_conv_row1():
+    rare_error(1, True)
+
+
+def group_conv_row2():
+    """the control, and the check's limit"""
+    rare_error(2, False)
+
+
 def group_conv_wrong_unchecked():
     """the control: one wrong bit in one sum, seen when nobody checks"""
     x, k = codes(np.uint8, (1, 8, 12, 12)), codes(np.int8, (16, 8, 3, 3))
@@ -672,26 +707,33 @@ def group_bench_matmul():
 
 
 def group_bench_conv():
-    """OrtSession.run's time of one QLinearConv, medians of 20; the stages are means of all runs"""
-    print("  QLinearConv: CPU provider ms, NPU ms (of it pack, submit, wait, read and round), CPU / NPU, "
-          "NPU ms on one CPU thread")
+    """OrtSession.run's time of one QLinearConv, medians of 20; the stages are means of 20 runs"""
+    print("  QLinearConv: CPU provider ms, NPU ms without the check (of it pack, submit, wait, read and round), "
+          "CPU / NPU, NPU ms on one CPU thread\n"
+          "    with the check, the default: NPU ms, CPU / NPU; the rows checked a run and the check's own ms; "
+          "what it adds, and how much of what the NPU saves that is")
     for c, h, w, n, size, stride, pad in MEASURED:
         m, feeds, want = bench_conv_model(c, h, w, n, size, stride, pad)
-        ms = []
-        for npu, threads in ((False, 0), (True, 0), (True, 1)):
-            s_ = session(m, npu, threads=threads, **({"min_conv_macs": 0, "verify": "off"} if npu else {}))
+        ms, runs = [], 200 if "--long" in sys.argv else 20
+        for npu, threads, verify in ((False, 0, ""), (True, 0, "off"), (True, 1, "off"), (True, 0, "rows")):
+            s_ = session(m, npu, threads=threads, **({"min_conv_macs": 0, "verify": verify} if npu else {}))
+            s_.run(None, feeds)                 # the first is slower, and checked whole
             before, t = stats(), []
-            for _ in range(21):
+            for _ in range(runs):
                 t0 = time.perf_counter()
                 got = s_.run(None, feeds)[0]
                 t.append((time.perf_counter() - t0) * 1e3)
             check(f"{c} x {h} x {w}, {n} kernels, {'NPU' if npu else 'CPU'}", np.array_equal(got, want))
-            ms.append(sorted(t[1:])[10])
-            if npu and not threads:
-                part = ", ".join(f"{(stats()[x] - before[x]) / 21e3:.3f}" for x in STAGES)
+            ms.append(sorted(t)[runs // 2])
+            spent = {x: (stats()[x] - before[x]) / runs for x in STATS}
+            if npu and not threads and verify == "off":
+                part = ", ".join(f"{spent[x] / 1e3:.3f}" for x in STAGES)
+        adds, saves = ms[3] - ms[1], ms[0] - ms[1]
         print(f"  {c} x {h} x {w}, {n} of {size} x {size}, stride {stride} = {want.size * c * size * size / 1e6:.1f} M: "
-              f"{ms[0]:.3f}, {ms[1]:.3f} ({part}), {ms[0] / ms[1]:.2f}, {ms[2]:.3f}", flush=True)
-    check("on the NPU", not stats()["fallback"], stats())
+              f"{ms[0]:.3f}, {ms[1]:.3f} ({part}), {ms[0] / ms[1]:.2f}, {ms[2]:.3f}\n"
+              f"    {ms[3]:.3f}, {ms[0] / ms[3]:.2f}; {spent['rows']:.0f} rows, {spent['rows_us'] / 1e3:.3f}; "
+              f"{adds:+.3f}, " + (f"{100 * adds / saves:.0f}%" if saves > 0 else "nothing saved"), flush=True)
+    check("on the NPU", not stats()["fallback"] and not stats()["wrong"], stats())
 
 
 SIM = {"RKNPU_FAKE_SOC": "3588", "RKNPU_FAKE_REPORT": "1"}
@@ -709,6 +751,8 @@ GROUPS = {
     "wrong_unchecked": SIM | {"RKNPU_FAKE_WRONG": "1"},
     "conv_job_fails": SIM | {"RKNPU_FAKE_FAIL": "8"},
     "conv_wrong_result": SIM | {"RKNPU_FAKE_WRONG": "7"},
+    **{f"conv_row{i}": SIM | {"RKNPU_FAKE_WRONG": "150", "RKNPU_FAKE_WRONG_TASK": "1", "RKNPU_FAKE_WRONG_ROW": str(i)}
+       for i in range(3)},
     "conv_wrong_unchecked": SIM | {"RKNPU_FAKE_WRONG": "1"},
     "no_npu": {"RKNPU_FAKE_ABSENT": "1"},
     "no_npu:rk3576": {"RKNPU_FAKE_SOC": "3576"},
@@ -726,7 +770,7 @@ if __name__ == "__main__":
         names = ["no_npu"]
     elif "--board" in sys.argv:
         names = ["exact", "left_alone", "network", "conv", "conv_left_alone", "conv_network", "policy"]
-    elif "--bench" in sys.argv:
+    elif "--bench" in sys.argv:          # --long: 200 runs of a convolution instead of 20
         names = [n for n in ("bench_matmul", "bench_conv") if n in sys.argv] or ["bench_matmul", "bench_conv"]
     else:
         names = list(GROUPS)
@@ -734,7 +778,7 @@ if __name__ == "__main__":
     bad = []
     for g in names:
         print(f"{g}:", flush=True)
-        r = subprocess.run([sys.executable, __file__, LIB, "--group", g], env=os.environ | GROUPS.get(g, {}), timeout=1200)
+        r = subprocess.run([sys.executable, __file__, LIB, "--group", g] + ["--long"] * ("--long" in sys.argv), env=os.environ | GROUPS.get(g, {}), timeout=1200)
         print(f"  {'PASS' if r.returncode == 0 else 'FAIL'} ({r.returncode})", flush=True)
         if r.returncode:
             bad.append(g)

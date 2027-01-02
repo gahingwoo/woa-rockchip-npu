@@ -60,7 +60,7 @@ writes it and many Hugging Face repositories carry it, named
 | `min_weights` | 4194304 | weights with fewer values (K x N) than this stay on the CPU |
 | `min_macs` | not set | instead: products with fewer multiply-adds (rows x K x N) than this stay on the CPU. 0 takes everything |
 | `min_conv_macs` | not set | convolutions with fewer multiply-adds an image than this stay on the CPU. 0 takes everything. Not set: [the rule below](#convolutions) |
-| `verify` | `first` | compare with the CPU: `off`, each node's `first` NPU run, or `always` |
+| `verify` | `rows` | compare with the CPU: `off`; each node's `first` NPU run; `rows`, that and a convolution's [first rows](#convolutions) in every run; or `always`, every run whole |
 
 ## What it does
 
@@ -282,9 +282,21 @@ convolution is always right. Measured on one RK3588 with `convtest --sweep`,
 
 The plugin writes 1023. One wrong run in 27636 was found with the value before
 it, so none in as many is not proof; `convtest --soak` runs random shapes for as
-long as it is told, and has not run on a board yet. `verify` = `first` can miss
-an error that comes and goes; `always` checks every run, and costs the CPU's
-time each time.
+long as it is told, and has not run on a board yet.
+
+**The check in every run.** In every shape logged as wrong the
+first wrong row was the first or second of the image. So by
+default (`verify` = `rows`) the CPU works out the first two output rows of each
+task too, in every run, and compares sums over the channels, modulo 2^32, before
+the rounding. If they differ, the CPU computes the node and the NPU is off from
+then on. The CPU does its part while the NPU works. What this costs on a board
+is not measured yet: `--bench bench_conv` prints times with and without it, and
+`CharsiuEpGetStats` counts the rows and the microseconds.
+
+It does not see an error that is only in other rows: on the simulated NPU a
+wrong sum in row 0 or 1 of a later task is caught and the answer is right, and
+one in row 2 gets through. `always` checks every row, and costs the CPU's time
+each time. Matrix products have no such check: `rows` is `first` for them.
 
 ## Recommendation
 
