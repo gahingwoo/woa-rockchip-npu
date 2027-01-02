@@ -593,7 +593,7 @@ static int dxg_start(struct test_file *f, ULONG core)
     int r;
 
     NpuIntLock(&ctx->Core[core]);
-    r = NpuMcdmJobStartLocked(ctx, core, &t, 1, (NPU_OWNER)f, RKNPU_RC_CBUF_ANY, ++seq, now);
+    r = NpuMcdmJobStartLocked(ctx, core, &t, 1, (NPU_OWNER)f, RKNPU_RC_CBUF_ANY, 0, ++seq, now);
     NpuIntUnlock(&ctx->Core[core]);
     return r;
 }

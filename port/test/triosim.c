@@ -178,4 +178,5 @@ int sim_escape(unsigned dev, void *buf, unsigned size)
 
 void sim_spoil(unsigned core, int how) { hw[core].next = how; }
 unsigned long sim_starts(void) { return n_starts; }
-unsigned long sim_wrong(void) { return wrong + n_dirty + n_unpaged + n_used + n_out + (unsigned long)bad; }
+unsigned long sim_chains(void) { return n_chains; }
+unsigned long sim_wrong(void) { return wrong + n_badlink + n_dirty + n_unpaged + n_used + n_out + (unsigned long)bad; }

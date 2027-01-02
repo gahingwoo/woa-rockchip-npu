@@ -336,6 +336,7 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 }
 unsigned int rkx_queue_depth(struct rkx *x) { return rkx_kmt_queue_depth(x->k); }
 void rkx_note_outs(struct rkx *x, const unsigned int *h, unsigned int n) { rkx_kmt_note_outs(x->k, h, n); }
+unsigned int rkx_chain(struct rkx *x) { return rkx_kmt_chain(x->k); }
 const char *rkx_name(struct rkx *x) { (void)x; return "rknpumcdm"; }
 void rkx_pause(unsigned int us) { run(us ? us : 1); }
 void rkx_relax(void) { run(1); }

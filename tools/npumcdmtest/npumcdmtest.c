@@ -254,7 +254,12 @@ static void print_mcdm_info(KMT_HANDLE adapter)
     if (mi.caps & RKNPU_MCDM_CAP_TRIO) {
         rknpu_mcdm_trio_info ti;
 
-        if (trio_info(adapter, &ti))
+        if (trio_info(adapter, &ti) && ti.chains + ti.chain_not != 0)
+            printf("  chains (CHARSIU_MCDM_CHAIN): %u started, %u tasks linked, %u jobs not linked, %u interrupts before "
+                   "the end (PC_TASK_STATUS 0x%x), %u jobs stopped inside one (PC_TASK_STATUS 0x%x, raw 0x%x)\n", ti.chains,
+                   ti.chain_links, ti.chain_not, ti.chain_early, ti.chain_status, ti.chain_stops, ti.chain_stop_task,
+                   ti.chain_stop_raw);
+        if (ti.device)
             printf("  MCDM_TRIO jobs (not dxgkrnl's): started %u/%u/%u, completed %u/%u/%u, failed %u/%u/%u (stopped by the "
                    "driver %u/%u/%u), core busy %u/%u/%u, refused %u; heaps taken back %u times, %u jobs waited for, %u "
                    "not started then\n", ti.started[0], ti.started[1], ti.started[2], ti.completed[0], ti.completed[1],

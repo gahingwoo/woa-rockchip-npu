@@ -36,6 +36,6 @@ extern int (*sim_task)(const unsigned long long *words, unsigned n, void *(*at)(
 /* the next task on a core ends like this (1 never, 2 a fault, 3 a DMA error) */
 void sim_spoil(unsigned core, int how);
 /* counts since sim_on: starts, tasks whose core was not as it should be */
-unsigned long sim_starts(void), sim_wrong(void);
+unsigned long sim_starts(void), sim_chains(void), sim_wrong(void);
 
 #endif

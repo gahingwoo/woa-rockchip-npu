@@ -382,8 +382,15 @@ NpuHwSubmit(
     const rknpu_task *t = &j->Tasks[j->NextTask];
     ULONG base = NpuCoreBase(Ctx, N);
     ULONG sp = S_POINTER_PP_EN | S_POINTER_EXECUTER_PP_EN | S_POINTER_PP_MODE | (S_POINTER_CORE_BIT * N);
+    ULONG con = Ctx->Soc->TaskCon;
 
-    j->NextTask++;
+    /* rknpumcdm on the RK3588: this stream and the ones linked behind it */
+    j->InChain = npu_chain_len(j->NextTask, j->TaskCount, j->Chain);
+    if (j->InChain > 1) {
+        con = (con & ~RK3588_TASK_NUMBER_MASK) | j->InChain;
+        InterlockedIncrement(&Ctx->Chains);
+    }
+    j->NextTask += j->InChain;
     if (Ctx->TaskGapUs)
         KeStallExecutionProcessor(Ctx->TaskGapUs);
     NpuWr(Ctx, base + PC_BASE_ADDRESS, 0x1);
@@ -394,7 +401,7 @@ NpuHwSubmit(
     NpuWr(Ctx, base + PC_INTERRUPT_MASK, Ctx->Soc->JobInts);
     NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, Ctx->Soc->JobInts);
     /* RK3576: v17-0009's layout; RK3588: rocket's (NPU_SOC.TaskCon) */
-    NpuWr(Ctx, base + PC_TASK_CON, Ctx->Soc->TaskCon);
+    NpuWr(Ctx, base + PC_TASK_CON, con);
     NpuWr(Ctx, base + PC_TASK_DMA_BASE_ADDR, 0);
     NpuWr(Ctx, base + PC_OPERATION_ENABLE, 1);
 }
@@ -422,12 +429,34 @@ NpuM3Isr(
         return FALSE;
     ts = NpuRd(Ctx, base + PC_TASK_STATUS);
 
+    /*
+     * A chain has one interrupt, at its end, and PC_TASK_STATUS then reads
+     * NPU_CHAIN_STATUS_DONE: that is what was seen. With any other value it is
+     * not taken for the end: stopped here, the rest of the chain would be
+     * lost, and its writes still to come. The interrupt is cleared and the
+     * chain goes on; if no end follows, the job times out.
+     */
+    if (j->InChain > 1 && ts != NPU_CHAIN_STATUS_DONE && !(raw & (PC_INT_DMA_READ_ERROR | PC_INT_DMA_WRITE_ERROR))) {
+        NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, raw & (PC_INT_DPU_0 | PC_INT_DPU_1));
+        InterlockedIncrement(&Ctx->ChainEarly);
+        InterlockedExchange(&Ctx->ChainStatus, (LONG)ts);
+        j->IsrCount++;
+        /* the end may have come just before the clear, which then took its interrupt */
+        ts = NpuRd(Ctx, base + PC_TASK_STATUS);
+        if (ts != NPU_CHAIN_STATUS_DONE)
+            return TRUE;
+    }
+
     NpuWr(Ctx, base + PC_INTERRUPT_MASK, 0);            /* rocket_job_irq_handler() */
     NpuWr(Ctx, base + PC_OPERATION_ENABLE, 0);          /* rocket_job_handle_irq() */
     NpuWr(Ctx, base + PC_INTERRUPT_CLEAR, PC_INTERRUPT_ALL);
 
     j->IsrCount++;
-    j->TasksDone++;
+    /* a chain that failed is not taken apart: none of its tasks counts */
+    if (j->InChain <= 1)
+        j->TasksDone++;
+    else if (!(raw & (PC_INT_DMA_READ_ERROR | PC_INT_DMA_WRITE_ERROR)))
+        j->TasksDone += j->InChain;
     j->RawStatus = raw;
     j->TaskStatus = ts;
     if (raw & (PC_INT_DMA_READ_ERROR | PC_INT_DMA_WRITE_ERROR)) {
@@ -2477,6 +2506,10 @@ NpuM3FreeAll(
  * NpuCopyStreamsLocked, into Dst (DstDma for the NPU, DstBytes long)
  * instead of the core's arena, checked in Shadow (cached, the driver's
  * own, at least DstBytes). Tasks are rewritten to point at the copies.
+ * *Chain: in, the most tasks a chain may have (RK3588; 0 or 1: none); out, that,
+ * or 1 if the streams were not linked. The links go into Shadow after every
+ * stream has passed the check, and from there into Dst: no process has either
+ * mapped, and for the NPU Dst is read only.
  * BoLock held, PASSIVE_LEVEL.
  */
 NTSTATUS
@@ -2490,13 +2523,15 @@ NpuMcdmCopyStreamsLocked(
     _In_ ULONG DstDma,
     _In_ ULONG DstBytes,
     _Out_writes_bytes_(DstBytes) PUCHAR Shadow,
-    _Out_ ULONG *Key
+    _Out_ ULONG *Key,
+    _Inout_ ULONG *Chain
     )
 {
     BO_LOOKUP l;
     ULONG i, at = 0;
     NTSTATUS status;
     LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart, t1;
+    ULONG cap = Ctx->Soc->Soc == RKNPU_SOC_RK3588 && Count > 1 ? *Chain : 1;
 
     l.Ctx = Ctx;
     l.Owner = Owner;
@@ -2526,6 +2561,10 @@ NpuMcdmCopyStreamsLocked(
         status = NpuCheckEntriesLocked(Ctx, &l, (const ULONGLONG *)(Shadow + at), fetched, t->regcmd, N);
         if (!NT_SUCCESS(status))
             return status;
+        if (cap > 1 && !npu_chain_tail_ok((const unsigned long long *)(Shadow + at), t->regcmd_count)) {
+            cap = 1;                /* the whole job task by task */
+            InterlockedIncrement(&Ctx->ChainNot);
+        }
         /* which part of a CBUF two cores share; each of the RK3588's has its own */
         if (Ctx->Soc->Rules->shared_cbuf)
             *Key = rknpu_rc_cbuf_merge(*Key, rknpu_rc_cbuf_key((const unsigned long long *)(Shadow + at), fetched),
@@ -2535,6 +2574,13 @@ NpuMcdmCopyStreamsLocked(
         t->regcmd = DstDma + at;
         at += bytes;
     }
+    for (i = 0; i < Count; i++)
+        if (npu_chain_goes_on(i, Count, cap)) {
+            npu_chain_link((unsigned long long *)(Shadow + (Tasks[i].regcmd - DstDma)), Tasks[i].regcmd_count,
+                           Tasks[i + 1].regcmd, Tasks[i + 1].regcmd_count);
+            InterlockedIncrement(&Ctx->ChainTasks);
+        }
+    *Chain = cap > 1 ? cap : 1;
     NpuDevCopy(Dst, Shadow, at, FALSE);
     /*
      * Out of this CPU's write buffers, with whatever the caller wrote to its
@@ -2587,6 +2633,7 @@ NpuMcdmJobStartLocked(
     _In_ ULONG Count,
     _In_ NPU_OWNER Owner,
     _In_ ULONG CbufKey,
+    _In_ ULONG Chain,
     _In_ ULONGLONG Seq,
     _In_ LONGLONG SubmitQpc
     )
@@ -2602,6 +2649,7 @@ NpuMcdmJobStartLocked(
     j->NoCrumbs = TRUE;
     j->Copied = TRUE;
     j->CbufKey = CbufKey;
+    j->Chain = Chain;
     RtlCopyMemory(j->Tasks, Tasks, Count * sizeof(rknpu_task));
     InterlockedIncrement(&core->JobsSubmitted);
     /* the owner's directory; FALSE with paging off, or if it did not take */
@@ -2652,6 +2700,12 @@ NpuMcdmJobStopLocked(
         j->FaultStatus |= NpuRd(Ctx, NpuMmuBase(Ctx, N, 1) + RK_MMU_STATUS) << 16;
     j->FaultAddr = NpuRd(Ctx, base + PC_BASE_ADDRESS);
     j->Result = RKNPU_JOB_TIMEOUT;
+    if (j->InChain > 1) {
+        /* nobody knows what this register says there: kept for whoever asks */
+        InterlockedExchange(&Ctx->ChainStopTask, (LONG)j->TaskStatus);
+        InterlockedExchange(&Ctx->ChainStopRaw, (LONG)j->RawStatus);
+        InterlockedIncrement(&Ctx->ChainStops);
+    }
     if (NpuMmuFaultPending(Ctx, N, &iova, &st)) {
         j->Result = RKNPU_JOB_MMU_FAULT;
         j->FaultAddr = iova;

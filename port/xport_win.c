@@ -161,6 +161,11 @@ unsigned int rkx_queue_depth(struct rkx *x)
 	return x && x->k ? rkx_kmt_queue_depth(x->k) : 1;
 }
 
+unsigned int rkx_chain(struct rkx *x)
+{
+	return x && x->k ? rkx_kmt_chain(x->k) : 0;
+}
+
 const char *rkx_name(struct rkx *x)
 {
 	return x && x->k ? "rknpumcdm" : "rknpu";

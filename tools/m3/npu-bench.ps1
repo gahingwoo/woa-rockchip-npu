@@ -38,6 +38,8 @@
 #   uncached   MCDM only: CHARSIU_MCDM_CACHED=0, write-combined heaps
 #   trio       MCDM only: CHARSIU_MCDM_TRIO=1, small jobs past dxgkrnl; not
 #              run unless it is named (-Arms now,trio)
+#   chain, trio-chain   MCDM only: CHARSIU_MCDM_CHAIN=1, up to 4 tasks from
+#              one start; alone, and with trio. Only when named
 #
 # Every arm also pins CHARSIU_KV16=0, CHARSIU_ATTN_PV_FMA=0 and
 # CHARSIU_NPU3588_LATTN=0, whatever -Weights says: the int8 hash was made so.
@@ -133,9 +135,12 @@ $ArmEnv = @{
     'no-pin'  = @{ CHARSIU_WIN_SYSFS = '0' }
     'uncached' = @{ CHARSIU_MCDM_CACHED = '0' }
     'trio'     = @{ CHARSIU_MCDM_TRIO = '1' }
+    'chain'    = @{ CHARSIU_MCDM_CHAIN = '1'; CHARSIU_NPU3588_CHAIN = '2'; CHARSIU_NPU3588_CHAIN_MAX = '4' }
+    'trio-chain' = @{ CHARSIU_MCDM_TRIO = '1'; CHARSIU_MCDM_CHAIN = '1'; CHARSIU_NPU3588_CHAIN = '2'; CHARSIU_NPU3588_CHAIN_MAX = '4' }
 }
-$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'uncached', 'trio')
-$McdmOnly = @('uncached', 'trio')
+$ArmOrder = @('before', 'no-sdot', 'no-pin', 'now', 'uncached', 'trio', 'chain', 'trio-chain')
+$Named = @('trio', 'chain', 'trio-chain')
+$McdmOnly = @('uncached') + $Named
 $Arms = @($Arms | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($a in $Arms) { if ($ArmOrder -notcontains $a) { Say "STOP: no arm '$a' (one of $($ArmOrder -join ', '))"; exit 1 } }
 
@@ -319,7 +324,7 @@ $script:Prof = @()
 $script:Fnv = @{}       # the logits hash of each driver measured in this call
 $script:Wrong = 0       # runs with other weights than asked, or with refused calls
 function Bench([string]$drv) {
-    $list = @($ArmOrder | Where-Object { ($McdmOnly -notcontains $_ -or $drv -eq 'mcdm') -and ($(if ($Arms.Count) { $Arms -contains $_ } else { $_ -ne 'trio' })) })
+    $list = @($ArmOrder | Where-Object { ($McdmOnly -notcontains $_ -or $drv -eq 'mcdm') -and ($(if ($Arms.Count) { $Arms -contains $_ } else { $Named -notcontains $_ })) })
     if (-not $list.Count) { return }
     Say "== ${drv}: $($list -join ', '); $Reps runs each, $Tokens tokens; weights asked: $Weights; big cores at $(Cpu-Mhz) of $FullMhz MHz"
     if (Cpu-Stuck) { return }

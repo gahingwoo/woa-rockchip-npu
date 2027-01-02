@@ -96,6 +96,7 @@ struct rkx_kmt {
     unsigned long long rewaits, unknown;    /* M3b: WAITs answered again from the ring; not at all */
     unsigned long long esc_jobs, esc_sub_us, esc_waits, esc_wait_us, esc_hw_us, esc_busy;    /* M3 escaped jobs */
     struct rkx_mcdm_stages stages;
+    unsigned int chain;                 /* CHARSIU_MCDM_CHAIN, if the driver has it */
     unsigned int trio;                  /* this device's name in MCDM_TRIO; 0: CHARSIU_MCDM_TRIO is off */
     int acct;                           /* and its accounting packets (trio_account) */
     struct {
@@ -134,6 +135,7 @@ static BOOL CALLBACK cfg_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     cfg.rewait = rkx_mcdm_rewait_of(getenv("CHARSIU_MCDM_REWAIT"));
     cfg.trio_tasks = rkx_trio_tasks_of(getenv("CHARSIU_MCDM_TRIO"));
     cfg.acct = !(getenv("CHARSIU_MCDM_TRIO_ACCT") && !strcmp(getenv("CHARSIU_MCDM_TRIO_ACCT"), "0"));
+    cfg.chain = rkx_mcdm_chain_of(getenv("CHARSIU_MCDM_CHAIN"));
     return TRUE;
 }
 
@@ -811,6 +813,7 @@ static int render_job(struct rkx_kmt *k, const rknpu_submit_in *s, unsigned long
     for (try = 0; try < 2; try++) {
         job = (rknpu_mcdm_job *)d->cmd;
         len = rkx_mcdm_pack(job, s, seq, k->status_npu + slot * (unsigned int)sizeof(rknpu_mcdm_status));
+        job->flags |= RKNPU_MCDM_JOB_CHAIN(k->chain);
         if (k->cached) {
             if (d->cmd_size < len + rknpu_mcdm_sync_bytes(sync->cleans + sync->invals))
                 return -E2BIG;
@@ -959,6 +962,7 @@ static void trio_send(void)
 
         len = rkx_mcdm_pack(job, &trio.job[i].s, trio.job[i].seq, k->status_npu +
                             mcdm_status_slot(trio.job[i].seq) * (unsigned int)sizeof(rknpu_mcdm_status));
+        job->flags |= RKNPU_MCDM_JOB_CHAIN(k->chain);
         len = rkx_mcdm_sync_put(job, len, &trio.job[i].sync);
         at = rkx_trio_put(in, at, len, k->trio);
     }
@@ -1684,6 +1688,15 @@ static const char *render_init(struct rkx_kmt *k)
             fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_TRIO is set, but %s: every job is rendered\n",
                     cfg.queue != 1 ? "CHARSIU_MCDM_QUEUE is above 1" : "the driver does not have it");
     }
+    if (cfg.chain) {
+        static LONG said_chain;
+
+        if ((mi.caps & RKNPU_MCDM_CAP_CHAIN) && !cfg.escape_tasks)
+            k->chain = cfg.chain;
+        else if (InterlockedIncrement(&said_chain) == 1)
+            fprintf(stderr, "charsiu: rknpumcdm: CHARSIU_MCDM_CHAIN is set, but %s: one start a task\n",
+                    cfg.escape_tasks ? "CHARSIU_MCDM_ESCAPE_TASKS is too" : "the driver does not have it");
+    }
     k->render = 1;
     return NULL;
 }
@@ -1796,7 +1809,23 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render)
     return k;
 }
 
-/* Once, when the process's last device goes: trio.* is the process's. */
+/* Once a process: what the driver linked, since it started. */
+static void chain_say(struct rkx_kmt *k)
+{
+    static LONG said;
+    rknpu_mcdm_trio_info ti;
+    unsigned int got = 0;
+
+    if (!kmt_ioctl1(k, IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti), &got) && got >= sizeof(ti) &&
+        ti.chains + ti.chain_not != 0 && InterlockedIncrement(&said) == 1)
+        fprintf(stderr, "charsiu: rknpumcdm chains (CHARSIU_MCDM_CHAIN, at most %u tasks), since the driver started: %u "
+                "chains, %u tasks linked behind another; %u jobs not linked (another tail); %u interrupts before a "
+                "chain's end, PC_TASK_STATUS 0x%x at the last; %u jobs stopped inside a chain, PC_TASK_STATUS 0x%x and raw "
+                "status 0x%x at the last\n", k->chain, ti.chains, ti.chain_links, ti.chain_not, ti.chain_early,
+                ti.chain_status, ti.chain_stops, ti.chain_stop_task, ti.chain_stop_raw);
+}
+
+/* Once, when the process's first device goes: trio.* is the process's. */
 static void trio_say(void)
 {
     const struct rkx_mcdm_stages *s = &trio.stages;
@@ -1855,6 +1884,8 @@ void rkx_kmt_close(struct rkx_kmt *k)
         if (stats_on() && trio.sends && InterlockedIncrement(&said) == 1)
             trio_say();
     }
+    if (k->chain && stats_on())
+        chain_say(k);
     if (k->render) {
         if (stats_on())
             fprintf(stderr, "charsiu: rknpumcdm render: %llu jobs, Render %.1f us, signal %.1f us; %llu waits "
@@ -1941,6 +1972,11 @@ void rkx_kmt_note_outs(struct rkx_kmt *k, const unsigned int *h, unsigned int n)
     memcpy(k->outs, h, n * sizeof(h[0]));
     k->nouts = n;
     ReleaseSRWLockExclusive(&k->lock);
+}
+
+unsigned int rkx_kmt_chain(const struct rkx_kmt *k)
+{
+    return k && k->render ? k->chain : 0;
 }
 
 unsigned int rkx_kmt_queue_depth(const struct rkx_kmt *k)

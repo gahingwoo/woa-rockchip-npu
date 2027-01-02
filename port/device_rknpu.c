@@ -432,8 +432,11 @@ static void user_dc_defaults(void)
 		return;
 	done = 1;
 	/*
-	 * A job's tasks as one start, charsiu's default on the RK3588 from
-	 * v0.4.5 on, needs a driver that does it. Ours start task by task.
+	 * charsiu's CHARSIU_NPU3588_CHAIN=1, its default on the RK3588 from
+	 * v0.4.5 on, links a job's tasks itself, and the driver refuses a
+	 * stream that does.
+	 * 2 only asks for it (charsiu_joblist.chained): the driver links them,
+	 * with CHARSIU_MCDM_CHAIN.
 	 */
 	if (!getenv("CHARSIU_NPU3588_CHAIN"))
 		setenv("CHARSIU_NPU3588_CHAIN", "0", 1);
@@ -1368,8 +1371,9 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 	if (!dev || !jobs || !job_count)
 		return -EINVAL;
 	for (i = 0; i < job_count; i++) {
-		if (jobs[i].chained && jobs[i].task_count > 1)
-			return -EINVAL;     /* the driver starts one task at a time */
+		/* asked to start the tasks as one: only where that is what happens */
+		if (jobs[i].chained && jobs[i].task_count > 1 && rkx_chain(dev->x) < 2)
+			return -EINVAL;
 		total += jobs[i].task_count;
 	}
 	if (!total)

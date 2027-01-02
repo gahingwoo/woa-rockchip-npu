@@ -62,6 +62,7 @@ typedef struct nmq_job {
     unsigned int Fence;
     unsigned int TaskCount;     /* 0: an empty entry, completed in its turn */
     unsigned int CbufKey;
+    unsigned int Chain;         /* NM_DMA_PRIV.Chain */
     unsigned int Slot;
     unsigned int SlotGen;       /* the slot's generation when the render took it */
     unsigned int RenderUs;      /* M3: DxgkDdiRender's own time (rknpu_mcdm_status.render_us) */

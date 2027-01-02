@@ -329,7 +329,10 @@ check: $(B)/host/devtest $(B)/host/escapetest $(B)/host/mcdmtest $(B)/host/topot
 	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_TRIO_ACCT=0 $(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=2 $(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 TRIOSIM_EVICT=7 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_CHAIN=1 $(B)/host/trioxtest 2> /dev/null
+	CHARSIU_MCDM_CHAIN=3 TRIOSIM_EVICT=3 $(B)/host/trioxtest 2> /dev/null
 	CHARSIU_MCDM_TRIO=1 $(B)/host/npu_cache_test-trio 1 1
+	CHARSIU_MCDM_TRIO=1 CHARSIU_MCDM_CHAIN=2 $(B)/host/npu_cache_test-trio 1 2
 	RKNPU_FAKE_SOC=3588 RKNPU_FAKE_STALE=100 $(B)/host/npu_cache_test-fake 2 1 > $(B)/host/stale.txt; \
 	    test $$? = 1 && grep -q '^FAIL: ' $(B)/host/stale.txt
 

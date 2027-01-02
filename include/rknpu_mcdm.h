@@ -75,7 +75,8 @@
 #define RKNPU_MCDM_CAP_CACHED   0x00000040u /* RKNPU_MCDM_ALLOC_CACHED, RKNPU_MCDM_JOB_SYNC, MCDM_SYNC */
 #define RKNPU_MCDM_CAP_TRIO     0x00000080u /* MCDM_TRIO, MCDM_TRIO_WAIT, MCDM_TRIO_INFO */
 
-#define RKNPU_MCDM_CAP_ACCT     0x00000200u /* rknpu_mcdm_acct, MCDM_TRIO_ACCT_END (0x100 is chains') */
+#define RKNPU_MCDM_CAP_ACCT     0x00000200u /* rknpu_mcdm_acct, MCDM_ACCT_END */
+#define RKNPU_MCDM_CAP_CHAIN    0x00000100u /* RKNPU_MCDM_JOB_CHAIN (RK3588) */
 
 /* rknpu_mcdm_info.temp_state */
 #define RKNPU_MCDM_TEMP_OFF         0   /* NpuTemp 0, or the device is not started */
@@ -224,6 +225,14 @@ typedef struct rknpu_mcdm_alloc {
 
 /* rknpu_mcdm_job.flags (0x1 is not used). SYNC: an rknpu_mcdm_sync_list follows the tasks (RKNPU_MCDM_CAP_CACHED). */
 #define RKNPU_MCDM_JOB_SYNC     0x00000002u
+/*
+ * With RKNPU_MCDM_CAP_CHAIN, bits 15:8: the driver may link the job's tasks in
+ * its own copy, in chains of at most this many, each with one start and one
+ * interrupt (drivers/rknpu/npuchain.h). 0 or 1: one at a time. The streams
+ * are the same as without: one that links itself is refused.
+ */
+#define RKNPU_MCDM_JOB_CHAIN(n) ((unsigned int)(n) << 8)
+#define RKNPU_MCDM_JOB_CHAIN_MASK 0x0000FF00u
 
 typedef struct rknpu_mcdm_job {
     unsigned int magic;                 /* RKNPU_MCDM_JOB_MAGIC */
@@ -233,9 +242,14 @@ typedef struct rknpu_mcdm_job {
     unsigned long long seq;             /* the caller's, echoed in the status (nonzero) */
     unsigned int status_addr;           /* NPU address of an rknpu_mcdm_status in one of the
                                          * caller's heaps, RKNPU_MCDM_STATUS_ALIGN aligned */
-    unsigned int flags;                 /* RKNPU_MCDM_JOB_SYNC, or 0 */
+    unsigned int flags;                 /* RKNPU_MCDM_JOB_SYNC, RKNPU_MCDM_JOB_CHAIN(n), or 0 */
     rknpu_task tasks[RKNPU_MAX_TASKS];
 } rknpu_mcdm_job;
+
+RKNPU_INLINE unsigned int rknpu_mcdm_job_chain(const rknpu_mcdm_job *j)
+{
+    return (j->flags & RKNPU_MCDM_JOB_CHAIN_MASK) >> 8;
+}
 
 /* The bytes of a job of n tasks: the command buffer carries only those. */
 RKNPU_INLINE unsigned int rknpu_mcdm_job_bytes(unsigned int n)
@@ -364,7 +378,8 @@ RKNPU_INLINE int rknpu_mcdm_job_check(const rknpu_mcdm_job *j, unsigned int len,
         return RKNPU_MCDM_JOB_TASKS;
     if (len < rknpu_mcdm_job_bytes(j->task_count))
         return RKNPU_MCDM_JOB_SHORT;
-    if ((j->flags & ~RKNPU_MCDM_JOB_SYNC) || j->seq == 0)
+    if ((j->flags & ~(RKNPU_MCDM_JOB_SYNC | RKNPU_MCDM_JOB_CHAIN_MASK)) || j->seq == 0 ||
+        rknpu_mcdm_job_chain(j) > RKNPU_MAX_TASKS)
         return RKNPU_MCDM_JOB_FLAGS;
     if (j->status_addr == 0 || (j->status_addr & (RKNPU_MCDM_STATUS_ALIGN - 1u)))
         return RKNPU_MCDM_JOB_STATUS;
@@ -505,6 +520,15 @@ typedef struct rknpu_mcdm_trio_info {
     unsigned long long ran_us[RKNPU_NUM_CORES];     /* the jobs: first OPERATION_ENABLE to last interrupt */
     unsigned long long told_us[RKNPU_NUM_CORES];    /* the packets */
     unsigned long long dropped_us[RKNPU_NUM_CORES]; /* ran, and too old to say */
+    /* RKNPU_MCDM_JOB_CHAIN, rendered jobs too */
+    unsigned int chains;                /* started */
+    unsigned int chain_links;           /* tasks linked to the next */
+    unsigned int chain_not;             /* jobs run task by task: a stream has another tail */
+    unsigned int chain_early;           /* interrupts that were not a chain's end */
+    unsigned int chain_status;          /* PC_TASK_STATUS at the last of them */
+    unsigned int chain_stops;           /* jobs stopped inside a chain (timeout, reset, sleep excepted) */
+    unsigned int chain_stop_task;       /* PC_TASK_STATUS at the last of those */
+    unsigned int chain_stop_raw;        /* PC_INTERRUPT_RAW_STATUS there */
 } rknpu_mcdm_trio_info;
 
 /*
@@ -579,7 +603,7 @@ typedef char rknpu_mcdm_job_size_check[sizeof(rknpu_mcdm_job) == 32 + 8 * RKNPU_
 typedef char rknpu_mcdm_trio_in_size_check[sizeof(rknpu_mcdm_trio_in) == 64 ? 1 : -1];
 typedef char rknpu_mcdm_trio_out_size_check[sizeof(rknpu_mcdm_trio_out) == RKNPU_MCDM_TRIO_OUT_V1 + 32 ? 1 : -1];
 typedef char rknpu_mcdm_trio_wait_size_check[sizeof(rknpu_mcdm_trio_wait_in) == 16 ? 1 : -1];
-typedef char rknpu_mcdm_trio_info_size_check[sizeof(rknpu_mcdm_trio_info) == 84 + 64 + 72 + 4 ? 1 : -1];
+typedef char rknpu_mcdm_trio_info_size_check[sizeof(rknpu_mcdm_trio_info) == 84 + 64 + 72 + 4 + 32 ? 1 : -1];
 typedef char rknpu_mcdm_status_size_check[sizeof(rknpu_mcdm_status) == 64 ? 1 : -1];
 
 #endif /* RKNPU_MCDM_H */

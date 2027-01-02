@@ -274,6 +274,7 @@ overrides it.
 | `CHARSIU_MCDM_CACHED` | 1 on RK3588 | | 0: write-combined heaps, as before. 1: cached heaps. The driver writes a job's inputs back to memory before it starts and invalidates its outputs when it ends. `npu_cache_test.exe` tests it. Off when `ESCAPE_TASKS` or `ALIST=status` is set, unless this is set to 1; then those two are ignored. If Windows gives the two mappings caches that do not agree, charsiu says so and uses write-combined heaps |
 | `CHARSIU_MCDM_TRIO` | 0 | | 1: the small jobs of a round (at most 16 tasks, one a core) go in one escape and start at once, past dxgkrnl. N > 1: at most N tasks. See "MCDM_TRIO" below |
 | `CHARSIU_MCDM_TRIO_ACCT` | 1 | | 0: Task Manager is not told of MCDM_TRIO jobs. Only with `CHARSIU_MCDM_TRIO` |
+| `CHARSIU_MCDM_CHAIN` | 0 | | 1: up to 4 of a job's tasks from one start; N > 1: up to N. See "Chained tasks" below |
 | `CHARSIU_MCDM_REWAIT` | 1 | | 0: a second WAIT for a finished job says UNKNOWN, the behaviour before the fix (control only) |
 
 With `CHARSIU_RKNPU_STATS=1` the transport ends with `rknpumcdm stages`
@@ -389,6 +390,38 @@ itself for the `trio` arm. Without it nothing uses any of this.
 `make -C port check` runs the driver's own files on a made-up NPU
 (`triotest`), and the transport over them (`trioxtest`,
 `npu_cache_test-trio`).
+
+## Chained tasks
+
+RK3588 only, off by default. First board run (TaishanPi 4M, 2027-01-02, 4
+runs, with `CHARSIU_MCDM_TRIO`): Qwen3-0.6B-Q8_0 decode 41.72 tok/s without,
+44.59 with it; Llama-3.2-1B-Q4_0 31.93 and 31.96; the same logits. A failure
+inside a chain has not been seen on a board. With `CHARSIU_MCDM_CHAIN` the
+driver links a job's tasks and starts up to 4 of
+them at once, with one interrupt at their end (`drivers/rknpu/npuchain.h`);
+a longer job is several chains. It works for rendered jobs and for
+MCDM_TRIO.
+
+- The driver writes the links itself, into its own copy of the streams, after
+  the check. No process can write that copy. A stream that links itself is
+  refused, as before. A job with a stream whose tail is not the usual one
+  runs task by task.
+- On Linux chains of 2 and 4 were seen to end with one interrupt and
+  `PC_TASK_STATUS` 0xf000. The driver takes only that for the end. Any other
+  value is counted and the job goes on, until it ends or times out.
+- A fault or a timeout anywhere in a chain fails the whole job, and the core
+  is reset. `PC_TASK_STATUS` at a stop inside a chain is in `npumcdmtest
+  stats` and in the registry (`ChainStopTaskStatus`): nobody has seen it yet.
+- charsiu's own `CHARSIU_NPU3588_CHAIN` is 0 here unless it is set. 2 makes it
+  ask for chains: they are made, or with `CHARSIU_MCDM_CHAIN` off the submit
+  is an error. 1 is for Linux: the driver refuses those streams.
+
+```
+.\npu-bench.ps1 -Model C:\npu\Qwen3-0.6B-Q4_0.gguf -Arms now,trio,trio-chain -Out C:\mcdm\chain
+```
+
+Every row must say `True`, and `npumcdmtest stats` must show chains started,
+no job not linked and no interrupt before the end.
 
 ## Test: cached heaps
 

@@ -43,6 +43,7 @@
 #include "mcdm_heap.h"
 #include "mcdm_trio.h"
 #include "rknpu_regcmd.h"
+#include "../../drivers/rknpu/npuchain.h"
 #include "nmpriv.h"         /* drivers/rknpumcdm: Render to SubmitCommand */
 #include "nmqueue.h"        /* drivers/rknpumcdm: a core node's queue and its fences */
 #include "nmpage.h"         /* drivers/rknpumcdm: the paging node's work, run on the node */
@@ -1512,6 +1513,9 @@ static void test_trio(void)
     CHECK(rkx_trio_tasks_of("1") == RKX_TRIO_TASKS && rkx_trio_tasks_of("5") == 5 && rkx_trio_tasks_of("-1") == 0);
     CHECK(rkx_trio_tasks_of("1000") == RKNPU_MAX_TASKS);
 
+    CHECK(rkx_mcdm_chain_of(NULL) == 0 && rkx_mcdm_chain_of("0") == 0 && rkx_mcdm_chain_of("1") == 4 &&
+          rkx_mcdm_chain_of("2") == 2 && rkx_mcdm_chain_of("99") == RKNPU_MAX_TASKS);
+
     memset(&r, 0, sizeof(r));
     CHECK(!rkx_trio_first(&r, 0) && !rkx_trio_keep(&r, 0) && !rkx_trio_keep(&r, 1) && rkx_trio_keep(&r, 2));
     CHECK(rkx_trio_first(&r, 0));           /* full */
@@ -1540,6 +1544,45 @@ static void test_trio(void)
     CHECK(!rknpu_mcdm_trio_ok(&u.in, at));
 }
 
+/* the links the driver writes, and the tail it wants to see first */
+static void test_chain(void)
+{
+    const unsigned long long am = RKNPU_RC_ENTRY(0x0101u, 0x14u, 0), en = RKNPU_RC_ENTRY(0x0081u, 0x8u, 0x1D);
+    const unsigned long long ok[8] = { RKNPU_RC_ENTRY(0x0201u, 0x1070u, 0x100000u), 0, 0, 0, am, RKNPU_RC_TAIL_0041, en, 0 };
+    unsigned long long e[8];
+    unsigned int i, t, n, sum;
+
+    CHECK(npu_chain_tail_ok(ok, 7) && !npu_chain_tail_ok(ok, 6) && !npu_chain_tail_ok(ok, 8) && !npu_chain_tail_ok(ok + 3, 4));
+    for (i = 3; i < 8; i++) {       /* any word of it another */
+        memcpy(e, ok, sizeof(e));
+        e[i] ^= 1ull << 16;
+        CHECK(!npu_chain_tail_ok(e, 7));
+    }
+    memcpy(e, ok, sizeof(e));
+    e[1] = en;                      /* an enable in the middle */
+    CHECK(!npu_chain_tail_ok(e, 7));
+    /* the next stream's length as the driver gives the first one's: pairs, less one */
+    memcpy(e, ok, sizeof(e));
+    npu_chain_link(e, 7, 0x00ABCD00u, 129);
+    CHECK(e[3] == 0x0101 * (1ull << 48) + (0x00ABCD00ull << 16) + 0x10 && e[4] == 0x0101 * (1ull << 48) + (64ull << 16) + 0x14);
+    CHECK(e[0] == ok[0] && e[5] == ok[5] && e[6] == ok[6]);
+    npu_chain_link(e, 7, 0xFFFFFFF0u, 128);
+    CHECK(RKNPU_RC_VALUE(e[3]) == 0xFFFFFFF0u && RKNPU_RC_TARGET(e[3]) == 0x0101u && RKNPU_RC_VALUE(e[4]) == 63);
+    /* every task in one chain, and a chain ends where the next start is */
+    for (n = 1; n <= 64; n++)
+        for (i = 0; i <= 64; i++) {
+            for (t = sum = 0; t < n; t += npu_chain_len(t, n, i)) {
+                unsigned int k, len = npu_chain_len(t, n, i);
+
+                CHECK(len >= 1 && len <= (i ? i : 1));
+                for (k = 0; k < len; k++)
+                    CHECK(npu_chain_goes_on(t + k, n, i) == (k + 1 < len));
+                sum += len;
+            }
+            CHECK(sum == n);
+        }
+}
+
 int main(void)
 {
     test_clk();
@@ -1554,6 +1597,7 @@ int main(void)
     test_m3();
     test_trio();
     test_fast();
+    test_chain();
     if (fails) {
         fprintf(stderr, "mcdmtest: %d failure(s)\n", fails);
         return 1;

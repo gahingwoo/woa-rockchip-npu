@@ -1278,7 +1278,7 @@ NmRender(
     rknpu_mcdm_job job;
     rknpu_mcdm_sync_list sync;
     NM_INVAL inval[RKNPU_MCDM_INVALS_MAX];
-    ULONG len, slot = 0, gen = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, i;
+    ULONG len, slot = 0, gen = 0, key = RKNPU_RC_CBUF_ANY, soff = 0, chain, i;
     NM_NODE *q;
     NTSTATUS status;
     LONGLONG t0 = KeQueryPerformanceCounter(NULL).QuadPart, t1;
@@ -1382,13 +1382,14 @@ NmRender(
     if (!NT_SUCCESS(status))
         return status;
 
+    chain = rknpu_mcdm_job_chain(&job);
     NpuLockAcquire(a->Npu.BoLock);
     /* paging on with the driver's table; after a reset this turns it on again */
     status = NpuMmuEnsureLocked(&a->Npu, ctx->Node);
     if (NT_SUCCESS(status))
         status = NpuMcdmCopyStreamsLocked(&a->Npu, (NPU_OWNER)dev, ctx->Node, job.tasks, job.task_count,
                                           ctx->Ring + (SIZE_T)slot * NM_SLOT_BYTES,
-                                          ctx->RingDma + slot * NM_SLOT_BYTES, NM_SLOT_BYTES, ctx->Shadow, &key);
+                                          ctx->RingDma + slot * NM_SLOT_BYTES, NM_SLOT_BYTES, ctx->Shadow, &key, &chain);
     if (NT_SUCCESS(status)) {
         /* The status heap: the device's, mapped, and in this DMA buffer's
          * list. The chunk table may name a CREATE_BO buffer too, so the
@@ -1451,6 +1452,7 @@ NmRender(
     rec.Slot = slot;
     rec.SlotGen = gen;
     rec.CbufKey = key;
+    rec.Chain = chain;
     rec.StatusOff = soff;
     rec.Seq = job.seq;
     rec.Ctx = ctx;
@@ -1574,7 +1576,7 @@ NmQStart(
     a->Node[N].ProgressQpc = H->StartQpc;
     a->Node[N].ProgressTasks = 0;
     if (NpuMcdmJobStartLocked(&a->Npu, N, H->Tasks, H->TaskCount, (NPU_OWNER)((NM_CONTEXT *)H->Ctx)->Device,
-                              H->CbufKey, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc))
+                              H->CbufKey, H->Chain, (ULONGLONG)InterlockedIncrement64(&a->DxgSeq), H->SubmitQpc))
         return 1;
     /* the core's IOMMU is off: the job fails here (nmqueue.h) */
     NmWriteStatus(a, N, H, &a->Npu.Core[N].Job);
@@ -1903,6 +1905,7 @@ NmSubmitCommand(
     if (priv != NULL && priv->Node == Arg->NodeOrdinal) {
         qj.TaskCount = priv->TaskCount;
         qj.CbufKey = priv->CbufKey;
+        qj.Chain = priv->Chain;
         qj.Slot = priv->Slot;
         qj.SlotGen = priv->SlotGen;
         qj.Ctx = priv->Ctx;
@@ -2148,6 +2151,10 @@ NmNodeReset(
     InterlockedExchange(&q->LastResetStatus, (LONG)(NT_SUCCESS(status) ? mmu : status));
     InterlockedExchange(&q->LastResetUs, (LONG)NmQpcToUs(A, t1.QuadPart - t0.QuadPart));
     NmLog(A, L"CoreReset", (ULONG)status);
+    if (A->Npu.ChainStops != 0) {
+        NmLog(A, L"ChainStopTaskStatus", (ULONG)A->Npu.ChainStopTask);
+        NmLog(A, L"ChainStopRawStatus", (ULONG)A->Npu.ChainStopRaw);
+    }
     return NT_SUCCESS(status) ? mmu : status;
 }
 
@@ -2388,7 +2395,8 @@ NmResetEngine(
  * "Making progress": an idle node is; a node whose job finished a task in
  * the last NM_PROGRESS_MS is; a job held after a fault, or one that has
  * finished no task for that long, is not (an RKNPU task takes micro- to
- * milliseconds). Answering 1 always, as M1 did, tells dxgkrnl a stalled
+ * milliseconds). A chain (npuchain.h) says nothing before its end, and is
+ * bounded by the same limit: it is at most the whole job. Answering 1 always, as M1 did, tells dxgkrnl a stalled
  * core is still working. PASSIVE_LEVEL.
  */
 #define NM_PROGRESS_MS          1000u
@@ -2504,6 +2512,8 @@ NmMcdmInfo(
     Info->caps |= RKNPU_MCDM_CAP_PAGING | RKNPU_MCDM_CAP_STAGES | RKNPU_MCDM_CAP_CACHED;
     if (Info->caps & RKNPU_MCDM_CAP_RENDER)
         Info->caps |= RKNPU_MCDM_CAP_TRIO | RKNPU_MCDM_CAP_ACCT;
+    if ((Info->caps & RKNPU_MCDM_CAP_RENDER) && A->Npu.Soc->Soc == RKNPU_SOC_RK3588)
+        Info->caps |= RKNPU_MCDM_CAP_CHAIN;
     Info->paging_on_node = A->PageAsync ? 1u : 0u;
     Info->paging_packets = A->PageQ.Completed;
     Info->paging_ops_node = (unsigned int)A->PageOpsNode;

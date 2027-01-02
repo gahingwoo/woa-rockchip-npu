@@ -857,7 +857,7 @@ NmTrioOneLocked(
     CORE_STATE *core;
     NM_QJOB qj;
     NM_NODE *q;
-    ULONG n, i, key = RKNPU_RC_CBUF_ANY;
+    ULONG n, i, key = RKNPU_RC_CBUF_ANY, chain;
     NTSTATUS status;
     BOOLEAN idle;
 
@@ -889,10 +889,11 @@ NmTrioOneLocked(
     if (!idle)
         goto busy;
     ar = &NpuOwnerDom((NPU_OWNER)Dev)->Arena[n];
+    chain = rknpu_mcdm_job_chain(&job);
     status = NpuMmuEnsureLocked(&A->Npu, n);
     if (NT_SUCCESS(status))
         status = NpuMcdmCopyStreamsLocked(&A->Npu, (NPU_OWNER)Dev, n, job.tasks, job.task_count, ar->Kva, ar->Dma,
-                                          RKNPU_COPY_ARENA_BYTES, core->ArenaShadow, &key);
+                                          RKNPU_COPY_ARENA_BYTES, core->ArenaShadow, &key, &chain);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -927,7 +928,7 @@ NmTrioOneLocked(
         qj.StartQpc = KeQueryPerformanceCounter(NULL).QuadPart;
         q->Trio.Dev = Dev;
         RtlCopyMemory(&q->Trio.Job, &qj, FIELD_OFFSET(NM_QJOB, Tasks));   /* the tasks go to the core's job */
-        if (NpuMcdmJobStartLocked(&A->Npu, n, job.tasks, job.task_count, (NPU_OWNER)Dev, key,
+        if (NpuMcdmJobStartLocked(&A->Npu, n, job.tasks, job.task_count, (NPU_OWNER)Dev, key, chain,
                                   (ULONGLONG)InterlockedIncrement64(&A->DxgSeq), qj.SubmitQpc)) {
             q->Trio.Active = 1;
             InterlockedIncrement(&q->Trio.Started);
@@ -1092,4 +1093,12 @@ NmTrioInfo(
     Info->holds = (unsigned int)A->TrioHolds;
     Info->held_jobs = (unsigned int)A->TrioHeldJobs;
     Info->held_busy = (unsigned int)A->TrioHeldBusy;
+    Info->chains = (unsigned int)A->Npu.Chains;
+    Info->chain_links = (unsigned int)A->Npu.ChainTasks;
+    Info->chain_not = (unsigned int)A->Npu.ChainNot;
+    Info->chain_early = (unsigned int)A->Npu.ChainEarly;
+    Info->chain_status = (unsigned int)A->Npu.ChainStatus;
+    Info->chain_stops = (unsigned int)A->Npu.ChainStops;
+    Info->chain_stop_task = (unsigned int)A->Npu.ChainStopTask;
+    Info->chain_stop_raw = (unsigned int)A->Npu.ChainStopRaw;
 }

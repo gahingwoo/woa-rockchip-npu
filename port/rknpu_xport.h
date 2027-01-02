@@ -54,6 +54,13 @@ unsigned int rkx_queue_depth(struct rkx *x);
  */
 void rkx_note_outs(struct rkx *x, const unsigned int *handles, unsigned int n);
 
+/*
+ * How many of a job's tasks the driver may start at once (CHARSIU_MCDM_CHAIN);
+ * 0: one at a time. The driver links them itself: a stream that does is
+ * refused.
+ */
+unsigned int rkx_chain(struct rkx *x);
+
 /* Which driver this handle reaches, for the stats line: "rknpu" (KMDF),
  * "rknpumcdm", or the host test's "fake". */
 const char *rkx_name(struct rkx *x);

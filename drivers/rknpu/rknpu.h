@@ -20,7 +20,8 @@
 
 #include "rknpu_ioctl.h"
 #include "rknpu_regcmd.h"
-#include "npudom.h"         /* the IOMMU registers and tables, and the switch */
+#include "npudom.h"
+#include "npuchain.h"         /* the IOMMU registers and tables, and the switch */
 
 #define RKNPU_LOG(fmt, ...) \
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rknpu: " fmt "\n", __VA_ARGS__)
@@ -70,6 +71,7 @@
 /* rocket_registers.h, the RK3588 PC_TASK_CON: RESERVED_0(1) | TASK_COUNT_CLEAR(1) |
  * TASK_PP_EN(1) | TASK_NUMBER(1), as rocket_job_hw_submit() writes it */
 #define RK3588_TASK_CON_ONE     ((1u << 14) | (1u << 13) | (1u << 12) | 1u)
+#define RK3588_TASK_NUMBER_MASK 0xFFFu      /* TASK_NUMBER: a chain's tasks (npuchain.h) */
 /* v17-0009, rocket_job.c: the RK3576 PC_TASK_CON layout */
 #define RK3576_TASK_NUMBER(n)   ((n) & 0xFFFFu)
 #define RK3576_TASK_PP_EN       (1u << 16)
@@ -219,6 +221,8 @@ typedef struct _CORE_JOB {
     NPU_OWNER       Owner;
     ULONG           TaskCount;
     ULONG           NextTask;
+    ULONG           Chain;          /* rknpumcdm: linked in chains of this many (npuchain.h); 0 or 1: not */
+    ULONG           InChain;        /* tasks the last start started */
     ULONG           TasksDone;
     ULONG           IsrCount;
     ULONG           RawStatus;
@@ -398,6 +402,11 @@ typedef struct _DEVICE_CONTEXT {
 
     /* M7 */
     ULONG           MmuCheck;       /* Device Parameters\NpuMmuCheck, a test: 1 reads the IOMMU for every job */
+    /* chains (npuchain.h): started, the tasks in them, jobs that asked and have
+     * another tail, interrupts before a chain's end and the last PC_TASK_STATUS then */
+    volatile LONG   Chains, ChainTasks, ChainNot, ChainEarly, ChainStatus;
+    /* jobs stopped inside a chain (timeout, reset), PC_TASK_STATUS and RAW_STATUS at the last */
+    volatile LONG   ChainStops, ChainStopTask, ChainStopRaw;
     ULONG           TaskGapUs;      /* Device Parameters\NpuTaskGapUs, a test: wait before a task starts */
     KPRIORITY       WakeBoost;      /* Device Parameters\M7WakeBoost: KeSetEvent's increment */
 
@@ -598,11 +607,11 @@ VOID NpuMmuReleaseLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ PNPU_DOM Dom, _In_ ULONG
 NTSTATUS NpuMcdmCopyStreamsLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER Owner, _In_ ULONG N,
                                   _Inout_updates_(Count) rknpu_task *Tasks, _In_ ULONG Count,
                                   _Out_writes_bytes_(DstBytes) PUCHAR Dst, _In_ ULONG DstDma, _In_ ULONG DstBytes,
-                                  _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _Out_ ULONG *Key);
+                                  _Out_writes_bytes_(DstBytes) PUCHAR Shadow, _Out_ ULONG *Key, _Inout_ ULONG *Chain);
 NTSTATUS NpuMcdmArenaEnsure(_In_ PDEVICE_CONTEXT Ctx, _In_ NPU_OWNER Owner, _In_ ULONG N);
 BOOLEAN NpuMcdmJobStartLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N, _In_reads_(Count) const rknpu_task *Tasks,
-                           _In_ ULONG Count, _In_ NPU_OWNER Owner, _In_ ULONG CbufKey, _In_ ULONGLONG Seq,
-                           _In_ LONGLONG SubmitQpc);
+                           _In_ ULONG Count, _In_ NPU_OWNER Owner, _In_ ULONG CbufKey, _In_ ULONG Chain,
+                           _In_ ULONGLONG Seq, _In_ LONGLONG SubmitQpc);
 BOOLEAN NpuMcdmJobStopLocked(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 NTSTATUS NpuMcdmResetCore(_In_ PDEVICE_CONTEXT Ctx, _In_ ULONG N);
 VOID NpuMcdmProcessExit(VOID);          /* rknpumcdm/trio.c: in the process that ends */

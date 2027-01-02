@@ -258,6 +258,8 @@ static struct hw_core {
     uint64_t in, out;           /* what its stream says: 0 none */
     ULONG words;                /* the entries the PC fetches */
     long long on;               /* when it started */
+    ULONG left;                 /* tasks of the chain not done, this one too */
+    ULONG status;               /* PC_TASK_STATUS */
 #endif
     int running, mode, dirty;
     long long ends;             /* when it does it */
@@ -293,6 +295,11 @@ static void hw_read_stream(int n);      /* OPERATION_ENABLE */
 static void hw_compute(int n);          /* and the task's end */
 static int trio_unreset(int n);
 static long long hw_busy[3];            /* how long the cores ran */
+/* chains (npuchain.h): every task's end raises the interrupt too; what
+ * PC_TASK_STATUS says then; starts of more than one task */
+static int chain_tells;
+static unsigned long n_chains, n_badlink;
+static int hw_next_stream(int n);       /* the link in the stream: 0, or there is none */
 #endif
 
 /* the job on core n goes as far as it can by now */
@@ -302,6 +309,28 @@ static void hw_tick(int n)
 
     if (!h->running || now < h->ends || h->mode == J_HANGS)
         return;
+#ifdef SIM_TRIO
+    if (h->mode == J_ENDS && h->left > 1) {
+        hw_compute(n);
+        if (!hw_next_stream(n)) {       /* it waits for a task that does not come */
+            n_badlink++;
+            h->mode = J_HANGS;
+            return;
+        }
+        h->left--;
+        if (chain_tells) {
+            h->raw |= PC_INT_DPU_0 << (h->left & 1);
+            h->status = 0xF000 + h->left;
+        }
+        h->mode = h->next;
+        h->next = J_ENDS;
+        hw_read_stream(n);
+        h->ends += 100 * MHZ;
+        return;
+    }
+    h->status = h->mode == J_ENDS ? 0xF000 : 0;
+    n_badlink += h->mode == J_ENDS && hw_next_stream(n);    /* the last one of a start must not go on */
+#endif
     h->running = 0;
 #ifdef SIM_TRIO
     hw_busy[n] += h->ends - h->on;
@@ -401,6 +430,9 @@ ULONG READ_REGISTER_ULONG(const volatile ULONG *p)
     case PC_OPERATION_ENABLE:     return h->op;
     case PC_INTERRUPT_MASK:       return h->mask;
     case PC_BASE_ADDRESS:         return h->base;
+#ifdef SIM_TRIO
+    case PC_TASK_STATUS:          return h->status;
+#endif
     case PC_INTERRUPT_STATUS:     return h->raw & h->mask;
     case PC_INTERRUPT_RAW_STATUS:
         v = h->raw;
@@ -477,6 +509,12 @@ void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG v)
     case PC_BASE_ADDRESS:    h->base = v; break;
 #ifdef SIM_TRIO
     case PC_REGISTER_AMOUNTS: h->words = ((v & 0xFFFF) + 1) * 2; break;
+    case PC_TASK_CON:
+        if ((v & ~0xFFFu) != 0x7000u || !(v & 0xFFFu))
+            die("PC_TASK_CON");
+        h->left = v & 0xFFF;
+        n_chains += h->left > 1;
+        break;
 #endif
     case PC_INTERRUPT_MASK:  h->mask = v; break;
     case PC_INTERRUPT_CLEAR: h->raw &= ~v; break;

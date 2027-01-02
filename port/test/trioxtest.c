@@ -82,28 +82,34 @@ static void open_all(void)
 }
 
 static unsigned char stir;
+static int ask_chained;
 /* a job of n tasks on core i; out_at: where the last task writes, or 0 */
 static int submit(unsigned i, unsigned n, unsigned out_at)
 {
 	struct charsiu_task t[64];
 	struct charsiu_joblist j = { .tasks = t, .task_count = n, .in_handles = &c[i].in.handle, .in_count = 1,
 				     .out_handles = &c[i].out.handle, .out_count = 1 };
-	unsigned long long *w = c[i].reg.map;
 	unsigned k;
 
 	for (k = 0; k < WORK; k++)
 		((unsigned char *)c[i].in.map)[k] = c[i].sent[k] = stir += 11;
 	memset(c[i].out.map, 0xEE, WORK);
 	for (k = 0; k < n; k++) {
-		w[k * 4] = RKNPU_RC_ENTRY(RKNPU_RC_CNA, 0x1070u, (unsigned)c[i].in.dma_address);
-		w[k * 4 + 1] = RKNPU_RC_ENTRY(RKNPU_RC_DPU, 0x4020u, out_at && k == n - 1 ? out_at : (unsigned)c[i].out.dma_address);
-		w[k * 4 + 2] = w[k * 4 + 3] = 0;
-		t[k].regcmd = (unsigned)c[i].reg.dma_address + k * 32;
-		t[k].regcmd_count = 4;
+		unsigned long long *w = (unsigned long long *)c[i].reg.map + k * 8;
+
+		w[0] = RKNPU_RC_ENTRY(RKNPU_RC_CNA, 0x1070u, (unsigned)c[i].in.dma_address);
+		w[1] = RKNPU_RC_ENTRY(RKNPU_RC_DPU, 0x4020u, out_at && k == n - 1 ? out_at : (unsigned)c[i].out.dma_address);
+		w[2] = w[3] = w[7] = 0;
+		w[4] = RKNPU_RC_ENTRY(RKNPU_RC_PC_TARGET, 0x14u, 0);
+		w[5] = RKNPU_RC_TAIL_0041;
+		w[6] = RKNPU_RC_ENTRY(RKNPU_RC_PC_BCAST, 0x8u, 0x1D);
+		t[k].regcmd = (unsigned)c[i].reg.dma_address + k * 64;
+		t[k].regcmd_count = 7;
 	}
 	charsiu_bo_fini(c[i].d, &c[i].in);
 	charsiu_bo_fini(c[i].d, &c[i].out);
 	charsiu_bo_fini(c[i].d, &c[i].reg);
+	j.chained = ask_chained;
 	return charsiu_submit_jobs(c[i].d, &j, 1);
 }
 
@@ -147,11 +153,13 @@ static void good(unsigned cores, unsigned tasks, int poll)
 int main(void)
 {
 	int trio = getenv("CHARSIU_MCDM_TRIO") && atoi(getenv("CHARSIU_MCDM_TRIO")), evict = getenv("TRIOSIM_EVICT") != NULL;
-	unsigned i, k, cores;
+	unsigned i, k, cores, chain = getenv("CHARSIU_MCDM_CHAIN") ? (unsigned)atoi(getenv("CHARSIU_MCDM_CHAIN")) : 0;
 	unsigned long n;
 	struct charsiu_bo x;
 	int r;
 
+	if (chain == 1)
+		chain = 4;
 	sim_task = task;
 	open_all();
 	for (i = 0; i < 200; i++)
@@ -161,6 +169,19 @@ int main(void)
 		cores = i / 10 % 7 + 1;
 		good(cores, i % 13 == 0 ? 40 : 1 + i % 16, i & 1);
 	}
+	/* the driver links a job's tasks where it was asked to, and only there */
+	n = sim_starts();
+	k = (unsigned)sim_chains();
+	good(1, 6, 0);
+	CHECK(sim_starts() - n == (chain ? (6 + chain - 1) / chain : 6) && (sim_chains() > k) == (chain > 1),
+	      "6 tasks: %lu starts, %lu chains", sim_starts() - n, sim_chains() - k);
+	/* charsiu asks for it: done, or an error, never quietly not */
+	ask_chained = 1;
+	r = submit(0, 2, 0);
+	CHECK(r == (chain > 1 ? 0 : -EINVAL), "chained: %d", r);
+	if (!r)
+		CHECK(collect(0, 0) == 0 && right(0), "chained");
+	ask_chained = 0;
 	/* the round has gone when its last job is in, not at the first wait */
 	good(7, 1, 0);
 	n = sim_starts();
@@ -247,6 +268,6 @@ int main(void)
 	for (i = 0; i < 3; i++)
 		charsiu_close(c[i].d);
 	CHECK(sim_wrong() == 0, "%lu things the NPU or the driver must not do", sim_wrong());
-	printf("trioxtest (CHARSIU_MCDM_TRIO %s%s): %s\n", trio ? "on" : "off", evict ? ", heaps taken" : "", bad ? "FAIL" : "PASS");
+	printf("trioxtest (CHARSIU_MCDM_TRIO %s, chains of %u%s): %s\n", trio ? "on" : "off", chain, evict ? ", heaps taken" : "", bad ? "FAIL" : "PASS");
 	return bad != 0;
 }

@@ -1069,6 +1069,12 @@ int rkx_ioctl(struct rkx *x, unsigned int code, const void *in, unsigned int inl
 	return r;
 }
 
+unsigned int rkx_chain(struct rkx *x)
+{
+	(void)x;
+	return 0;
+}
+
 const char *rkx_name(struct rkx *x)
 {
 	(void)x;

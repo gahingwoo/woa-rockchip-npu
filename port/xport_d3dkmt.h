@@ -232,8 +232,14 @@ static inline int rkx_mcdm_wait_outcome(unsigned long long record_seq, unsigned 
  *                         runs nothing and lasts as long as they ran, so that
  *                         Task Manager's graph is right (rknpu_mcdm_acct). 0:
  *                         none
+ *   CHARSIU_MCDM_CHAIN    0 (default): the driver starts a job's tasks one by
+ *                         one. 1: it links them in its own copies and starts
+ *                         up to 4 at once, with one interrupt (RK3588 only,
+ *                         drivers/rknpu/npuchain.h); N > 1: up to N. Rendered
+ *                         jobs and CHARSIU_MCDM_TRIO's alike. Only 2 and 4
+ *                         have been seen to work on the chip
  *
- * CHARSIU_MCDM_FAST sets none of the last six.
+ * CHARSIU_MCDM_FAST sets none of the last seven.
  */
 #define RKX_MCDM_QUEUE_MAX  4u      /* rknpumcdm's stream slots a context (nmpriv.h NM_SLOTS) */
 #define RKX_MCDM_SPIN_DEF   200u
@@ -250,6 +256,7 @@ struct rkx_mcdm_cfg {
     int rewait;                     /* CHARSIU_MCDM_REWAIT, default 1 */
     unsigned int trio_tasks;        /* CHARSIU_MCDM_TRIO (mcdm_trio.h): 0 off */
     int acct;                       /* CHARSIU_MCDM_TRIO_ACCT, default 1 */
+    unsigned int chain;             /* CHARSIU_MCDM_CHAIN: tasks a chain, 0 off */
 };
 
 /* An escaped job's seqno as the device layer sees it: the driver's, with
@@ -286,6 +293,7 @@ static inline void rkx_mcdm_cfg_of(const char *fast, const char *queue, const ch
     c->rewait = 1;
     c->trio_tasks = 0;
     c->acct = 1;
+    c->chain = 0;
 }
 
 /* All five, and the rule between them: escaped jobs mean no queue. */
@@ -371,6 +379,15 @@ static inline int rkx_mcdm_prepped(unsigned long long inval_seq, unsigned long l
                                    unsigned long long done_seq)
 {
     return inval_seq != 0 && inval_seq == newest_seq && inval_seq == done_seq;
+}
+
+/* CHARSIU_MCDM_CHAIN: the most tasks in a chain, 0 for off. */
+#define RKX_MCDM_CHAIN      4u
+static inline unsigned int rkx_mcdm_chain_of(const char *v)
+{
+    long n = v && *v ? atol(v) : 0;
+
+    return n <= 0 ? 0 : n == 1 ? RKX_MCDM_CHAIN : n > RKNPU_MAX_TASKS ? RKNPU_MAX_TASKS : (unsigned int)n;
 }
 
 /* CHARSIU_MCDM_REWAIT: only "0" turns it off. */
@@ -539,6 +556,8 @@ struct rkx_kmt *rkx_kmt_open(int *err, int quiet, int render);
 int rkx_kmt_render(const struct rkx_kmt *k);
 /* rknpu_xport.h rkx_queue_depth: CHARSIU_MCDM_QUEUE on the Render path, else 1 */
 unsigned int rkx_kmt_queue_depth(const struct rkx_kmt *k);
+/* rknpu_xport.h rkx_chain */
+unsigned int rkx_kmt_chain(const struct rkx_kmt *k);
 /* rknpu_xport.h rkx_note_outs */
 void rkx_kmt_note_outs(struct rkx_kmt *k, const unsigned int *h, unsigned int n);
 void rkx_kmt_close(struct rkx_kmt *k);

@@ -230,6 +230,34 @@ static void threads_gone(void)
 
 static unsigned char f_of(unsigned char in, unsigned i) { return (unsigned char)(in * 3 + i + 1); }
 
+/* the words at the base, as the PC fetches them */
+static const unsigned long long *hw_stream(int n)
+{
+    uint64_t pa = hw_walk(n, hw[n].base);
+
+    return pa ? (const unsigned long long *)at_pa(pa) : NULL;
+}
+
+static int hw_next_stream(int n)
+{
+    const unsigned long long *e = hw_stream(n);
+    ULONG i, base = 0, amounts = 0;
+
+    for (i = 0; e && i < hw[n].words; i++) {
+        if (RKNPU_RC_TARGET(e[i]) != RKNPU_RC_PC_TARGET)
+            continue;
+        if (RKNPU_RC_REG(e[i]) == PC_BASE_ADDRESS)
+            base = RKNPU_RC_VALUE(e[i]);
+        if (RKNPU_RC_REG(e[i]) == PC_REGISTER_AMOUNTS)
+            amounts = RKNPU_RC_VALUE(e[i]);
+    }
+    if (!base)
+        return 0;
+    hw[n].base = base;
+    hw[n].words = (amounts + 1) * 2;
+    return 1;
+}
+
 static void hw_read_stream(int n)
 {
     struct hw_core *h = &hw[n];
@@ -647,11 +675,13 @@ static ULONG at_out(unsigned s, unsigned t) { return s * 1024 + t * WORK; }
 
 /* what a case leaves out or spoils */
 enum { NO_CLEAN = 1, NO_INVAL = 2, BAD_ADDR = 4, BAD_PC = 8, BAD_STATUS = 16, BAD_CLEAN = 32, BAD_INVAL = 64, BAD_MAGIC = 128,
-       BAD_SEQ = 256 };
+       BAD_SEQ = 256, NO_TAIL = 512, BAD_LINK = 1024, BAD_MORE = 2048 };
 
 struct cmd { rknpu_mcdm_job job; rknpu_mcdm_sync_list sync; };
 
 static unsigned char stir;
+static unsigned chain_of;       /* RKNPU_MCDM_JOB_CHAIN of the jobs made */
+static int first_mode = -1;     /* how the first task ends, if not well */
 /* a job for a core: its stream and input as the CPU writes them, and the
  * command. other: whose addresses a BAD_* one has */
 static ULONG job_make(struct prog *d, ULONG core, int mode, unsigned tasks, int spoil, const struct prog *other, void *buf,
@@ -686,11 +716,21 @@ static ULONG job_make(struct prog *d, ULONG core, int mode, unsigned tasks, int 
         memset(b + at_out(s, t), 0xEE, WORK);           /* lines of the output in the cache, and dirty */
         e[0] = ENT(R_IN, d->a->npu + at_in(s, t));
         e[1] = ENT(R_OUT, (spoil & BAD_ADDR) && t == tasks - 1 ? wrong : d->b->npu + at_out(s, t));
-        e[2] = ENT(R_MODE, t == tasks - 1 ? mode : J_ENDS);
+        e[2] = ENT(R_MODE, t == tasks - 1 ? mode : t == 0 && first_mode >= 0 ? first_mode : J_ENDS);
         e[3] = spoil & BAD_PC ? RKNPU_RC_ENTRY(RKNPU_RC_PC_TARGET, 0x10u, 0x1000u) : 0;
         job->tasks[t].regcmd = d->a->npu + at_stream(s, t);
         job->tasks[t].regcmd_count = 4;
+        e[4] = e[5] = e[6] = e[7] = 0;
+        if (spoil & NO_TAIL)
+            continue;
+        job->tasks[t].regcmd_count = 7;         /* and a word the PC fetches too */
+        e[4] = RKNPU_RC_ENTRY(RKNPU_RC_PC_TARGET, 0x14u, spoil & BAD_MORE ? 3 : 0);
+        e[5] = RKNPU_RC_TAIL_0041;
+        e[6] = RKNPU_RC_ENTRY(RKNPU_RC_PC_BCAST, 0x8u, 0x1D);
+        if (spoil & BAD_LINK)       /* to a stream of its own */
+            e[3] = RKNPU_RC_ENTRY(RKNPU_RC_PC_TARGET, 0x10u, d->a->npu + at_stream(s, t));
     }
+    job->flags = RKNPU_MCDM_JOB_CHAIN(chain_of);
     len = rknpu_mcdm_job_bytes(tasks);
     memset(&l, 0, sizeof(l));
     if (!(spoil & NO_CLEAN) && d->a->cached) {
@@ -827,11 +867,11 @@ static NTSTATUS render_cmd(struct prog *d, ULONG core, const void *cmd, ULONG le
     return st;
 }
 
-static NTSTATUS render(struct prog *d, ULONG core, int mode, struct job **jp)
+static NTSTATUS render_n(struct prog *d, ULONG core, int mode, unsigned tasks, int spoil, struct job **jp)
 {
     static union { unsigned char b[2048]; unsigned long long align; } cmd;
     DXGK_ALLOCATIONLIST al[2] = { { d->a->open }, { d->b->open } };
-    ULONG len = job_make(d, core, mode, 1, 0, NULL, &cmd, jp);
+    ULONG len = job_make(d, core, mode, tasks, spoil, NULL, &cmd, jp);
     NTSTATUS st = render_cmd(d, core, &cmd, len, al, 2);
 
     (*jp)->by_render = 1;
@@ -846,6 +886,11 @@ static NTSTATUS acct(struct prog *d, ULONG core)
     rknpu_mcdm_acct c = { RKNPU_MCDM_ACCT_MAGIC, RKNPU_MCDM_TRIO_VERSION, core, 0 };
 
     return render_cmd(d, core, &c, sizeof(c), NULL, 0);
+}
+
+static NTSTATUS render(struct prog *d, ULONG core, int mode, struct job **jp)
+{
+    return render_n(d, core, mode, 1, 0, jp);
 }
 
 /* what a preemption or a reset handed back goes in again, in its order */
@@ -938,6 +983,10 @@ static void sim_start(int per)
     dsm_fails = 0;
     mmu_survives = 0;
     n_dirty = n_out = n_unpaged = n_used = n_starts = n_resets = n_left = 0;
+    n_chains = n_badlink = 0;
+    chain_tells = 0;
+    chain_of = 0;
+    first_mode = -1;
     per_process = (ULONG)per;
     nlocks = 0;
     ad->Dxgk.DeviceHandle = ad;
@@ -1033,6 +1082,7 @@ static void sim_stop(void)
     CHECK(n_used == 0, "%lu pages that a running job reaches were given back", n_used);
     CHECK(n_out == 0, "%lu times a write could go out untranslated", n_out);
     CHECK(n_left == 0, "%lu times dirty lines were left over pages that went", n_left);
+    CHECK(n_badlink == 0, "%lu times a chain had no next task, or a task of its own went on", n_badlink);
     free(ad);
     ad = NULL;
     ctx = NULL;
@@ -1705,6 +1755,120 @@ static void c_acct(void)
     three_gone();
 }
 
+/* RKNPU_MCDM_JOB_CHAIN: a job's tasks from one start */
+static void c_chain(void)
+{
+    static const struct { unsigned cap, tasks, starts, chains; int spoil; } t[] = {
+        { 4, 1, 1, 0, 0 }, { 4, 2, 1, 1, 0 }, { 4, 3, 1, 1, 0 }, { 2, 3, 2, 1, 0 }, { 1, 3, 3, 0, 0 }, { 64, 3, 1, 1, 0 },
+        { 4, 3, 3, 0, NO_TAIL },
+    };
+    static const struct { int first, last, result; unsigned done; } f[] = {
+        { J_FAULTS, J_ENDS, RKNPU_JOB_MMU_FAULT, 0 }, { -1, J_FAULTS, RKNPU_JOB_MMU_FAULT, 0 },
+        { J_DMA_ERROR, J_ENDS, RKNPU_JOB_DMA_ERROR, 0 }, { -1, J_DMA_ERROR, RKNPU_JOB_DMA_ERROR, 0 },
+        { J_HANGS, J_ENDS, RKNPU_JOB_TIMEOUT, 0 }, { -1, J_HANGS, RKNPU_JOB_TIMEOUT, 0 },
+    };
+    rknpu_mcdm_trio_info ti;
+    rknpu_mcdm_trio_out out;
+    struct job *j;
+    unsigned i, k;
+    unsigned long s0, c0;
+    int r;
+
+    three(0, 1);
+    for (i = 0; i < ARRAYSIZE(t); i++)
+        for (k = 0; k < 2; k++) {
+            struct one o = { pr[1], 1, J_ENDS, t[i].tasks, t[i].spoil, NULL, NULL };
+
+            chain_of = t[i].cap;
+            s0 = n_starts;
+            c0 = n_chains;
+            if (k == 0) {
+                trio(pr[1], &o, 1, &out);
+                j = o.j;
+            } else {
+                render_n(pr[1], 1, J_ENDS, t[i].tasks, t[i].spoil, &j);
+            }
+            r = finish(pr[1], j, 2000);
+            CHECK(r == RKNPU_JOB_DONE && status_of(pr[1], j)->tasks_done == t[i].tasks, "case %u: %d, %u of %u tasks", i, r,
+                  status_of(pr[1], j)->tasks_done, t[i].tasks);
+            CHECK(n_starts == s0 + t[i].starts && n_chains == c0 + t[i].chains &&
+                  status_of(pr[1], j)->isr_count == t[i].starts, "case %u: %lu starts, %lu chains, %u interrupts", i,
+                  n_starts - s0, n_chains - c0, status_of(pr[1], j)->isr_count);
+        }
+    escape(pr[0], IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti));
+    CHECK(ti.chains == n_chains && ti.chain_not == 2 && ti.chain_early == 0, "%u %u %u", ti.chains, ti.chain_not, ti.chain_early);
+    /* every task's end raises the interrupt: only the chain's end is its end */
+    chain_of = 4;
+    chain_tells = 1;
+    good_round(3);
+    good_round(2);
+    escape(pr[0], IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti));
+    CHECK(ti.chain_early == 9 && ti.chain_status != 0xF000, "%u early, 0x%x", ti.chain_early, ti.chain_status);
+    chain_tells = 0;
+    /* user mode may not link, whether the driver would or not */
+    for (i = 0; i < 4; i++) {
+        struct one o = { pr[1], 1, J_ENDS, 2, i & 1 ? BAD_LINK : BAD_MORE, NULL, NULL };
+
+        chain_of = i & 2 ? 4 : 0;
+        s0 = n_starts;
+        trio(pr[1], &o, 1, &out);
+        CHECK(out.status[0] == STATUS_ACCESS_VIOLATION && n_starts == s0, "a link of its own: 0x%08x", (unsigned)out.status[0]);
+    }
+    /* the program writes its stream while the job runs: the NPU has the copy */
+    {
+        struct one o = { pr[1], 1, J_ENDS, 3, 0, NULL, NULL };
+
+        chain_of = 4;
+        trio(pr[1], &o, 1, &out);
+        memset(heap_cpu(pr[1]->a) + at_stream((unsigned)(o.j->seq % SLOTS), 0), 0xFF, 192);
+        RknpuDcClean(heap_cpu(pr[1]->a), 65536);
+        CHECK(finish(pr[1], o.j, 2000) == RKNPU_JOB_DONE, "its own stream reached the NPU");
+    }
+    /* a failure anywhere in a chain is the whole job's, and the core is reset */
+    for (i = 0; i < ARRAYSIZE(f); i++) {
+        struct one o = { pr[1], 1, f[i].last, 3, 0, NULL, NULL };
+        unsigned long resets = n_resets;
+        long long t0 = now;
+
+        first_mode = f[i].first;
+        trio(pr[1], &o, 1, &out);
+        first_mode = -1;
+        r = finish(pr[1], o.j, 2000000);
+        CHECK(r == f[i].result && status_of(pr[1], o.j)->tasks_done == f[i].done, "failure %u: %d, %u tasks", i, r,
+              status_of(pr[1], o.j)->tasks_done);
+        CHECK(now - t0 < (RKNPU_MCDM_TRIO_MAX_MS + 300) * 1000ll * MHZ, "after %lld us", (now - t0) / MHZ);
+        run_us(1000);
+        CHECK(n_resets == resets + 1, "%lu resets", n_resets - resets);
+        good_round(3);
+    }
+    /* cut off in the middle: VidMm, a sleep, dxgkrnl's reset of a rendered one */
+    {
+        struct one o = { pr[1], 1, J_ENDS, 3, 0, NULL, NULL };
+
+        trio(pr[1], &o, 1, &out);
+        run_us(150);
+        heap_evict(pr[1]->b);
+        heap_back(pr[1]->b);
+        CHECK(look(pr[1], o.j, NULL) == RKNPU_JOB_DONE, "VidMm waits for the whole chain");
+        trio(pr[1], &o, 1, &out);
+        run_us(150);
+        sleep_now();
+        CHECK(look(pr[1], o.j, NULL) == RKNPU_JOB_TIMEOUT, "cut off by a sleep");
+        wake_up();
+        good_round(3);
+        first_mode = J_HANGS;
+        render_n(pr[1], 1, J_ENDS, 3, 0, &j);
+        first_mode = -1;
+        run_us(150);
+        engine_reset(1);
+        CHECK(look(pr[1], j, NULL) == RKNPU_JOB_TIMEOUT, "dxgkrnl's reset in a chain");
+        escape(pr[0], IOCTL_RKNPU_MCDM_TRIO_INFO, NULL, 0, &ti, sizeof(ti));
+        CHECK(ti.chain_stops == 3, "%u stopped inside a chain", ti.chain_stops);
+        good_round(3);
+    }
+    three_gone();
+}
+
 /* ---- anything, in any order --------------------------------------------------- */
 
 static unsigned long max_steps = 6000;
@@ -1740,6 +1904,8 @@ static void c_random(void)
 
         i = rnd(6);
         d = p[i];
+        chain_of = rnd(5);
+        chain_tells = rnd(4) == 0;
         if (asleep && --asleep == 0)
             wake_up();
         if (!d) {
@@ -1886,6 +2052,7 @@ int main(int argc, char **argv)
         { "a process ends with jobs running", c_exit },
         { "sleep, and the device stops", c_sleep },
         { "the accounting packet", c_acct },
+        { "a job's tasks in chains", c_chain },
         { "random steps", c_random },
     };
     unsigned long long seed = argc > 1 ? strtoull(argv[1], NULL, 0) : 1;
