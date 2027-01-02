@@ -851,15 +851,20 @@ static NTSTATUS acct(struct prog *d, ULONG core)
 /* what a preemption or a reset handed back goes in again, in its order */
 static void vid_again(ULONG node, UINT after)
 {
+    struct dxg_sub *again[ARRAYSIZE(vid[node].q)];
     UINT last = vid[node].next, f;
-    ULONG i;
+    ULONG i, n = 0;
 
     for (f = after + 1; f <= last; f++)
         for (i = 0; i < ARRAYSIZE(vid[node].q); i++)
-            if (vid[node].q[i].live && vid[node].q[i].fence == f) {
-                vid_submit(node, &vid[node].q[i]);
-                break;
-            }
+            if (vid[node].q[i].live && vid[node].q[i].fence == f)
+                again[n++] = &vid[node].q[i];
+    /* not out until it is submitted again: the one before it may complete at
+     * once, with a new fence above this one's old one */
+    for (i = 0; i < n; i++)
+        again[i]->fence = ~0u;
+    for (i = 0; i < n; i++)
+        vid_submit(node, again[i]);
 }
 
 static void preempt(ULONG node)
